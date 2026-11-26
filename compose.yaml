@@ -1,14 +1,14 @@
 services:
   postgres:
-    # pgrust v0.4-beta: Postgres 18.6-compatible engine, drop-in for the
-    # official image (same env vars, init scripts, and data volume).
-    # Fresh volume required when coming from postgres:17 (PG17 disk format
-    # is not reusable here): run `docker compose down -v` once.
-    image: malisper/pgrust:v0.4-beta
+    # Control database for local development and compatibility comparisons.
+    # pgrust is available as the optional `pgrust` profile below instead of
+    # being implicitly hidden behind the service name `postgres`.
+    image: postgres:18-bookworm
     environment:
       POSTGRES_USER: cloud
       POSTGRES_PASSWORD: local-only-password
       POSTGRES_DB: cloud
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --no-locale
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -18,5 +18,26 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  pgrust:
+    # Experimental compatibility target. It intentionally uses a separate
+    # volume and host port so it can run beside the PostgreSQL control.
+    image: malisper/pgrust:v0.4-beta
+    profiles: ["pgrust"]
+    environment:
+      POSTGRES_USER: cloud
+      POSTGRES_PASSWORD: local-only-password
+      POSTGRES_DB: cloud
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgrust_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cloud -d cloud"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   postgres_data:
+  pgrust_data:

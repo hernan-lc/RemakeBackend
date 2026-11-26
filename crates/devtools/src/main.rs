@@ -1,14 +1,15 @@
 mod cli;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 use cli::{Cli, Command, DatabaseCommand};
 use devtools_core::build;
 use devtools_core::database::{DatabaseStatus, InstallOptions, InstallSource};
 use devtools_core::dev::{self, DevOptions};
+use devtools_core::probe;
 use devtools_core::report::{self, Level};
-use devtools_core::tests::{exit_code_for, Status, TestRun};
-use devtools_core::{clean, DevConfig, DevEnvironment};
+use devtools_core::tests::{Status, TestRun, exit_code_for};
+use devtools_core::{DevConfig, DevEnvironment, clean};
 use serde::Serialize;
 use serde_json::json;
 use std::fs;
@@ -44,13 +45,22 @@ fn status_line(s: &DatabaseStatus) -> String {
         "pgrust: {}\n  installed: {}{}\n  port: {}\n  pid: {}\n  healthy: {}\n  server: {}\n  data: {} ({})\n  binary: {}",
         if s.running { "running" } else { "stopped" },
         s.installed,
-        s.installed_version.as_deref().map(|v| format!(" ({v})")).unwrap_or_default(),
+        s.installed_version
+            .as_deref()
+            .map(|v| format!(" ({v})"))
+            .unwrap_or_default(),
         s.port,
         s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-        s.healthy.map(|h| h.to_string()).unwrap_or_else(|| "-".into()),
+        s.healthy
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "-".into()),
         s.server_version.as_deref().unwrap_or("-"),
         s.data_dir.display(),
-        if s.data_initialized { "initialized" } else { "not created yet" },
+        if s.data_initialized {
+            "initialized"
+        } else {
+            "not created yet"
+        },
         s.binary_path.display(),
     )
 }
@@ -347,6 +357,57 @@ async fn run(cli: Cli) -> Result<i32> {
                     emit(json, &json!({ "reset": name }), || {
                         format!("recreated the isolated test database `{name}`")
                     })?;
+                }
+                DatabaseCommand::Probe {
+                    url,
+                    admin,
+                    allow_remote,
+                } => {
+                    let options = match url.as_deref() {
+                        Some(url) => probe::options_from_url(url)?,
+                        None => {
+                            env.require_credentials()?;
+                            probe::local_options(&env.conn)
+                        }
+                    };
+                    let host = options.get_host();
+                    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
+                    if !loopback && !allow_remote {
+                        bail!(
+                            "the probe writes temporary database objects and --admin creates/drops databases;                              pass --allow-remote for an intentional non-loopback target"
+                        );
+                    }
+                    let report = probe::run(&options, admin).await?;
+                    let probe_ok = report.ok();
+                    emit(json, &report, || {
+                        let mut lines = vec![format!(
+                            "probe: {} passed, {} failed, {} skipped ({} ms)\ntarget: {}:{}/{} as {}\nserver: {}",
+                            report.passed,
+                            report.failed,
+                            report.skipped,
+                            report.duration_ms,
+                            report.target.host,
+                            report.target.port,
+                            report.target.database,
+                            report.target.username,
+                            report.server_version
+                        )];
+                        lines.extend(report.checks.iter().map(|check| {
+                            let mark = match check.status {
+                                probe::ProbeStatus::Passed => "ok  ",
+                                probe::ProbeStatus::Failed => "FAIL",
+                                probe::ProbeStatus::Skipped => "skip",
+                            };
+                            format!(
+                                "[{mark}] {} ({}): {}",
+                                check.name, check.category, check.detail
+                            )
+                        }));
+                        lines.join("\n")
+                    })?;
+                    if !probe_ok {
+                        return Ok(1);
+                    }
                 }
             }
             Ok(0)

@@ -37,12 +37,16 @@ indexed in [docs/README.md](docs/README.md).
 ## Quickstart (local development)
 
 ```sh
-docker compose up -d            # provides only the database
+docker compose up -d            # provides only the PostgreSQL 18 control database
 cp .env.example .env            # then fill in private values
 export $(grep -v '^#' .env | xargs)
 cargo run -p cloud-api -- migrate   # Better Auth + versioned Cloud migrations
 cargo run -p cloud-api
 ```
+
+For side-by-side engine evaluation, `docker compose --profile pgrust up -d`
+also starts the experimental pgrust service on `127.0.0.1:5433` with a separate
+volume. The `postgres` service remains the PostgreSQL 18 control on port 5432.
 
 With object storage and ClamAV configured, run `cargo run -p cloud-api --
 run-workers` in a separate supervised process to continuously verify and

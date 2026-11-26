@@ -105,6 +105,18 @@ pub enum DatabaseCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Run the reproducible SQL compatibility probe against a database
+    Probe {
+        /// PostgreSQL URL to probe. Defaults to the configured local database
+        #[arg(long)]
+        url: Option<String>,
+        /// Include CREATE DATABASE/TEMPLATE/RENAME/DROP checks using disposable names
+        #[arg(long)]
+        admin: bool,
+        /// Allow a non-loopback target; the probe writes temporary objects and admin mode creates/drops databases
+        #[arg(long)]
+        allow_remote: bool,
+    },
     /// Replace the installed pgrust with a newer build
     Upgrade {
         #[arg(long, conflicts_with = "prebuilt")]

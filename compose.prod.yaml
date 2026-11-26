@@ -1,12 +1,17 @@
-# Production overlay: self-hosted pgrust only, no external database.
+# Production-shaped overlay: replace the PostgreSQL control service with
+# self-hosted pgrust. This is an evaluation/deployment overlay, not an
+# endorsement of pgrust for production.
 # Usage: docker compose -f compose.yaml -f compose.prod.yaml up -d
 #
 # Notes:
 # - pgrust v0.4-beta is beta software. Upstream does not recommend it for
-#   production yet; keep tested backups and rehearse restore before every
-#   image upgrade (on-disk format has changed between betas before).
-# - Never reuse a volume created by postgres:17; start from an empty volume
-#   or restore from a dump taken with pg_dump.
+#   production yet; keep tested logical backups and rehearse restore before
+#   every image upgrade (on-disk compatibility is not guaranteed forever).
+# - This overlay intentionally reuses the `postgres` service and its
+#   `postgres_data` volume. Do not point it at an existing PostgreSQL volume
+#   unless you have a verified logical backup and have deliberately rehearsed
+#   that exact engine migration. For side-by-side evaluation use the `pgrust`
+#   profile in compose.yaml instead.
 services:
   postgres:
     image: malisper/pgrust:v0.4-beta

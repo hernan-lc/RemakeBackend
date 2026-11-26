@@ -23,6 +23,7 @@ pub mod database;
 pub mod dev;
 pub mod env;
 pub mod health;
+pub mod probe;
 pub mod process;
 pub mod report;
 pub mod tests;

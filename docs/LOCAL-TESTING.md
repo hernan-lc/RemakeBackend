@@ -32,8 +32,11 @@ needed to validate development work.
 
 ## Docker
 
-Nothing in the local path uses Docker. `compose.yaml` only provides a database
-for the containerised alternative. If Docker is missing, use `db up` above.
+Nothing in the local path uses Docker. `compose.yaml` only provides databases
+for the containerised alternative and engine comparison: `postgres` is the
+PostgreSQL 18 control on port 5432, while the optional `pgrust` profile starts
+pgrust on port 5433 with a separate volume. If Docker is missing, use `db up`
+above.
 
 ## Optional: run the SDK epoch test locally
 
