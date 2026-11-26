@@ -7,17 +7,17 @@ license = "MIT"
 
 [dependencies]
 aws-sdk-s3 = { version = "=1.161.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-base64 = "0.23"
-hex = "0.4"
-hmac = "0.13"
-fs2 = "0.4"
-thiserror = "2"
-sha2 = "0.11"
-tokio = { version = "1", features = ["io-util", "fs"] }
-url = "2"
-uuid = { version = "1", features = ["v4"] }
+base64 = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+fs2 = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "fs"] }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+reqwest = { workspace = true, features = ["rustls"] }

@@ -7,12 +7,12 @@ license = "MIT"
 
 [dependencies]
 iroh-base = "=1.5.0"
-futures-util = "0.3"
+futures-util = { workspace = true }
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server", "tls-ring", "metrics"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rustls-pemfile = "2"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = "1"
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }

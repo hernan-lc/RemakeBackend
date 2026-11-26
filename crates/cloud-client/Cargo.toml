@@ -12,26 +12,26 @@ os-keychain = ["dep:keyring-core", "dep:dbus-secret-service-keyring-store", "dep
 
 [dependencies]
 cloud-contracts = { path = "../cloud-contracts" }
-better-auth = { git = "https://github.com/nglmercer/better-auth-rs.git", rev = "a2bfb5d", default-features = false }
-base64 = "0.23"
+better-auth = { workspace = true }
+base64 = { workspace = true }
 getrandom = "0.4"
-sha2 = "0.11"
+sha2 = { workspace = true }
 zeroize = "1"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 open = { version = "5", optional = true }
-fs2 = "0.4"
-tempfile = "3"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+fs2 = { workspace = true }
+tempfile = { workspace = true }
+reqwest = { workspace = true, features = ["json", "rustls"] }
 secrecy = "0.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-semver = "1"
-thiserror = "2"
-url = "2"
-uuid = { version = "1", features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+semver = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring-core = { version = "1", optional = true }

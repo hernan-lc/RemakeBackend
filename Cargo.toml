@@ -2,6 +2,41 @@
 resolver = "2"
 members = ["crates/cloud-api", "crates/cloud-contracts", "crates/cloud-verifier", "crates/cloud-client", "crates/cloud-storage", "crates/cloud-snapshot", "crates/devtools-core", "crates/devtools", "crates/cloud-peer-relay"]
 
+[workspace.dependencies]
+# Git-pinned dependencies: the rev is the contract — declare once here so a
+# bump can never drift between members.
+tiktools-plugin-api = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
+tiktools-plugin-package = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
+tiktools-plugin-registry = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
+tiktools-plugin-installer = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
+better-auth = { git = "https://github.com/nglmercer/better-auth-rs.git", rev = "a2bfb5d", default-features = false }
+better-auth-core = { git = "https://github.com/nglmercer/better-auth-rs.git", rev = "a2bfb5d" }
+
+# Shared crates.io dependencies: minimal base — members add the features they
+# need with `dep = { workspace = true, features = [...] }`.
+anyhow = "1"
+base64 = "0.23"
+fs2 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.13"
+reqwest = { version = "0.13", default-features = false }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false }
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = "1"
+zip = { version = "9.8.1", default-features = false }
+
+
 # Release binaries: optimize for size (the service is I/O bound), fat LTO with
 # one codegen unit so unused dependency code is dropped, and no symbols.
 # Unwinding stays on so a panicking request handler cannot take the process
