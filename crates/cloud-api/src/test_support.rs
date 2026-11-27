@@ -108,3 +108,90 @@ pub fn password_hash() -> better_auth_core::options::PasswordHashOptions {
         better_auth_core::options::PasswordHashOptions::default()
     }
 }
+
+/// Canonical auth context for database tests: adapter, secondary storage and
+/// context wired with the shared test options, migrations converged, and the
+/// cloud schema applied to a small pool.
+///
+/// Tests share migrated template clones, so a concurrent first-time setup may
+/// be halfway through the same migrations; both loops retry until convergence
+/// instead of failing on a unique violation for an object the other setup is
+/// creating.
+pub async fn auth_context(database_url: &str, origin: &str) -> (AuthContext, sqlx::PgPool) {
+    let adapter = Arc::new(SqlxDbAdapter::postgres(database_url).await.unwrap());
+    let secondary = Arc::new(SqlxSecondaryStorage::postgres(database_url).await.unwrap());
+    let context = AuthContext::new(
+        AuthOptions {
+            password_hash: password_hash(),
+            secret: "test-only-secret-32-bytes-long!!".into(),
+            base_url: Some(BaseUrl::Static(origin.into())),
+            trusted_origins: vec![origin.into()],
+            ..Default::default()
+        },
+        adapter.clone(),
+        Some(secondary.clone()),
+        vec![Arc::new(better_auth::UsernamePlugin)],
+    )
+    .unwrap();
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let auth_result = adapter
+            .apply_migrations(&context.migration_plan(), SqlDialect::Postgres)
+            .await;
+        let secondary_result = match &auth_result {
+            Ok(()) => secondary.migrate().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if secondary_result.is_ok() {
+            break;
+        }
+        assert!(
+            attempts < 20,
+            "auth migrations did not converge: {}",
+            secondary_result.unwrap_err()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(database_url)
+        .await
+        .unwrap();
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match readiness::MIGRATOR.run(&pool).await {
+            Ok(()) => break,
+            Err(e) if attempts < 20 => {
+                let _ = e;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("cloud migrations did not converge: {e}"),
+        }
+    }
+    (context, pool)
+}
+
+/// Sign up one user through the real email/password service, returning the
+/// user id and a `name=value` cookie header fragment for authenticated
+/// requests.
+pub async fn sign_up_user(ctx: &AuthContext, name: &str) -> (String, String) {
+    use better_auth::email_password::{EmailPasswordService, SignUpInput};
+    let result = EmailPasswordService::new(ctx.clone())
+        .unwrap()
+        .sign_up(
+            SignUpInput {
+                email: format!("{}@example.test", uuid::Uuid::new_v4()),
+                name: name.into(),
+                password: "test password with enough characters".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    (
+        result.user.id,
+        format!("{}={}", result.cookie.name, result.cookie.value),
+    )
+}

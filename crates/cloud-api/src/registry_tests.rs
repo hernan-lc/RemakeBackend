@@ -16,7 +16,6 @@ use axum::{
     response::IntoResponse,
     Router,
 };
-use better_auth::email_password::{EmailPasswordService, SignUpInput};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,85 +27,7 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "https://cloud.example.test";
 
-async fn context(database_url: &str) -> (AuthContext, PgPool) {
-    use better_auth::database::{SqlxDbAdapter, SqlxSecondaryStorage};
-    use better_auth_core::{
-        migration::SqlDialect,
-        options::{AuthOptions, BaseUrl},
-    };
-    let adapter = Arc::new(SqlxDbAdapter::postgres(database_url).await.unwrap());
-    let secondary = Arc::new(SqlxSecondaryStorage::postgres(database_url).await.unwrap());
-    let ctx = AuthContext::new(
-        AuthOptions {
-            password_hash: crate::test_support::password_hash(),
-            secret: "test-only-secret-32-bytes-long!!".into(),
-            base_url: Some(BaseUrl::Static(ORIGIN.into())),
-            trusted_origins: vec![ORIGIN.into()],
-            ..Default::default()
-        },
-        adapter.clone(),
-        Some(secondary.clone()),
-        vec![Arc::new(better_auth::UsernamePlugin)],
-    )
-    .unwrap();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let auth_result = adapter
-            .apply_migrations(&ctx.migration_plan(), SqlDialect::Postgres)
-            .await;
-        let secondary_result = match &auth_result {
-            Ok(()) => secondary.migrate().await.map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        if secondary_result.is_ok() {
-            break;
-        }
-        assert!(
-            attempts < 20,
-            "auth migrations did not converge: {}",
-            secondary_result.unwrap_err()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .connect(database_url)
-        .await
-        .unwrap();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match readiness::MIGRATOR.run(&pool).await {
-            Ok(()) => break,
-            Err(e) if attempts < 20 => {
-                let _ = e;
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Err(e) => panic!("cloud migrations did not converge: {e}"),
-        }
-    }
-    (ctx, pool)
-}
 
-async fn user(ctx: &AuthContext) -> (String, String) {
-    let result = EmailPasswordService::new(ctx.clone())
-        .unwrap()
-        .sign_up(
-            SignUpInput {
-                email: format!("{}@example.test", uuid::Uuid::new_v4()),
-                name: "Registry Test".into(),
-                password: "test password with enough characters".into(),
-            },
-            true,
-        )
-        .await
-        .unwrap();
-    (
-        result.user.id,
-        format!("{}={}", result.cookie.name, result.cookie.value),
-    )
-}
 
 /// Fake versioned object storage: versioning probes, versioned PUT/GET with
 /// read-back digests, versioned DELETE, plus fault flags for tamper and
@@ -649,10 +570,10 @@ async fn staging_official_packages_install_with_pinned_client() {
 #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
 async fn initial_publication_serves_signed_registry_to_tiktools_client() {
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
     let _guard = lock(&pool).await;
-    let owner = user(&ctx).await;
-    let moderator = user(&ctx).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
+    let moderator = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
     sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'moderator')")
         .bind(&moderator.0)
         .execute(&pool)
@@ -984,10 +905,10 @@ fn nine_trust(namespace: &str, publisher: &SigningKey) -> Trust {
 #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
 async fn nine_official_packages_publish_and_install_through_pinned_client() {
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
     let _guard = lock(&pool).await;
-    let owner = user(&ctx).await;
-    let moderator = user(&ctx).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
+    let moderator = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
     sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'moderator')")
         .bind(&moderator.0)
         .execute(&pool)
@@ -1155,10 +1076,10 @@ struct Fixture {
 impl Fixture {
     async fn setup() -> Self {
         let database_url = crate::test_support::migrated_url();
-        let (ctx, pool) = context(&database_url).await;
+        let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
         let guard = lock(&pool).await;
-        let owner = user(&ctx).await;
-        let moderator = user(&ctx).await;
+        let owner = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
+        let moderator = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
         sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'moderator')")
             .bind(&moderator.0)
             .execute(&pool)
@@ -2003,10 +1924,10 @@ async fn client_discovers_update_and_yank_removal() {
 async fn local_volume_publication_serves_verified_registry() {
     use std::os::unix::fs::PermissionsExt;
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
     let _guard = lock(&pool).await;
-    let owner = user(&ctx).await;
-    let moderator = user(&ctx).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
+    let moderator = crate::test_support::sign_up_user(&ctx, "Registry Test").await;
     sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'moderator')")
         .bind(&moderator.0)
         .execute(&pool)

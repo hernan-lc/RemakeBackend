@@ -16,86 +16,7 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "https://cloud.example.test";
 
-async fn context(database_url: &str) -> (AuthContext, PgPool) {
-    use better_auth::database::{SqlxDbAdapter, SqlxSecondaryStorage};
-    use better_auth_core::{
-        migration::SqlDialect,
-        options::{AuthOptions, BaseUrl},
-    };
-    let adapter = Arc::new(SqlxDbAdapter::postgres(database_url).await.unwrap());
-    let secondary = Arc::new(SqlxSecondaryStorage::postgres(database_url).await.unwrap());
-    let ctx = AuthContext::new(
-        AuthOptions {
-            password_hash: crate::test_support::password_hash(),
-            secret: "test-only-secret-32-bytes-long!!".into(),
-            base_url: Some(BaseUrl::Static(ORIGIN.into())),
-            trusted_origins: vec![ORIGIN.into()],
-            ..Default::default()
-        },
-        adapter.clone(),
-        Some(secondary.clone()),
-        vec![Arc::new(better_auth::UsernamePlugin)],
-    )
-    .unwrap();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let auth_result = adapter
-            .apply_migrations(&ctx.migration_plan(), SqlDialect::Postgres)
-            .await;
-        let secondary_result = match &auth_result {
-            Ok(()) => secondary.migrate().await.map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        if secondary_result.is_ok() {
-            break;
-        }
-        assert!(
-            attempts < 20,
-            "auth migrations did not converge: {}",
-            secondary_result.unwrap_err()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(database_url)
-        .await
-        .unwrap();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match readiness::MIGRATOR.run(&pool).await {
-            Ok(()) => break,
-            Err(e) if attempts < 20 => {
-                let _ = e;
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Err(e) => panic!("cloud migrations did not converge: {e}"),
-        }
-    }
-    (ctx, pool)
-}
 
-async fn user(ctx: &AuthContext) -> (String, String) {
-    use better_auth::email_password::{EmailPasswordService, SignUpInput};
-    let result = EmailPasswordService::new(ctx.clone())
-        .unwrap()
-        .sign_up(
-            SignUpInput {
-                email: format!("{}@example.test", uuid::Uuid::new_v4()),
-                name: "Portal Test".into(),
-                password: "test password with enough characters".into(),
-            },
-            true,
-        )
-        .await
-        .unwrap();
-    (
-        result.user.id,
-        format!("{}={}", result.cookie.name, result.cookie.value),
-    )
-}
 
 fn app_router(ctx: AuthContext, pool: PgPool) -> Router {
     let auth = AuthRouter::new(ctx.clone()).unwrap();
@@ -202,10 +123,10 @@ async fn release(
 #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
 async fn publisher_release_listing_scopes_by_membership_and_paginates() {
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
-    let owner = user(&ctx).await;
-    let outsider = user(&ctx).await;
-    let other_owner = user(&ctx).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
+    let outsider = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
+    let other_owner = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
     let (publisher, key) = publisher_with_key(&pool, &owner.0).await;
     let (other, other_key) = publisher_with_key(&pool, &other_owner.0).await;
     let namespace: String =
@@ -329,9 +250,9 @@ async fn publisher_release_listing_scopes_by_membership_and_paginates() {
 #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
 async fn publisher_release_listing_reports_verification_moderation_and_revocation() {
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
-    let owner = user(&ctx).await;
-    let reviewer = user(&ctx).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
+    let reviewer = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
     sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'moderator')")
         .bind(&reviewer.0)
         .execute(&pool)
@@ -401,9 +322,9 @@ async fn publisher_release_listing_reports_verification_moderation_and_revocatio
 #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
 async fn upload_complete_rejects_expired_reservations_and_outsiders() {
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
-    let owner = user(&ctx).await;
-    let outsider = user(&ctx).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
+    let outsider = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
     let (publisher, _) = publisher_with_key(&pool, &owner.0).await;
     let expired = uuid::Uuid::new_v4();
     sqlx::query("INSERT INTO cloud_upload_sessions (id, publisher_id, requested_by, idempotency_key, expected_size, expected_sha256, object_key, status, expires_at) VALUES ($1, $2, $3, $4, 5, $5, $6, 'pending', now() - interval '1 minute')")
@@ -494,8 +415,8 @@ async fn upload_complete_rejects_expired_reservations_and_outsiders() {
 #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
 async fn release_submit_rejects_revoked_keys() {
     let database_url = crate::test_support::migrated_url();
-    let (ctx, pool) = context(&database_url).await;
-    let owner = user(&ctx).await;
+    let (ctx, pool) = crate::test_support::auth_context(&database_url, ORIGIN).await;
+    let owner = crate::test_support::sign_up_user(&ctx, "Portal Test").await;
     let (publisher, key) = publisher_with_key(&pool, &owner.0).await;
     sqlx::query("UPDATE cloud_publisher_keys SET status = 'revoked' WHERE id = $1")
         .bind(key)
