@@ -1,7 +1,7 @@
 //! One-shot integrity worker. Run as an externally sandboxed, resource-limited process.
 use cloud_storage::{ObjectVersion, QuarantineStore, StorageError};
 use cloud_verifier::{ExpectedRelease, VerifyError};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use std::error::Error;
 use tiktools_plugin_package::{KeyId, PublicKey};
 use uuid::Uuid;
@@ -23,6 +23,31 @@ pub(crate) struct Job {
     pub(crate) target: String,
     pub(crate) key_id: String,
     pub(crate) public_key: String,
+}
+impl Job {
+    /// Both workers select the same release/publisher/key/upload row shape;
+    /// the field mapping lives here exactly once. `upload` and `lease` come
+    /// from the caller because each job table tracks them differently.
+    pub(crate) fn from_row(row: &sqlx::postgres::PgRow, upload: Uuid, lease: Uuid) -> Job {
+        use sqlx::Row as _;
+        Job {
+            upload,
+            lease,
+            release: row.get("release"),
+            publisher: row.get("publisher_id"),
+            key_row: row.get("publisher_key_id"),
+            object_key: row.get("object_key"),
+            version_id: row.get("version_id"),
+            size: row.get("expected_size"),
+            digest: row.get("expected_sha256"),
+            namespace: row.get("namespace"),
+            plugin_id: row.get("plugin_id"),
+            version: row.get("version"),
+            target: row.get("target"),
+            key_id: row.get("key_id"),
+            public_key: row.get("public_key"),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -51,23 +76,7 @@ async fn claim(pool: &PgPool) -> Result<Option<Job>> {
         tx.commit().await?;
         return Ok(None);
     };
-    let job = Job {
-        upload,
-        lease,
-        release: r.get("release"),
-        publisher: r.get("publisher_id"),
-        key_row: r.get("publisher_key_id"),
-        object_key: r.get("object_key"),
-        version_id: r.get("version_id"),
-        size: r.get("expected_size"),
-        digest: r.get("expected_sha256"),
-        namespace: r.get("namespace"),
-        plugin_id: r.get("plugin_id"),
-        version: r.get("version"),
-        target: r.get("target"),
-        key_id: r.get("key_id"),
-        public_key: r.get("public_key"),
-    };
+    let job = Job::from_row(&r, upload, lease);
     tx.commit().await?;
     Ok(Some(job))
 }

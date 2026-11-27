@@ -175,16 +175,7 @@ pub async fn list(
         .fetch_all(&state.pool)
         .await
         .map_err(db(&rid))?;
-    let more = rows.len() as i64 > limit;
-    let page = &rows[..rows.len().min(limit as usize)];
-    let next = match (more, page.last()) {
-        (true, Some(last)) => Some(paging::encode(
-            SCOPE,
-            owner,
-            &Position::Time(last.get("created_at"), last.get("id")),
-        )),
-        _ => None,
-    };
+    let (page, next) = paging::finish_page(&rows, limit, SCOPE, owner);
     let items: Vec<Value> = page.iter().map(view).collect();
     Ok(Json(json!({"items": items, "nextCursor": next})))
 }

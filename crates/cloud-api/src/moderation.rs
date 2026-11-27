@@ -138,24 +138,8 @@ pub async fn decide(
     let publisher: Uuid = row.get("publisher_id");
     let key: Uuid = row.get("publisher_key_id");
     let upload: Uuid = row.get("upload_id");
-    let publisher_status: String =
-        sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1 FOR UPDATE")
-            .bind(publisher)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-    let member:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2)").bind(publisher).bind(&user.user.id).fetch_one(&mut *tx).await.map_err(db)?;
-    if member {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let (key_status, key_requester): (String, String) = sqlx::query_as(
-        "SELECT status,requested_by FROM cloud_publisher_keys WHERE id=$1 AND publisher_id=$2 FOR UPDATE",
-    )
-    .bind(key)
-    .bind(publisher)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
+    let (publisher_status, key_status, key_requester) =
+        crate::publication::lock_review_context(&mut tx, publisher, key, &user.user.id).await?;
     let upload_requester: String = sqlx::query_scalar(
         "SELECT requested_by FROM cloud_upload_sessions WHERE id=$1 AND publisher_id=$2",
     )

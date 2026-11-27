@@ -39,23 +39,7 @@ async fn claim(pool: &PgPool) -> Result<Option<Claim>> {
         return Ok(None);
     };
     let requester: String = r.get("requested_by");
-    let job = Job {
-        upload: r.get("upload"),
-        lease,
-        release: r.get("release"),
-        publisher: r.get("publisher_id"),
-        key_row: r.get("publisher_key_id"),
-        object_key: r.get("object_key"),
-        version_id: r.get("version_id"),
-        size: r.get("expected_size"),
-        digest: r.get("expected_sha256"),
-        namespace: r.get("namespace"),
-        plugin_id: r.get("plugin_id"),
-        version: r.get("version"),
-        target: r.get("target"),
-        key_id: r.get("key_id"),
-        public_key: r.get("public_key"),
-    };
+    let job = Job::from_row(&r, r.get("upload"), lease);
     tx.commit().await?;
     Ok(Some(Claim { id, job, requester }))
 }

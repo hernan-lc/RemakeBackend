@@ -20,6 +20,38 @@ pub struct PublicationRequest {
     status: String,
     processing_available: bool,
 }
+/// Shared opening of a release review: lock the publisher row, prove the
+/// caller is not a member of the publisher under review, and lock the signing
+/// key row. Both review endpoints take these locks in this order; diverging
+/// would risk a deadlock against the other path. Returns the publisher status,
+/// the key status and the key requester.
+pub(crate) async fn lock_review_context(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    publisher: uuid::Uuid,
+    key: uuid::Uuid,
+    user_id: &str,
+) -> Result<(String, String, String), StatusCode> {
+    let publisher_status: String =
+        sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1 FOR UPDATE")
+            .bind(publisher)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    let member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2)").bind(publisher).bind(user_id).fetch_one(&mut **tx).await.map_err(db)?;
+    if member {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (key_status, key_requester): (String, String) = sqlx::query_as(
+        "SELECT status,requested_by FROM cloud_publisher_keys WHERE id=$1 AND publisher_id=$2 FOR UPDATE",
+    )
+    .bind(key)
+    .bind(publisher)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok((publisher_status, key_status, key_requester))
+}
+
 pub async fn request(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -39,17 +71,8 @@ pub async fn request(
     let publisher: Uuid = row.get("publisher_id");
     let key: Uuid = row.get("publisher_key_id");
     let upload: Uuid = row.get("upload_id");
-    let publisher_status: String =
-        sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1 FOR UPDATE")
-            .bind(publisher)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-    let member:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2)").bind(publisher).bind(&user.user.id).fetch_one(&mut *tx).await.map_err(db)?;
-    if member {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let (key_status,key_requester):(String,String)=sqlx::query_as("SELECT status,requested_by FROM cloud_publisher_keys WHERE id=$1 AND publisher_id=$2 FOR UPDATE").bind(key).bind(publisher).fetch_one(&mut *tx).await.map_err(db)?;
+    let (publisher_status, key_status, key_requester) =
+        crate::publication::lock_review_context(&mut tx, publisher, key, &user.user.id).await?;
     let row=sqlx::query("SELECT r.status,r.requested_by AS release_requester,u.requested_by AS upload_requester,u.status AS upload_status,j.status AS verification_status,j.result_class,m.decision FROM cloud_plugin_releases r JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_verification_jobs j ON j.upload_id=u.id AND j.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id WHERE r.id=$1 AND u.id=$2 FOR UPDATE OF r,j")
         .bind(id).bind(upload).fetch_one(&mut *tx).await.map_err(db)?;
     if key_requester == user.user.id
