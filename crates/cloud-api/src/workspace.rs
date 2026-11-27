@@ -42,7 +42,7 @@ pub(crate) async fn limit(
         })
 }
 
-fn record(row: sqlx::postgres::PgRow) -> Record {
+pub(crate) fn record(row: sqlx::postgres::PgRow) -> Record {
     Record {
         collection: row.get("collection"),
         key: row.get("key"),

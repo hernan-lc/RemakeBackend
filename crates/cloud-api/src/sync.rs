@@ -1,5 +1,6 @@
 //! Revisioned per-user sync. Only explicit, credential-free schemas may be added.
-use crate::AppState;
+use crate::{workspace::record, AppState};
+use cloud_contracts::WorkspaceRecord as Record;
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -174,24 +175,6 @@ async fn limit(state: &AppState, user: &str, action: &str, count: i64) -> Result
         })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Record {
-    collection: String,
-    key: String,
-    revision: i64,
-    deleted: bool,
-    value: Option<Value>,
-}
-fn record(row: sqlx::postgres::PgRow) -> Record {
-    Record {
-        collection: row.get("collection"),
-        key: row.get("key"),
-        revision: row.get("revision"),
-        deleted: row.get("deleted"),
-        value: row.get("value"),
-    }
-}
 
 fn valid_record(record: &Record, cursor: i64) -> bool {
     allowed_collection(&record.collection)

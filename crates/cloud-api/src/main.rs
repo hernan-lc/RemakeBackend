@@ -43,6 +43,7 @@ mod snapshot_worker;
 mod step_up;
 mod sync;
 mod sync_credentials;
+mod user_record;
 mod temporary_log_approval;
 mod uploads;
 mod web;

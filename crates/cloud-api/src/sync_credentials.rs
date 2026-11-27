@@ -32,7 +32,7 @@ use axum::{
 use base64::Engine;
 use better_auth::{
     axum_integration::NativeAuthUser,
-    email_password::{Session, User},
+    email_password::Session,
     session::AuthPrincipal,
 };
 use ed25519_dalek::{
@@ -58,7 +58,6 @@ const ALLOWED_SCOPES: [&str; 3] = [SCOPE_READ, SCOPE_WRITE, SCOPE_REMOTE];
 
 /// Columns selected by `load_principal`: id, email, name, email_verified,
 /// image, additional_fields.
-type UserRow = (String, String, String, bool, Option<String>, Option<String>);
 
 fn now_seconds() -> u64 {
     SystemTime::now()
@@ -279,32 +278,8 @@ async fn load_principal(
     user_id: &str,
     session: Session,
 ) -> Result<AuthPrincipal, StatusCode> {
-    let row: Option<UserRow> = sqlx::query_as(
-        "SELECT id, email, name, email_verified, image, additional_fields \
-             FROM \"user\" WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (id, email, name, email_verified, image, additional) =
-        row.ok_or(StatusCode::UNAUTHORIZED)?;
-    let additional_fields = additional
-        .and_then(|value| {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&value).ok()
-        })
-        .unwrap_or_default();
-    Ok(AuthPrincipal {
-        user: User {
-            id,
-            email,
-            name,
-            email_verified,
-            image,
-            additional_fields,
-        },
-        session,
-    })
+    let user = crate::user_record::load_user(pool, user_id).await?;
+    Ok(AuthPrincipal { user, session })
 }
 
 fn bearer(parts: &Parts) -> Option<&str> {

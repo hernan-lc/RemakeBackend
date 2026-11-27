@@ -13,7 +13,6 @@ use axum::{
     Json,
 };
 use better_auth::{
-    email_password::User as AuthUserRecord,
     rate_limit::{RateLimitPolicy, RateLimiter},
     session::SessionService,
 };
@@ -21,7 +20,6 @@ use better_auth_core::{options::BaseUrl, StorageValue};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -35,7 +33,6 @@ const MAX_NONCE: usize = 128;
 
 /// Columns selected by `load_user`: id, email, name, email_verified, image,
 /// additional_fields.
-type UserRow = (String, String, String, bool, Option<String>, Option<String>);
 
 fn hash(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -352,31 +349,6 @@ pub async fn relay(
     }))
 }
 
-async fn load_user(pool: &PgPool, user_id: &str) -> Result<AuthUserRecord, StatusCode> {
-    let row: Option<UserRow> = sqlx::query_as(
-        "SELECT id, email, name, email_verified, image, additional_fields \
-             FROM \"user\" WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (id, email, name, email_verified, image, additional) =
-        row.ok_or(StatusCode::UNAUTHORIZED)?;
-    let additional_fields = additional
-        .and_then(|value| {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&value).ok()
-        })
-        .unwrap_or_default();
-    Ok(AuthUserRecord {
-        id,
-        email,
-        name,
-        email_verified,
-        image,
-        additional_fields,
-    })
-}
 
 /// Redeem a relayed code for a native Bearer session token.
 pub async fn redeem(
@@ -444,7 +416,7 @@ pub async fn redeem(
     }
     let _ = kv(&state)?.get_and_delete(&key).await;
 
-    let user = load_user(&state.pool, user_id).await?;
+    let user = crate::user_record::load_user(&state.pool, user_id).await?;
     let result = SessionService::new(state.auth.clone())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .create(user, true)
