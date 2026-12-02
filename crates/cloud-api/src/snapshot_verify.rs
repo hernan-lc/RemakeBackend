@@ -4,7 +4,7 @@ use crate::{
     snapshot_export, snapshot_worker,
 };
 use cloud_storage::QuarantineStore;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -17,26 +17,25 @@ use uuid::Uuid;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 async fn inventory(pool: &PgPool, id: Uuid) -> Result<Vec<snapshot_worker::Item>> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = cloud_persistence::snapshots::begin_repeatable_read(pool, true).await?;
     let items = snapshot_worker::capture(&mut tx).await?;
-    let candidate = sqlx::query("SELECT inventory_sha256,release_count FROM cloud_snapshot_candidates WHERE id=$1 AND status='candidate'").bind(id).fetch_optional(&mut *tx).await?.ok_or("candidate unavailable")?;
+    let candidate = cloud_persistence::snapshots::snapshot_verification_row(&mut tx, id)
+        .await?
+        .ok_or("candidate unavailable")?;
     let digest = Sha256Digest::of_bytes(&serde_json::to_vec(&items)?).to_string();
     if items.is_empty()
-        || candidate.get::<String, _>("inventory_sha256") != digest
-        || candidate.get::<i32, _>("release_count") as usize != items.len()
+        || candidate.inventory_sha256 != digest
+        || candidate.release_count as usize != items.len()
     {
         return Err("candidate inventory is stale".into());
     }
-    let links = sqlx::query("SELECT publication_job_id,prepared_key,prepared_version_id,sha256 FROM cloud_snapshot_candidate_releases WHERE candidate_id=$1 ORDER BY publication_job_id LIMIT 10001").bind(id).fetch_all(&mut *tx).await?;
+    let links = cloud_persistence::snapshots::snapshot_candidate_release_links(&mut tx, id).await?;
     if links.len() != items.len()
-        || links.iter().zip(&items).any(|(r, i)| {
-            r.get::<Uuid, _>("publication_job_id") != i.job
-                || r.get::<String, _>("prepared_key") != i.prepared_key
-                || r.get::<String, _>("prepared_version_id") != i.prepared_version
-                || r.get::<String, _>("sha256") != i.sha256
+        || links.iter().zip(&items).any(|(link, item)| {
+            link.publication_job_id != item.job
+                || link.prepared_key != item.prepared_key
+                || link.prepared_version_id != item.prepared_version
+                || link.sha256 != item.sha256
         })
     {
         return Err("candidate release links do not match inventory".into());

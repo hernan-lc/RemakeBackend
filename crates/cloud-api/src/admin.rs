@@ -6,42 +6,30 @@ use axum::{
     Json,
 };
 use better_auth::axum_integration::AuthUser;
+use cloud_persistence::{AdminRepository, AdminStoreError, SqlxAdminRepository};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::PgPool;
 use uuid::Uuid;
 
-fn internal(_: sqlx::Error) -> StatusCode {
-    tracing::error!("cloud authorization database operation failed");
-    StatusCode::INTERNAL_SERVER_ERROR
-}
-
-/// Shared Cloud-admin gate. Route guards in the web app are UX only; every
-/// administrative call is authorized here against the live role table.
-pub(crate) async fn require_admin(
-    tx: &mut Transaction<'_, Postgres>,
-    user: &str,
-) -> Result<(), StatusCode> {
-    // Locking the role row serializes administrative reads with a concurrent
-    // out-of-band role revocation.
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_account_roles WHERE user_id=$1 AND role='admin' FOR SHARE",
-    )
-    .bind(user)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    if role.is_none() {
-        return Err(StatusCode::FORBIDDEN);
+fn admin_store_status(error: AdminStoreError) -> StatusCode {
+    match error {
+        AdminStoreError::Forbidden => StatusCode::FORBIDDEN,
+        AdminStoreError::NotFound => StatusCode::NOT_FOUND,
+        AdminStoreError::Conflict => StatusCode::CONFLICT,
+        AdminStoreError::BadCursor | AdminStoreError::InvalidInput => StatusCode::BAD_REQUEST,
+        AdminStoreError::LastAdmin => StatusCode::CONFLICT,
+        AdminStoreError::Database { message } => {
+            tracing::error!(error = %message, "cloud admin persistence operation failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
-    Ok(())
 }
 
 pub async fn roles(pool: &PgPool, user: &str) -> Result<Vec<String>, StatusCode> {
-    sqlx::query_scalar("SELECT role FROM cloud_account_roles WHERE user_id = $1 ORDER BY role")
-        .bind(user)
-        .fetch_all(pool)
+    SqlxAdminRepository::new(pool.clone())
+        .roles_for_user(user)
         .await
-        .map_err(internal)
+        .map_err(admin_store_status)
 }
 
 pub async fn approve(
@@ -49,43 +37,11 @@ pub async fn approve(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut tx: Transaction<'_, Postgres> = state.pool.begin().await.map_err(internal)?;
-    // Locking the role row makes a concurrent role revocation serialize with this decision.
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_account_roles WHERE user_id=$1 AND role='admin' FOR SHARE",
-    )
-    .bind(&principal.user.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if role.is_none() {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal)?;
-    let Some(status) = status else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    let member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2)")
-        .bind(id).bind(&principal.user.id).fetch_one(&mut *tx).await.map_err(internal)?;
-    if member {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if status != "pending" {
-        return Err(StatusCode::CONFLICT);
-    }
-    sqlx::query("UPDATE cloud_publishers SET status='approved' WHERE id=$1")
-        .bind(id)
-        .execute(&mut *tx)
+    state
+        .admin
+        .approve_publisher(&principal.user.id, id)
         .await
-        .map_err(internal)?;
-    sqlx::query("INSERT INTO cloud_audit_events (id,actor_user_id,publisher_id,action) VALUES ($1,$2,$3,'publisher.approved')")
-        .bind(Uuid::new_v4()).bind(&principal.user.id).bind(id).execute(&mut *tx).await.map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
+        .map_err(admin_store_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -97,66 +53,17 @@ pub async fn change_role(
     role: &str,
     operator: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if user.is_empty()
-        || user.len() > 256
-        || !matches!(role, "admin" | "moderator")
-        || operator.is_empty()
-        || operator.len() > 80
-        || !operator
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.@".contains(&c))
-    {
-        return Err("invalid user, role, or operator label".into());
-    }
-    let mut tx = pool.begin().await?;
-    // Serialize out-of-band role changes, including the last-admin check.
-    sqlx::query("SELECT pg_advisory_xact_lock(714928001)")
-        .execute(&mut *tx)
-        .await?;
-    let user_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id=$1)")
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !user_exists {
-        return Err("user does not exist".into());
-    }
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM cloud_account_roles WHERE user_id=$1 AND role=$2)",
-    )
-    .bind(user)
-    .bind(role)
-    .fetch_one(&mut *tx)
-    .await?;
-    if exists == grant {
-        tx.commit().await?;
-        return Ok(false);
-    }
-    if !grant && role == "admin" {
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM cloud_account_roles WHERE role='admin'")
-                .fetch_one(&mut *tx)
-                .await?;
-        if count <= 1 {
-            return Err("cannot revoke the last admin role".into());
-        }
-    }
-    if grant {
-        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES($1,$2)")
-            .bind(user)
-            .bind(role)
-            .execute(&mut *tx)
-            .await?;
-    } else {
-        sqlx::query("DELETE FROM cloud_account_roles WHERE user_id=$1 AND role=$2")
-            .bind(user)
-            .bind(role)
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,action,target_user_id,old_role,new_role) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(Uuid::new_v4()).bind(format!("operator:{operator}")).bind(if grant { "account.role_granted" } else { "account.role_revoked" }).bind(user).bind(if grant { None } else { Some(role) }).bind(if grant { Some(role) } else { None }).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(true)
+    SqlxAdminRepository::new(pool.clone())
+        .change_role(grant, user, role, operator)
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> {
+            match error {
+                AdminStoreError::InvalidInput => "invalid user, role, or operator label".into(),
+                AdminStoreError::NotFound => "user does not exist".into(),
+                AdminStoreError::LastAdmin => "cannot revoke the last admin role".into(),
+                other => other.to_string().into(),
+            }
+        })
 }
 
 /// Contract version for the read-only admin DTOs below. Bump when a response
@@ -200,28 +107,15 @@ pub async fn overview(
     AuthUser(principal): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Overview>, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    require_admin(&mut tx, &principal.user.id).await?;
-    let publisher_rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT status, count(*) FROM cloud_publishers GROUP BY status")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(internal)?;
-    let release_rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT status, count(*) FROM cloud_plugin_releases GROUP BY status")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(internal)?;
-    let pending_keys: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM cloud_publisher_keys WHERE status='pending'")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(internal)?;
-    let audit_events: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_audit_events")
-        .fetch_one(&mut *tx)
+    let overview = state
+        .admin
+        .overview(&principal.user.id)
         .await
-        .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
+        .map_err(admin_store_status)?;
+    let publisher_rows = overview.publisher_counts;
+    let release_rows = overview.release_counts;
+    let pending_keys = overview.pending_keys;
+    let audit_events = overview.audit_events;
     let count = |rows: &[(String, i64)], status: &str| {
         rows.iter()
             .find(|(s, _)| s == status)
@@ -307,56 +201,27 @@ pub async fn publishers(
         return Err(StatusCode::BAD_REQUEST);
     }
     let limit = page_limit(query.limit)?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    require_admin(&mut tx, &principal.user.id).await?;
-    // Resolve the cursor to a stable (created_at, id) position. An unknown
-    // cursor is a broken or forged page reference, not an empty page.
-    let cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = match query.cursor {
-        None => None,
-        Some(id) => {
-            let row = sqlx::query("SELECT created_at, id FROM cloud_publishers WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(internal)?
-                .ok_or(StatusCode::BAD_REQUEST)?;
-            Some((row.get("created_at"), row.get("id")))
-        }
-    };
-    let (cursor_at, cursor_id) = match cursor {
-        Some((at, id)) => (Some(at), Some(id)),
-        None => (None, None),
-    };
-    let rows = sqlx::query(
-        "SELECT id, namespace, status, created_at FROM cloud_publishers WHERE ($1::text IS NULL OR status=$1) AND (($2::timestamptz IS NULL AND $3::uuid IS NULL) OR (created_at, id) > ($2, $3)) ORDER BY created_at, id LIMIT $4",
-    )
-    .bind(query.status.as_deref())
-    .bind(cursor_at)
-    .bind(cursor_id)
-    .bind(limit + 1)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    let more = rows.len() as i64 > limit;
-    let items: Vec<PublisherReviewItem> = rows
+    let page = state
+        .admin
+        .publisher_review_page(
+            &principal.user.id,
+            query.status.as_deref(),
+            query.cursor,
+            limit,
+        )
+        .await
+        .map_err(admin_store_status)?;
+    let items: Vec<PublisherReviewItem> = page
+        .items
         .into_iter()
-        .take(limit as usize)
-        .map(|row| {
-            let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
-            PublisherReviewItem {
-                id: row.get("id"),
-                namespace: row.get("namespace"),
-                status: row.get("status"),
-                created_at: created.to_rfc3339(),
-            }
+        .map(|record| PublisherReviewItem {
+            id: record.id,
+            namespace: record.namespace,
+            status: record.status,
+            created_at: record.created_at.to_rfc3339(),
         })
         .collect();
-    let next_cursor = if more {
-        items.last().map(|i| i.id)
-    } else {
-        None
-    };
+    let next_cursor = page.next_cursor;
     Ok(Json(PublisherReviewPage {
         contract_version: ADMIN_READ_CONTRACT_VERSION,
         items,
@@ -404,58 +269,27 @@ pub async fn audit(
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<AuditPage>, StatusCode> {
     let limit = page_limit(query.limit)?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    require_admin(&mut tx, &principal.user.id).await?;
-    let cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = match query.cursor {
-        None => None,
-        Some(id) => {
-            let row = sqlx::query("SELECT created_at, id FROM cloud_audit_events WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(internal)?
-                .ok_or(StatusCode::BAD_REQUEST)?;
-            Some((row.get("created_at"), row.get("id")))
-        }
-    };
-    let (cursor_at, cursor_id) = match cursor {
-        Some((at, id)) => (Some(at), Some(id)),
-        None => (None, None),
-    };
-    let rows = sqlx::query(
-        "SELECT id, action, actor_user_id, target_user_id, COALESCE(publisher_id, deleted_publisher_id) AS publisher_id, subject_id, old_role, new_role, created_at FROM cloud_audit_events WHERE (($1::timestamptz IS NULL AND $2::uuid IS NULL) OR (created_at, id) < ($1, $2)) ORDER BY created_at DESC, id DESC LIMIT $3",
-    )
-    .bind(cursor_at)
-    .bind(cursor_id)
-    .bind(limit + 1)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    let more = rows.len() as i64 > limit;
-    let events: Vec<AuditEventView> = rows
+    let page = state
+        .admin
+        .audit_page(&principal.user.id, query.cursor, limit)
+        .await
+        .map_err(admin_store_status)?;
+    let events: Vec<AuditEventView> = page
+        .events
         .into_iter()
-        .take(limit as usize)
-        .map(|row| {
-            let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
-            AuditEventView {
-                id: row.get("id"),
-                action: row.get("action"),
-                actor_user_id: row.get("actor_user_id"),
-                target_user_id: row.get("target_user_id"),
-                publisher_id: row.get("publisher_id"),
-                subject_id: row.get("subject_id"),
-                old_role: row.get("old_role"),
-                new_role: row.get("new_role"),
-                created_at: created.to_rfc3339(),
-            }
+        .map(|record| AuditEventView {
+            id: record.id,
+            action: record.action,
+            actor_user_id: record.actor_user_id,
+            target_user_id: record.target_user_id,
+            publisher_id: record.publisher_id,
+            subject_id: record.subject_id,
+            old_role: record.old_role,
+            new_role: record.new_role,
+            created_at: record.created_at.to_rfc3339(),
         })
         .collect();
-    let next_cursor = if more {
-        events.last().map(|e| e.id)
-    } else {
-        None
-    };
+    let next_cursor = page.next_cursor;
     Ok(Json(AuditPage {
         contract_version: ADMIN_READ_CONTRACT_VERSION,
         events,

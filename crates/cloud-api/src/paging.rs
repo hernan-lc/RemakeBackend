@@ -154,26 +154,3 @@ mod tests {
         }
     }
 }
-
-/// Trim a `limit + 1` keyset fetch down to the page and encode the cursor for
-/// the next one. Rows must be newest-first by (`created_at`, `id`); the last
-/// row of a full page becomes the position the next page continues after.
-pub fn finish_page<'a>(
-    rows: &'a [sqlx::postgres::PgRow],
-    limit: i64,
-    scope: &str,
-    owner: &str,
-) -> (&'a [sqlx::postgres::PgRow], Option<String>) {
-    use sqlx::Row as _;
-    let more = rows.len() as i64 > limit;
-    let page = &rows[..rows.len().min(limit as usize)];
-    let next = match (more, page.last()) {
-        (true, Some(last)) => Some(encode(
-            scope,
-            owner,
-            &Position::Time(last.get("created_at"), last.get("id")),
-        )),
-        _ => None,
-    };
-    (page, next)
-}

@@ -27,8 +27,6 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "https://cloud.example.test";
 
-
-
 /// Fake versioned object storage: versioning probes, versioned PUT/GET with
 /// read-back digests, versioned DELETE, plus fault flags for tamper and
 /// single-failure injection. Paths are matched by substring so bucket

@@ -1,9 +1,8 @@
 //! Offline coordinated backup for a single-instance local object volume.
 use crate::config::StorageConfig;
-use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgPoolOptions, Row};
+use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -215,21 +214,14 @@ pub async fn backup(config: StorageConfig, database_url: &str, destination: &Pat
         .max_connections(1)
         .connect(database_url)
         .await?;
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let snapshot: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
-        .fetch_one(&mut *tx)
-        .await?;
-    let mut rows = sqlx::query("SELECT object_key, version_id, expected_size AS size, expected_sha256 AS sha256 FROM cloud_upload_sessions WHERE status='quarantined' UNION ALL SELECT j.prepared_key, j.prepared_version_id, u.expected_size, u.expected_sha256 FROM cloud_publication_jobs j JOIN cloud_plugin_releases r ON r.id=j.release_id JOIN cloud_upload_sessions u ON u.id=r.upload_id WHERE j.prepared_key IS NOT NULL UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_snapshot_candidate_files UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_registry_generation_files UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_registry_generation_releases")
-        .fetch(&mut *tx);
+    let (mut tx, snapshot) = cloud_persistence::begin_export_snapshot(&pool).await?;
+    let references = cloud_persistence::referenced_objects(&mut tx, MAX_OBJECTS).await?;
     let mut required: BTreeMap<String, (u64, String)> = BTreeMap::new();
-    while let Some(row) = rows.try_next().await? {
-        let key: String = row.try_get("object_key")?;
-        let version: String = row.try_get("version_id")?;
-        let size: i64 = row.try_get("size")?;
-        let hash: String = row.try_get("sha256")?;
+    for reference in references {
+        let key = reference.object_key;
+        let version = reference.version_id;
+        let size = reference.size;
+        let hash = reference.sha256;
         if !(1..=cloud_storage::MAX_ARTIFACT_SIZE).contains(&size)
             || !digest_ok(&hash)
             || version != hash
@@ -246,7 +238,6 @@ pub async fn backup(config: StorageConfig, database_url: &str, destination: &Pat
             return Err("too many referenced objects for one backup".into());
         }
     }
-    drop(rows);
     let mut dump_command = tokio::process::Command::new("pg_dump");
     let _ = configure_pg_command(&mut dump_command, database_url)?;
     let status = tokio::time::timeout(
@@ -412,8 +403,7 @@ pub async fn restore(config: StorageConfig, database_url: &str, backup: &Path) -
         .max_connections(1)
         .connect(database_url)
         .await?;
-    let occupied: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname <> 'information_schema') OR EXISTS (SELECT 1 FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND nspname NOT IN ('information_schema','public')) OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public') OR EXISTS (SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql')")
-        .fetch_one(&pool).await?;
+    let occupied = cloud_persistence::database_is_occupied(&pool).await?;
     if occupied {
         return Err("restore requires an empty target database".into());
     }

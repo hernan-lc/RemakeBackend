@@ -111,13 +111,15 @@ async fn scope(
     }
     // Serialize streams within a session and order delivery against revocation.
     // Both live lease generations are pinned, including across backend nodes.
-    let row = sqlx::query("SELECT s.device_id,g.revision,cp.endpoint_id AS controller_endpoint,hp.endpoint_id AS host_endpoint,cl.node_id AS controller_node,cl.fencing_token AS controller_fencing FROM cloud_remote_sessions s JOIN cloud_remote_grants g ON g.id=s.grant_id JOIN cloud_remote_hosts h ON h.id=s.host_id JOIN cloud_remote_devices cd ON cd.id=s.device_id JOIN cloud_remote_devices hd ON hd.id=$3 JOIN cloud_remote_peer_endpoints cp ON cp.device_id=cd.id JOIN cloud_remote_peer_endpoints hp ON hp.device_id=hd.id JOIN cloud_relay_leases cl ON cl.resource_kind='session' AND cl.resource_id=s.id AND cl.device_id=cd.id WHERE s.id=$1 AND s.host_id=$2 AND s.status='active' AND g.status='active' AND g.revision=s.grant_revision AND g.confirmed_revision=g.revision AND h.status='active' AND cd.status='active' AND hd.status='active' AND hd.kind='host' AND hd.host_id=h.id AND hd.owner_user_id=h.owner_user_id AND cp.expires_at>now() AND hp.expires_at>now() AND cl.expires_at>now() FOR UPDATE OF s FOR SHARE OF g,h,cd,hd,cl")
-        .bind(session).bind(actor.host).bind(host_device).fetch_optional(&mut **tx).await
-        .map_err(|_| "temporaryFailure")?.ok_or("revoked")?;
-    let controller: Uuid = row.get("device_id");
-    let revision: i64 = row.get("revision");
-    let controller_node: String = row.get("controller_node");
-    let controller_fencing: i64 = row.get("controller_fencing");
+    let row =
+        cloud_persistence::remote_tunnel::relay_tunnel_scope(tx, session, actor.host, host_device)
+            .await
+            .map_err(|_| "temporaryFailure")?
+            .ok_or("revoked")?;
+    let controller: Uuid = row.controller_device;
+    let revision: i64 = row.revision;
+    let controller_node: String = row.controller_node.clone();
+    let controller_fencing: i64 = row.controller_fencing;
     if matches!(actor.role, Role::Controller)
         && (actor.device != controller
             || actor.grant_revision != revision
@@ -126,16 +128,16 @@ async fn scope(
     {
         return Err("revoked");
     }
-    let host = sqlx::query("SELECT node_id,fencing_token FROM cloud_relay_leases WHERE resource_kind='host' AND resource_id=$1 AND device_id=$2 AND expires_at>now() FOR SHARE")
-        .bind(actor.host).bind(host_device).fetch_optional(&mut **tx).await.map_err(|_| "temporaryFailure")?;
+    let host = cloud_persistence::remote_tunnel::relay_host_lease(tx, actor.host, host_device)
+        .await
+        .map_err(|_| "temporaryFailure")?;
     // Missing target ownership is availability for a valid controller. A
     // missing or replaced sender lease never authorizes an old host socket.
     let host = host.ok_or(match actor.role {
         Role::Host => "revoked",
         Role::Controller => "peerOffline",
     })?;
-    let host_node: String = host.get("node_id");
-    let host_fencing: i64 = host.get("fencing_token");
+    let (host_node, host_fencing) = host;
     if matches!(actor.role, Role::Host) && (host_node != node || host_fencing != fencing) {
         return Err("revoked");
     }
@@ -146,8 +148,8 @@ async fn scope(
         controller_fencing,
         host_node,
         host_fencing,
-        controller_endpoint: row.get("controller_endpoint"),
-        host_endpoint: row.get("host_endpoint"),
+        controller_endpoint: row.controller_endpoint,
+        host_endpoint: row.host_endpoint,
     };
     Ok(scope)
 }
@@ -182,15 +184,10 @@ async fn forward(
     let mut tx = state.pool.begin().await.map_err(|_| "temporaryFailure")?;
     let host_device = match &input {
         Input::Open { announcement } => announcement.context.host_device_id,
-        _ => sqlx::query_scalar(
-            "SELECT host_device_id FROM cloud_remote_relay_tunnels WHERE id=$1 AND session_id=$2",
-        )
-        .bind(id)
-        .bind(session)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| "temporaryFailure")?
-        .ok_or("stale")?,
+        _ => cloud_persistence::remote_tunnel::relay_tunnel_host_device(&mut tx, id, session)
+            .await
+            .map_err(|_| "temporaryFailure")?
+            .ok_or("stale")?,
     };
     let scope = scope(
         &mut tx,
@@ -290,24 +287,36 @@ async fn open(
     }
     let expiry: chrono::DateTime<chrono::Utc> = match actor.role {
         Role::Controller => {
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_remote_relay_tunnels WHERE session_id=$1 AND expires_at>now() AND NOT closed")
-                .bind(c.session_id).fetch_one(&mut **tx).await.map_err(|_| "temporaryFailure")?;
-            if count >= 2 {
-                return Err("busy");
+            match cloud_persistence::remote_tunnel::insert_relay_tunnel(
+                tx,
+                c.negotiation_id,
+                c.session_id,
+                scope.host_device,
+                &scope.controller_endpoint,
+                &scope.host_endpoint,
+                scope.revision,
+                &scope.host_node,
+                &scope.controller_node,
+                scope.host_fencing,
+                scope.controller_fencing,
+                2,
+            )
+            .await
+            .map_err(|_| "temporaryFailure")?
+            {
+                cloud_persistence::remote_tunnel::RelayTunnelInsert::Inserted(expires) => expires,
+                cloud_persistence::remote_tunnel::RelayTunnelInsert::Busy => return Err("busy"),
+                cloud_persistence::remote_tunnel::RelayTunnelInsert::Stale => return Err("stale"),
             }
-            sqlx::query_scalar("INSERT INTO cloud_remote_relay_tunnels(id,session_id,host_device_id,controller_endpoint,host_endpoint,grant_revision,host_node,controller_node,host_fencing,controller_fencing) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO NOTHING RETURNING expires_at")
-                .bind(c.negotiation_id).bind(c.session_id).bind(scope.host_device)
-                .bind(&scope.controller_endpoint).bind(&scope.host_endpoint).bind(scope.revision)
-                .bind(&scope.host_node).bind(&scope.controller_node).bind(scope.host_fencing).bind(scope.controller_fencing)
-                .fetch_optional(&mut **tx).await.map_err(|_| "temporaryFailure")?.ok_or("stale")?
         }
         Role::Host => {
             let row = tunnel(tx, scope, c.negotiation_id, c.session_id).await?;
-            if row.get::<bool, _>("answered") {
+            if row.answered {
                 return Err("stale");
             }
-            sqlx::query_scalar("UPDATE cloud_remote_relay_tunnels SET answered=TRUE,expires_at=created_at+interval '8 hours' WHERE id=$1 RETURNING expires_at")
-                .bind(c.negotiation_id).fetch_one(&mut **tx).await.map_err(|_| "temporaryFailure")?
+            cloud_persistence::remote_tunnel::answer_relay_tunnel(tx, c.negotiation_id)
+                .await
+                .map_err(|_| "temporaryFailure")?
         }
     };
     Ok(
@@ -321,12 +330,23 @@ async fn tunnel(
     scope: &Scope,
     id: Uuid,
     session: Uuid,
-) -> Result<sqlx::postgres::PgRow, &'static str> {
-    sqlx::query("SELECT answered,controller_sequence,host_sequence FROM cloud_remote_relay_tunnels WHERE id=$1 AND session_id=$2 AND host_device_id=$3 AND grant_revision=$4 AND controller_endpoint=$5 AND host_endpoint=$6 AND host_node=$7 AND controller_node=$8 AND host_fencing=$9 AND controller_fencing=$10 AND expires_at>now() AND NOT closed FOR UPDATE")
-        .bind(id).bind(session).bind(scope.host_device).bind(scope.revision)
-        .bind(&scope.controller_endpoint).bind(&scope.host_endpoint).bind(&scope.host_node).bind(&scope.controller_node)
-        .bind(scope.host_fencing).bind(scope.controller_fencing).fetch_optional(&mut **tx).await
-        .map_err(|_| "temporaryFailure")?.ok_or("stale")
+) -> Result<cloud_persistence::remote_tunnel::RelayTunnelRow, &'static str> {
+    cloud_persistence::remote_tunnel::lock_relay_tunnel(
+        tx,
+        id,
+        session,
+        scope.host_device,
+        scope.revision,
+        &scope.controller_endpoint,
+        &scope.host_endpoint,
+        &scope.host_node,
+        &scope.controller_node,
+        scope.host_fencing,
+        scope.controller_fencing,
+    )
+    .await
+    .map_err(|_| "temporaryFailure")?
+    .ok_or("stale")
 }
 
 async fn advance(
@@ -339,23 +359,21 @@ async fn advance(
     close: bool,
 ) -> Result<(), &'static str> {
     let row = tunnel(tx, scope, id, session).await?;
-    let field = match actor.role {
-        Role::Host => "host_sequence",
-        Role::Controller => "controller_sequence",
+    let current_sequence = match actor.role {
+        Role::Host => row.host_sequence,
+        Role::Controller => row.controller_sequence,
     };
-    if (!close && !row.get::<bool, _>("answered")) || sequence != row.get::<i64, _>(field) {
+    if (!close && !row.answered) || sequence != current_sequence {
         return Err("stale");
     }
-    let query = match actor.role {
-        Role::Host => "UPDATE cloud_remote_relay_tunnels SET host_sequence=host_sequence+1,closed=$2 WHERE id=$1",
-        Role::Controller => "UPDATE cloud_remote_relay_tunnels SET controller_sequence=controller_sequence+1,closed=$2 WHERE id=$1",
-    };
-    sqlx::query(query)
-        .bind(id)
-        .bind(close)
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| "temporaryFailure")?;
+    cloud_persistence::remote_tunnel::advance_relay_tunnel(
+        tx,
+        id,
+        matches!(actor.role, Role::Host),
+        close,
+    )
+    .await
+    .map_err(|_| "temporaryFailure")?;
     Ok(())
 }
 

@@ -11,8 +11,10 @@ use better_auth::{
 };
 
 use crate::dual_auth::DualUser;
+use cloud_persistence::{
+    PublisherMemberRecord, PublisherRecord, PublisherStoreError, PublisherTransferRecord,
+};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Row, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -39,17 +41,34 @@ fn valid_namespace(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-// Do not send database errors to clients: they can include query details.
-fn internal(error: sqlx::Error) -> StatusCode {
-    tracing::error!(
-        error_class = "database",
-        "publisher operation failed: {}",
-        error
-            .as_database_error()
-            .map(|e| e.code().unwrap_or_default().into_owned())
-            .unwrap_or_default()
-    );
-    StatusCode::INTERNAL_SERVER_ERROR
+fn store_status(error: PublisherStoreError) -> StatusCode {
+    match error {
+        PublisherStoreError::Unauthorized => StatusCode::UNAUTHORIZED,
+        PublisherStoreError::NotFound => StatusCode::NOT_FOUND,
+        PublisherStoreError::Forbidden => StatusCode::FORBIDDEN,
+        PublisherStoreError::Conflict => StatusCode::CONFLICT,
+        PublisherStoreError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+        PublisherStoreError::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
+        PublisherStoreError::Database { message, code } => {
+            tracing::error!(
+                error_class = "database",
+                code = code.as_deref().unwrap_or_default(),
+                "publisher operation failed: {message}"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+impl From<PublisherRecord> for Publisher {
+    fn from(record: PublisherRecord) -> Self {
+        Self {
+            id: record.id,
+            namespace: record.namespace,
+            status: record.status,
+            role: record.role,
+        }
+    }
 }
 
 pub async fn create(
@@ -74,72 +93,24 @@ pub async fn create(
             better_auth_core::error::AuthError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         })?;
-    let id = Uuid::new_v4();
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    // Serialize creation by this user, including the count check. FK locking also
-    // makes a concurrent account deletion wait for the transaction.
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM \"user\" WHERE id=$1 FOR UPDATE")
-            .bind(&principal.user.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal)?;
-    if exists.is_none() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_publisher_memberships m JOIN cloud_publishers p ON p.id=m.publisher_id WHERE m.user_id=$1 AND m.role='owner' AND p.status='pending'").bind(&principal.user.id).fetch_one(&mut *tx).await.map_err(internal)?;
-    if pending >= 10 {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    let inserted = sqlx::query(
-        "INSERT INTO cloud_publishers (id, namespace, status) VALUES ($1, $2, 'pending')",
-    )
-    .bind(id)
-    .bind(&input.namespace)
-    .execute(&mut *tx)
-    .await;
-    if let Err(error) = inserted {
-        if error
-            .as_database_error()
-            .is_some_and(|e| e.is_unique_violation())
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        return Err(internal(error));
-    }
-    sqlx::query("INSERT INTO cloud_publisher_memberships (publisher_id, user_id, role) VALUES ($1, $2, 'owner')")
-        .bind(id).bind(&principal.user.id).execute(&mut *tx).await.map_err(internal)?;
-    sqlx::query("INSERT INTO cloud_audit_events (id, actor_user_id, publisher_id, action) VALUES ($1, $2, $3, 'publisher.requested')")
-        .bind(Uuid::new_v4()).bind(&principal.user.id).bind(id).execute(&mut *tx).await.map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(Publisher {
-            id,
-            namespace: input.namespace,
-            status: "pending".into(),
-            role: "owner".into(),
-        }),
-    ))
+    let record = state
+        .publishers
+        .create_pending(&principal.user.id, &input.namespace)
+        .await
+        .map_err(store_status)?;
+    Ok((StatusCode::CREATED, Json(Publisher::from(record))))
 }
 
 pub async fn list(
     DualUser(principal): DualUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Publisher>>, StatusCode> {
-    let rows = sqlx::query("SELECT p.id, p.namespace, p.status, m.role FROM cloud_publishers p JOIN cloud_publisher_memberships m ON m.publisher_id = p.id WHERE m.user_id = $1 ORDER BY p.namespace")
-        .bind(&principal.user.id).fetch_all(&state.pool).await.map_err(internal)?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| Publisher {
-                id: r.get("id"),
-                namespace: r.get("namespace"),
-                status: r.get("status"),
-                role: r.get("role"),
-            })
-            .collect(),
-    ))
+    let records = state
+        .publishers
+        .list_for_user(&principal.user.id)
+        .await
+        .map_err(store_status)?;
+    Ok(Json(records.into_iter().map(Publisher::from).collect()))
 }
 
 #[derive(Serialize)]
@@ -148,43 +119,19 @@ pub struct Member {
     role: String,
 }
 
+impl From<PublisherMemberRecord> for Member {
+    fn from(record: PublisherMemberRecord) -> Self {
+        Self {
+            user_id: record.user_id,
+            role: record.role,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetMember {
     role: String,
-}
-
-// Serialize all membership changes for a publisher, including permission checks.
-// This prevents an authorization decision based on a membership concurrently revoked.
-async fn lock_publisher<'a>(
-    tx: &mut Transaction<'a, Postgres>,
-    id: Uuid,
-    actor: &str,
-    owner_only: bool,
-) -> Result<(), StatusCode> {
-    let exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM cloud_publishers WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(internal)?;
-    if exists.is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(actor)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    match role.as_deref() {
-        None => Err(StatusCode::NOT_FOUND),
-        Some("owner") => Ok(()),
-        Some(_) if !owner_only => Ok(()),
-        Some(_) => Err(StatusCode::FORBIDDEN),
-    }
 }
 
 /// Remove an unused namespace while retaining its audit history.
@@ -193,42 +140,11 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, true).await?;
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id<>$2)
-          OR EXISTS(SELECT 1 FROM cloud_publisher_keys WHERE publisher_id=$1)
-          OR EXISTS(SELECT 1 FROM cloud_publisher_key_challenges WHERE publisher_id=$1)
-          OR EXISTS(SELECT 1 FROM cloud_upload_sessions WHERE publisher_id=$1)
-          OR EXISTS(SELECT 1 FROM cloud_plugin_releases WHERE publisher_id=$1)
-          OR EXISTS(SELECT 1 FROM cloud_publisher_transfers WHERE publisher_id=$1)
-          OR EXISTS(SELECT 1 FROM cloud_step_up_grants WHERE publisher_id=$1)
-          OR EXISTS(SELECT 1 FROM cloud_step_up_oauth_states WHERE publisher_id=$1)",
-    )
-    .bind(id)
-    .bind(&principal.user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if blocked {
-        return Err(StatusCode::CONFLICT);
-    }
-    sqlx::query("UPDATE cloud_audit_events SET deleted_publisher_id=publisher_id, publisher_id=NULL WHERE publisher_id=$1")
-        .bind(id).execute(&mut *tx).await.map_err(internal)?;
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,deleted_publisher_id,action) VALUES($1,$2,$3,'publisher.deleted')")
-        .bind(Uuid::new_v4()).bind(&principal.user.id).bind(id).execute(&mut *tx).await.map_err(internal)?;
-    sqlx::query("DELETE FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2")
-        .bind(id)
-        .bind(&principal.user.id)
-        .execute(&mut *tx)
+    state
+        .publishers
+        .delete_unused(&principal.user.id, id)
         .await
-        .map_err(internal)?;
-    sqlx::query("DELETE FROM cloud_publishers WHERE id=$1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -237,19 +153,12 @@ pub async fn members(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<Member>>, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, false).await?;
-    let rows = sqlx::query("SELECT user_id, role FROM cloud_publisher_memberships WHERE publisher_id = $1 ORDER BY user_id")
-        .bind(id).fetch_all(&mut *tx).await.map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| Member {
-                user_id: row.get("user_id"),
-                role: row.get("role"),
-            })
-            .collect(),
-    ))
+    let records = state
+        .publishers
+        .members(&principal.user.id, id)
+        .await
+        .map_err(store_status)?;
+    Ok(Json(records.into_iter().map(Member::from).collect()))
 }
 
 pub async fn set_member(
@@ -264,54 +173,11 @@ pub async fn set_member(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, true).await?;
-    let old: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(&user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if old.as_deref() == Some("owner") {
-        return Err(StatusCode::CONFLICT);
-    }
-    if old.is_none() {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM cloud_publisher_memberships WHERE publisher_id=$1",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
+    state
+        .publishers
+        .set_member(&principal.user.id, id, &user_id, &input.role)
         .await
-        .map_err(internal)?;
-        if count >= 1000 {
-            return Err(StatusCode::INSUFFICIENT_STORAGE);
-        }
-    }
-    // Better Auth owns identities. Never create a membership for an unknown user.
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id = $1)")
-        .bind(&user_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(internal)?;
-    if !exists {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if old.as_deref() != Some(input.role.as_str()) {
-        sqlx::query("INSERT INTO cloud_publisher_memberships (publisher_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (publisher_id, user_id) DO UPDATE SET role = EXCLUDED.role")
-            .bind(id).bind(&user_id).bind(&input.role).execute(&mut *tx).await.map_err(internal)?;
-        audit_member(
-            &mut tx,
-            id,
-            &principal.user.id,
-            &user_id,
-            old.as_deref(),
-            Some(&input.role),
-        )
-        .await?;
-    }
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -320,31 +186,11 @@ pub async fn remove_member(
     State(state): State<AppState>,
     Path((id, user_id)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, true).await?;
-    let old: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(&user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if old.as_deref() == Some("owner") {
-        return Err(StatusCode::CONFLICT);
-    }
-    if let Some(old) = old {
-        sqlx::query(
-            "DELETE FROM cloud_publisher_memberships WHERE publisher_id = $1 AND user_id = $2",
-        )
-        .bind(id)
-        .bind(&user_id)
-        .execute(&mut *tx)
+    state
+        .publishers
+        .remove_member(&principal.user.id, id, &user_id)
         .await
-        .map_err(internal)?;
-        audit_member(&mut tx, id, &principal.user.id, &user_id, Some(&old), None).await?;
-    }
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -354,35 +200,11 @@ pub async fn leave(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, false).await?;
-    let role: String = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(&principal.user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if role == "owner" {
-        return Err(StatusCode::CONFLICT);
-    }
-    sqlx::query("DELETE FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2")
-        .bind(id)
-        .bind(&principal.user.id)
-        .execute(&mut *tx)
+    state
+        .publishers
+        .leave(&principal.user.id, id)
         .await
-        .map_err(internal)?;
-    audit_member(
-        &mut tx,
-        id,
-        &principal.user.id,
-        &principal.user.id,
-        Some(&role),
-        None,
-    )
-    .await?;
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -400,6 +222,16 @@ pub struct Transfer {
     recipient_user_id: String,
 }
 
+impl From<PublisherTransferRecord> for Transfer {
+    fn from(record: PublisherTransferRecord) -> Self {
+        Self {
+            id: record.id,
+            offered_by: record.offered_by,
+            recipient_user_id: record.recipient_user_id,
+        }
+    }
+}
+
 pub async fn offer_transfer(
     AuthUser(principal): AuthUser,
     State(state): State<AppState>,
@@ -412,32 +244,12 @@ pub async fn offer_transfer(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, true).await?;
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(&input.recipient_user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if role.is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if role.as_deref() == Some("owner") {
-        return Err(StatusCode::CONFLICT);
-    }
-    let transfer = Transfer {
-        id: Uuid::new_v4(),
-        offered_by: principal.user.id.clone(),
-        recipient_user_id: input.recipient_user_id,
-    };
-    sqlx::query("INSERT INTO cloud_publisher_transfers(id,publisher_id,offered_by,recipient) VALUES($1,$2,$3,$4) ON CONFLICT (publisher_id) DO UPDATE SET id=EXCLUDED.id,offered_by=EXCLUDED.offered_by,recipient=EXCLUDED.recipient,created_at=now(),expires_at=now()+interval '24 hours'")
-        .bind(transfer.id).bind(id).bind(&transfer.offered_by).bind(&transfer.recipient_user_id).execute(&mut *tx).await.map_err(internal)?;
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,subject_id) VALUES($1,$2,$3,'publisher.transfer_offered',$4,$5)").bind(Uuid::new_v4()).bind(&transfer.offered_by).bind(id).bind(&transfer.recipient_user_id).bind(transfer.id).execute(&mut *tx).await.map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    Ok((StatusCode::CREATED, Json(transfer)))
+    let transfer = state
+        .publishers
+        .offer_transfer(&principal.user.id, id, &input.recipient_user_id)
+        .await
+        .map_err(store_status)?;
+    Ok((StatusCode::CREATED, Json(Transfer::from(transfer))))
 }
 
 pub async fn current_transfer(
@@ -445,16 +257,12 @@ pub async fn current_transfer(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Transfer>, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, false).await?;
-    let row = sqlx::query("SELECT id,offered_by,recipient FROM cloud_publisher_transfers WHERE publisher_id=$1 AND expires_at>now() AND ($2=offered_by OR $2=recipient)").bind(id).bind(&principal.user.id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
-    let transfer = Transfer {
-        id: row.get("id"),
-        offered_by: row.get("offered_by"),
-        recipient_user_id: row.get("recipient"),
-    };
-    tx.commit().await.map_err(internal)?;
-    Ok(Json(transfer))
+    let transfer = state
+        .publishers
+        .current_transfer(&principal.user.id, id)
+        .await
+        .map_err(store_status)?;
+    Ok(Json(Transfer::from(transfer)))
 }
 
 pub async fn cancel_transfer(
@@ -462,19 +270,11 @@ pub async fn cancel_transfer(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, true).await?;
-    let removed = sqlx::query(
-        "DELETE FROM cloud_publisher_transfers WHERE publisher_id=$1 RETURNING id,recipient",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if let Some(row) = removed {
-        sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,subject_id) VALUES($1,$2,$3,'publisher.transfer_cancelled',$4,$5)").bind(Uuid::new_v4()).bind(&principal.user.id).bind(id).bind(row.get::<String,_>("recipient")).bind(row.get::<Uuid,_>("id")).execute(&mut *tx).await.map_err(internal)?;
-    }
-    tx.commit().await.map_err(internal)?;
+    state
+        .publishers
+        .cancel_transfer(&principal.user.id, id)
+        .await
+        .map_err(store_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -483,87 +283,12 @@ pub async fn accept_transfer(
     State(state): State<AppState>,
     Path((id, transfer_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    lock_publisher(&mut tx, id, &principal.user.id, false).await?;
-    let offered_by: Option<String> = sqlx::query_scalar("SELECT offered_by FROM cloud_publisher_transfers WHERE publisher_id=$1 AND id=$2 AND recipient=$3 AND expires_at>now()").bind(id).bind(transfer_id).bind(&principal.user.id).fetch_optional(&mut *tx).await.map_err(internal)?;
-    let offered_by = offered_by.ok_or(StatusCode::NOT_FOUND)?;
-    let issuer_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(&offered_by)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let recipient_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(&principal.user.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if issuer_role.as_deref() != Some("owner")
-        || recipient_role.as_deref().is_none_or(|r| r == "owner")
-    {
-        return Err(StatusCode::CONFLICT);
-    }
-    sqlx::query(
-        "UPDATE cloud_publisher_memberships SET role='admin' WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(&offered_by)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
-    sqlx::query(
-        "UPDATE cloud_publisher_memberships SET role='owner' WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(&principal.user.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
-    sqlx::query("DELETE FROM cloud_publisher_transfers WHERE publisher_id=$1 AND id=$2")
-        .bind(id)
-        .bind(transfer_id)
-        .execute(&mut *tx)
+    state
+        .publishers
+        .accept_transfer(&principal.user.id, id, transfer_id)
         .await
-        .map_err(internal)?;
-    audit_member(
-        &mut tx,
-        id,
-        &principal.user.id,
-        &offered_by,
-        Some("owner"),
-        Some("admin"),
-    )
-    .await?;
-    audit_member(
-        &mut tx,
-        id,
-        &principal.user.id,
-        &principal.user.id,
-        recipient_role.as_deref(),
-        Some("owner"),
-    )
-    .await?;
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,subject_id) VALUES($1,$2,$3,'publisher.transfer_accepted',$4,$5)").bind(Uuid::new_v4()).bind(&principal.user.id).bind(id).bind(&offered_by).bind(transfer_id).execute(&mut *tx).await.map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_status)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn audit_member(
-    tx: &mut Transaction<'_, Postgres>,
-    publisher: Uuid,
-    actor: &str,
-    target: &str,
-    old: Option<&str>,
-    new: Option<&str>,
-) -> Result<(), StatusCode> {
-    sqlx::query("INSERT INTO cloud_audit_events (id, actor_user_id, publisher_id, action, target_user_id, old_role, new_role) VALUES ($1, $2, $3, 'publisher.membership_changed', $4, $5, $6)")
-        .bind(Uuid::new_v4()).bind(actor).bind(publisher).bind(target).bind(old).bind(new).execute(&mut **tx).await.map_err(internal)?;
-    Ok(())
 }
 
 #[cfg(test)]

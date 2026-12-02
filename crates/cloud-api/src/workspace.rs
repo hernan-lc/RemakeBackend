@@ -1,4 +1,9 @@
 //! Versioned workspace synchronization, isolated from the plugin-only v1 feed.
+//!
+//! HTTP handlers own collection/key validation, rate limits, ETag parsing and
+//! response contracts. Cursor assignment, epoch fencing, quotas, no-op
+//! detection, change-feed writes, and retention are composed transactionally
+//! in `cloud-persistence`.
 use crate::{dual_auth::DualUser, portable, AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -6,9 +11,12 @@ use axum::{
     Json,
 };
 pub use cloud_contracts::WorkspaceRecord as Record;
+use cloud_persistence::{
+    WorkspaceMutation, WorkspaceQuota, WorkspaceRepository, WorkspaceStoreError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 
 pub const MAX_RECORDS: i64 = 1000;
 pub const MAX_BYTES: i64 = 8 * 1024 * 1024;
@@ -19,6 +27,24 @@ pub(crate) fn db(_: sqlx::Error) -> StatusCode {
     tracing::error!("cloud workspace database operation failed");
     StatusCode::INTERNAL_SERVER_ERROR
 }
+
+fn store_error(error: WorkspaceStoreError) -> StatusCode {
+    match error {
+        WorkspaceStoreError::BadRequest => StatusCode::BAD_REQUEST,
+        WorkspaceStoreError::Conflict => StatusCode::CONFLICT,
+        WorkspaceStoreError::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
+        WorkspaceStoreError::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+        WorkspaceStoreError::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
+        WorkspaceStoreError::Gone => StatusCode::GONE,
+        WorkspaceStoreError::InvalidData => {
+            tracing::error!("workspace stored data is invalid or unsupported");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        WorkspaceStoreError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        WorkspaceStoreError::Database(error) => db(error),
+    }
+}
+
 pub(crate) async fn limit(
     state: &AppState,
     user: &str,
@@ -42,18 +68,6 @@ pub(crate) async fn limit(
         })
 }
 
-pub(crate) fn record(row: sqlx::postgres::PgRow) -> Record {
-    Record {
-        collection: row.get("collection"),
-        key: row.get("key"),
-        revision: row.get("revision"),
-        deleted: row.get("deleted"),
-        value: row.get("value"),
-    }
-}
-pub(crate) fn valid_record(record: &Record, cursor: i64) -> bool {
-    record.valid(cursor)
-}
 pub(crate) fn etag(revision: i64) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -62,6 +76,7 @@ pub(crate) fn etag(revision: i64) -> HeaderMap {
     );
     headers
 }
+
 /// None means create-only; Some(n) means replace exactly revision n.
 pub(crate) fn precondition(headers: &HeaderMap) -> Result<Option<i64>, StatusCode> {
     let matches: Vec<_> = headers.get_all(header::IF_MATCH).iter().collect();
@@ -105,17 +120,28 @@ fn request_epoch(headers: &HeaderMap) -> Result<Option<i64>, StatusCode> {
     }
 }
 
+fn quota_for(limits: crate::plans::PlanLimits) -> WorkspaceQuota {
+    WorkspaceQuota {
+        max_records: limits.max_records,
+        max_bytes: limits.max_bytes,
+        max_changes: limits.max_changes,
+        max_change_bytes: limits.max_change_bytes,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     after: Option<String>,
 }
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
     records: Vec<Record>,
     next_after: Option<String>,
 }
+
 pub async fn list(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -131,19 +157,13 @@ pub async fn list(
         return Err(StatusCode::BAD_REQUEST);
     }
     limit(&state, &user.user.id, "read", 300).await?;
-    let rows = sqlx::query(r#"SELECT r.collection,r.key,r.revision,r.deleted,r.value,COALESCE(c.cursor,0) AS observed_cursor FROM cloud_workspace_records r LEFT JOIN cloud_workspace_cursors c ON c.user_id=r.user_id WHERE r.user_id=$1 AND r.collection=$2 AND r.key COLLATE "C">$3 ORDER BY r.key COLLATE "C" LIMIT $4"#)
-        .bind(&user.user.id).bind(collection).bind(page.after.unwrap_or_default()).bind(PAGE + 1).fetch_all(&state.pool).await.map_err(db)?;
+    let rows = state
+        .workspace_store
+        .list(&user.user.id, &collection, page.after, PAGE + 1)
+        .await
+        .map_err(store_error)?;
     let more = rows.len() > PAGE as usize;
-    let mut records = Vec::with_capacity(rows.len());
-    for row in rows {
-        let observed_cursor: i64 = row.get("observed_cursor");
-        let value = record(row);
-        if !valid_record(&value, observed_cursor) {
-            tracing::error!("workspace listing contains invalid or unsupported data");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        records.push(value);
-    }
+    let mut records: Vec<_> = rows.into_iter().map(|row| row.record).collect();
     records.truncate(PAGE as usize);
     let next_after = if more {
         records.last().map(|r| r.key.clone())
@@ -155,6 +175,7 @@ pub async fn list(
         next_after,
     }))
 }
+
 pub async fn get(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -164,16 +185,16 @@ pub async fn get(
         return Err(StatusCode::BAD_REQUEST);
     }
     limit(&state, &user.user.id, "read", 300).await?;
-    let row = sqlx::query("SELECT r.collection,r.key,r.revision,r.deleted,r.value,COALESCE(c.cursor,0) AS observed_cursor FROM cloud_workspace_records r LEFT JOIN cloud_workspace_cursors c ON c.user_id=r.user_id WHERE r.user_id=$1 AND r.collection=$2 AND r.key=$3")
-        .bind(&user.user.id).bind(collection).bind(key).fetch_optional(&state.pool).await.map_err(db)?.ok_or(StatusCode::NOT_FOUND)?;
-    let observed_cursor: i64 = row.get("observed_cursor");
-    let r = record(row);
-    if !valid_record(&r, observed_cursor) {
-        tracing::error!("workspace record contains invalid or unsupported data");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    Ok((etag(r.revision), Json(r)))
+    let row = state
+        .workspace_store
+        .get(&user.user.id, &collection, &key)
+        .await
+        .map_err(store_error)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let record = row.record;
+    Ok((etag(record.revision), Json(record)))
 }
+
 pub async fn put(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -197,6 +218,7 @@ pub async fn put(
     )
     .await
 }
+
 pub async fn delete(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -219,6 +241,7 @@ pub async fn delete(
     )
     .await
 }
+
 async fn mutate(
     state: &AppState,
     user: &str,
@@ -230,118 +253,33 @@ async fn mutate(
 ) -> Result<(StatusCode, HeaderMap, Json<Record>), StatusCode> {
     limit(state, user, "write", 120).await?;
     let limits = crate::plans::limits_for(&state.pool, user).await;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    // JSONB normalizes numeric representations. Validate and acknowledge the
-    // exact typed value that subsequent GET/snapshot/feed reads will decode.
-    let value = match value {
-        Some(input) => {
-            let stored: Value = sqlx::query_scalar("SELECT $1::jsonb")
-                .bind(input)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db)?;
-            if !portable::validate(&collection, &key, &stored) {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Some(stored)
-        }
-        None => None,
-    };
-    sqlx::query("INSERT INTO cloud_workspace_cursors(user_id) VALUES($1) ON CONFLICT DO NOTHING")
-        .bind(user)
-        .execute(&mut *tx)
+    let outcome = state
+        .workspace_store
+        .mutate(
+            user,
+            collection,
+            key,
+            value,
+            expected,
+            epoch,
+            quota_for(limits),
+        )
         .await
-        .map_err(db)?;
-    let row = sqlx::query(
-        "SELECT cursor,write_epoch,write_epoch_required FROM cloud_workspace_cursors WHERE user_id=$1 FOR UPDATE",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    let current_cursor: i64 = row.get("cursor");
-    let current_epoch: i64 = row.get("write_epoch");
-    let epoch_required: bool = row.get("write_epoch_required");
-    if epoch_required && epoch.is_none() {
-        return Err(StatusCode::PRECONDITION_REQUIRED);
-    }
-    if epoch.is_some_and(|epoch| epoch != current_epoch) {
-        return Err(StatusCode::PRECONDITION_FAILED);
-    }
-    let previous = sqlx::query("SELECT collection,key,revision,value,deleted FROM cloud_workspace_records WHERE user_id=$1 AND collection=$2 AND key=$3").bind(user).bind(&collection).bind(&key).fetch_optional(&mut *tx).await.map_err(db)?.map(record);
-    if previous
-        .as_ref()
-        .is_some_and(|value| !valid_record(value, current_cursor))
-    {
-        tracing::error!("workspace write encountered an invalid stored record");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    let revision = previous.as_ref().map(|r| r.revision);
-    if expected != revision {
-        return Err(StatusCode::CONFLICT);
-    }
-    // A retried no-op preserves its revision and does not create a sync loop.
-    if previous.as_ref().is_some_and(|r| {
-        let same_value = match (r.value.as_ref(), value.as_ref()) {
-            (Some(previous), Some(next)) => portable::values_equivalent(previous, next),
-            (None, None) => true,
-            _ => false,
-        };
-        same_value && r.deleted == value.is_none()
-    }) {
-        let revision = revision.expect("existing revision");
-        tx.commit().await.map_err(db)?;
-        return Ok((
-            StatusCode::OK,
-            etag(revision),
-            Json(Record {
-                collection,
-                key,
-                revision,
-                deleted: value.is_none(),
-                value: previous.as_ref().expect("existing record").value.clone(),
-            }),
-        ));
-    }
-    let quota = sqlx::query("SELECT count(*) AS records, COALESCE(sum(octet_length(value::text)),0)::bigint AS bytes FROM cloud_workspace_records WHERE user_id=$1").bind(user).fetch_one(&mut *tx).await.map_err(db)?;
-    let previous_bytes: i64 = sqlx::query_scalar("SELECT COALESCE(octet_length(value::text),0)::bigint FROM cloud_workspace_records WHERE user_id=$1 AND collection=$2 AND key=$3").bind(user).bind(&collection).bind(&key).fetch_optional(&mut *tx).await.map_err(db)?.unwrap_or(0);
-    let new_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(octet_length($1::jsonb::text),0)::bigint")
-            .bind(&value)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-    if (previous.is_none() && quota.get::<i64, _>("records") >= limits.max_records)
-        || quota.get::<i64, _>("bytes") - previous_bytes + new_bytes > limits.max_bytes
-    {
-        return Err(StatusCode::INSUFFICIENT_STORAGE);
-    }
-    let revision: i64 = sqlx::query_scalar(
-        "UPDATE cloud_workspace_cursors SET cursor=cursor+1 WHERE user_id=$1 RETURNING cursor",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    let deleted = value.is_none();
-    sqlx::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=EXCLUDED.revision,value=EXCLUDED.value,deleted=EXCLUDED.deleted").bind(user).bind(&collection).bind(&key).bind(revision).bind(&value).bind(deleted).execute(&mut *tx).await.map_err(db)?;
-    sqlx::query("INSERT INTO cloud_workspace_changes(user_id,cursor,collection,key,value,deleted) VALUES($1,$2,$3,$4,$5,$6)").bind(user).bind(revision).bind(&collection).bind(&key).bind(&value).bind(deleted).execute(&mut *tx).await.map_err(db)?;
-    sqlx::query("DELETE FROM cloud_workspace_changes WHERE user_id=$1 AND cursor IN (SELECT cursor FROM (SELECT cursor, row_number() OVER (ORDER BY cursor DESC) AS n, sum(COALESCE(octet_length(value::text),0)+256) OVER (ORDER BY cursor DESC) AS bytes FROM cloud_workspace_changes WHERE user_id=$1) retained WHERE n>$2 OR bytes>$3)").bind(user).bind(limits.max_changes).bind(limits.max_change_bytes).execute(&mut *tx).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
+        .map_err(store_error)?;
+    let (created, record) = match outcome {
+        WorkspaceMutation::Unchanged(record) | WorkspaceMutation::Updated(record) => {
+            (false, record)
+        }
+        WorkspaceMutation::Created(record) => (true, record),
+    };
     Ok((
-        if previous.is_none() {
+        if created {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         },
-        etag(revision),
-        Json(Record {
-            collection,
-            key,
-            revision,
-            deleted,
-            value,
-        }),
+        etag(record.revision),
+        Json(record),
     ))
 }
 
@@ -350,18 +288,17 @@ async fn mutate(
 pub struct ChangesQuery {
     cursor: Option<i64>,
 }
+
 pub async fn head(
     DualUser(user): DualUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, StatusCode> {
     limit(&state, &user.user.id, "read", 300).await?;
-    let cursor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT cursor FROM cloud_workspace_cursors WHERE user_id=$1),0)",
-    )
-    .bind(&user.user.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(db)?;
+    let cursor = state
+        .workspace_store
+        .head(&user.user.id)
+        .await
+        .map_err(store_error)?;
     Ok(Json(serde_json::json!({"cursor":cursor})))
 }
 
@@ -372,70 +309,47 @@ pub async fn write_epoch(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, StatusCode> {
     limit(&state, &user.user.id, "read", 300).await?;
-    let row = sqlx::query(
-        "SELECT COALESCE((SELECT write_epoch FROM cloud_workspace_cursors WHERE user_id=$1),0) AS write_epoch, COALESCE((SELECT write_epoch_required FROM cloud_workspace_cursors WHERE user_id=$1),false) AS write_epoch_required",
-    )
-    .bind(&user.user.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(db)?;
-    let epoch: i64 = row.get("write_epoch");
-    let required: bool = row.get("write_epoch_required");
+    let (epoch, required) = state
+        .workspace_store
+        .write_epoch(&user.user.id)
+        .await
+        .map_err(store_error)?;
     Ok(Json(
         serde_json::json!({"writeEpoch": epoch.to_string(), "epochRequired": required}),
     ))
 }
 
-/// Serialize with all workspace mutations for this account. Once committed,
-/// mutations carrying an earlier epoch cannot commit, even if their HTTP
-/// handler has not reached PostgreSQL yet. Unfenced legacy writes are not
-/// covered by this guarantee.
+/// Serialize with all workspace mutations for this account.
 pub async fn write_barrier(
     DualUser(user): DualUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, StatusCode> {
     limit(&state, &user.user.id, "write", 120).await?;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    sqlx::query("INSERT INTO cloud_workspace_cursors(user_id) VALUES($1) ON CONFLICT DO NOTHING")
-        .bind(&user.user.id)
-        .execute(&mut *tx)
+    let next = state
+        .workspace_store
+        .advance_write_epoch(&user.user.id, false)
         .await
-        .map_err(db)?;
-    let next: Option<i64> = sqlx::query_scalar(
-        "UPDATE cloud_workspace_cursors SET write_epoch=write_epoch+1 WHERE user_id=$1 AND write_epoch<9223372036854775807 RETURNING write_epoch",
-    )
-    .bind(&user.user.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db)?;
-    let next = next.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    tx.commit().await.map_err(db)?;
+        .map_err(store_error)?;
     Ok(Json(serde_json::json!({"writeEpoch": next.to_string()})))
 }
 
-/// One-way account transition. It must be explicitly requested after the
-/// client has assessed the impact on older devices. Epoch advancement and
-/// policy activation use the same lock and transaction as workspace writes.
+/// One-way account transition. Epoch advancement and policy activation use the
+/// same lock and transaction as workspace writes.
 pub async fn require_write_epoch(
     DualUser(user): DualUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, StatusCode> {
     limit(&state, &user.user.id, "write", 120).await?;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    sqlx::query("INSERT INTO cloud_workspace_cursors(user_id) VALUES($1) ON CONFLICT DO NOTHING")
-        .bind(&user.user.id)
-        .execute(&mut *tx)
+    let next = state
+        .workspace_store
+        .advance_write_epoch(&user.user.id, true)
         .await
-        .map_err(db)?;
-    let next: Option<i64> = sqlx::query_scalar(
-        "UPDATE cloud_workspace_cursors SET write_epoch=write_epoch+1,write_epoch_required=true WHERE user_id=$1 AND write_epoch<9223372036854775807 RETURNING write_epoch",
-    ).bind(&user.user.id).fetch_optional(&mut *tx).await.map_err(db)?;
-    let next = next.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    tx.commit().await.map_err(db)?;
+        .map_err(store_error)?;
     Ok(Json(
         serde_json::json!({"writeEpoch": next.to_string(), "epochRequired": true}),
     ))
 }
+
 pub async fn changes(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -446,77 +360,25 @@ pub async fn changes(
         return Err(StatusCode::BAD_REQUEST);
     }
     limit(&state, &user.user.id, "read", 300).await?;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    let current: Option<i64> =
-        sqlx::query_scalar("SELECT cursor FROM cloud_workspace_cursors WHERE user_id=$1 FOR SHARE")
-            .bind(&user.user.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-    let Some(current) = current else {
-        if cursor != 0 {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        return Ok(Json(
-            serde_json::json!({"changes":[],"cursor":0,"has_more":false}),
-        ));
-    };
-    if cursor > current {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let earliest: Option<i64> =
-        sqlx::query_scalar("SELECT min(cursor) FROM cloud_workspace_changes WHERE user_id=$1")
-            .bind(&user.user.id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-    if earliest.is_some_and(|first| cursor < first.saturating_sub(1))
-        || (earliest.is_none() && cursor < current)
-    {
-        return Err(StatusCode::GONE);
-    }
-    let rows = sqlx::query("SELECT collection,key,cursor AS revision,deleted,value FROM cloud_workspace_changes WHERE user_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3").bind(&user.user.id).bind(cursor).bind(PAGE+1).fetch_all(&mut *tx).await.map_err(db)?;
-    let more = rows.len() > PAGE as usize;
-    let mut changes: Vec<_> = rows.into_iter().map(record).collect();
-    if changes.iter().any(|r| !valid_record(r, current)) {
-        tracing::error!("workspace change history contains invalid or unsupported data");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if !crate::sync::complete_feed_page(cursor, current, changes.iter().map(|r| r.revision), more) {
-        tracing::error!("workspace change history has a missing or invalid cursor");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    changes.truncate(PAGE as usize);
-    let cursor = changes.last().map_or(cursor, |r| r.revision);
-    tx.commit().await.map_err(db)?;
+    let page = state
+        .workspace_store
+        .changes(&user.user.id, cursor, PAGE)
+        .await
+        .map_err(store_error)?;
     Ok(Json(
-        serde_json::json!({"changes":changes,"cursor":cursor,"has_more":more}),
+        serde_json::json!({"changes":page.changes,"cursor":page.cursor,"has_more":page.has_more}),
     ))
 }
+
 pub(crate) async fn snapshot(pool: &PgPool, user: &str) -> Result<Value, StatusCode> {
     let limits = crate::plans::limits_for(pool, user).await;
-    let mut tx = pool.begin().await.map_err(db)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
+    let snapshot = cloud_persistence::SqlxWorkspaceRepository::new(pool.clone())
+        .snapshot(user, limits.max_records)
         .await
-        .map_err(db)?;
-    let cursor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT cursor FROM cloud_workspace_cursors WHERE user_id=$1),0)",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    let rows = sqlx::query("SELECT collection,key,revision,deleted,value FROM cloud_workspace_records WHERE user_id=$1 ORDER BY collection,key LIMIT $2").bind(user).bind(limits.max_records+1).fetch_all(&mut *tx).await.map_err(db)?;
-    let records: Vec<_> = rows.into_iter().map(record).collect();
-    if records.len() > limits.max_records as usize
-        || records.iter().any(|r| !valid_record(r, cursor))
-    {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    tx.commit().await.map_err(db)?;
-    Ok(serde_json::json!({"schemaVersion":2,"cursor":cursor,"records":records}))
+        .map_err(store_error)?;
+    Ok(serde_json::json!({"schemaVersion":2,"cursor":snapshot.cursor,"records":snapshot.records}))
 }
+
 pub async fn export(
     DualUser(user): DualUser,
     State(state): State<AppState>,

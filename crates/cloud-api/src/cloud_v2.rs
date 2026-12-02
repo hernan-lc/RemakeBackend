@@ -8,7 +8,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -175,6 +174,15 @@ fn validate_query(q: &CatalogQuery) -> Result<(), StatusCode> {
     }
     Ok(())
 }
+fn catalog_store_status(error: cloud_persistence::CatalogStoreError) -> StatusCode {
+    match error {
+        cloud_persistence::CatalogStoreError::Database { message } => {
+            tracing::error!(error = %message, "catalog database operation failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 async fn catalog_data(
     state: &AppState,
     query: CatalogQuery,
@@ -187,42 +195,52 @@ async fn catalog_data(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut tx = state.pool.begin().await.map_err(workspace::db)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(workspace::db)?;
-    let generation: Option<i64> = if let Some(generation) = query.generation {
-        sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE generation=$1 AND status IN ('active','superseded','rolled_back')").bind(generation).fetch_optional(&mut *tx).await.map_err(workspace::db)?
-    } else {
-        sqlx::query_scalar(
-            "SELECT generation FROM cloud_registry_generations WHERE status='active'",
+    let requested_generation = query.generation;
+    let Some(page) = state
+        .catalog
+        .plugin_catalog_page(
+            query.generation,
+            id.as_deref(),
+            query.after.as_deref(),
+            query.q.as_deref(),
+            query.target.as_deref(),
         )
-        .fetch_optional(&mut *tx)
         .await
-        .map_err(workspace::db)?
-    };
-    let Some(generation) = generation else {
-        if id.is_some() || query.generation.is_some() {
+        .map_err(catalog_store_status)?
+    else {
+        if id.is_some() || requested_generation.is_some() {
             return Err(StatusCode::NOT_FOUND);
         }
         return Ok(json!({"generation":null,"items":[],"nextCursor":null}));
     };
-    let ids: Vec<String>=sqlx::query_scalar(r#"SELECT DISTINCT plugin_id COLLATE "C" AS plugin_id FROM cloud_registry_generation_releases WHERE generation=$1 AND ($2::text IS NULL OR plugin_id=$2) AND ($3::text IS NULL OR plugin_id COLLATE "C">$3) AND ($4::text IS NULL OR strpos(lower(plugin_id),lower($4))>0) AND ($5::text IS NULL OR target=$5 OR target='any') ORDER BY plugin_id COLLATE "C" LIMIT 51"#)
-        .bind(generation).bind(&id).bind(query.after).bind(query.q).bind(&query.target).fetch_all(&mut *tx).await.map_err(workspace::db)?;
-    if id.is_some() && ids.is_empty() {
+    if id.is_some() && page.ids.is_empty() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let more = ids.len() > 50;
-    let ids: Vec<_> = ids.into_iter().take(50).collect();
-    let rows=sqlx::query("SELECT g.plugin_id,g.version,g.target,g.sha256,g.size,(y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status,a.severity,a.message,a.url FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE g.generation=$1 AND g.plugin_id=ANY($2) AND ($3::text IS NULL OR g.target=$3 OR g.target='any') ORDER BY g.plugin_id,g.version,g.target")
-        .bind(generation).bind(&ids).bind(query.target).fetch_all(&mut *tx).await.map_err(workspace::db)?;
+    let generation = page.generation;
+    let ids = page.ids;
     let mut items = Vec::new();
     for plugin_id in &ids {
-        let mut versions: Vec<Value>=rows.iter().filter(|r|r.get::<String,_>("plugin_id")==*plugin_id).map(|r|{
-            let severity: Option<String>=r.get("severity");
-            json!({"version":r.get::<String,_>("version"),"target":r.get::<String,_>("target"),"sha256":r.get::<String,_>("sha256"),"size":r.get::<i64,_>("size"),"yanked":r.get::<bool,_>("yanked"),"keyRevoked":r.get::<String,_>("key_status")!="approved","publisherApproved":r.get::<String,_>("publisher_status")=="approved","advisory":severity.map(|severity|json!({"severity":severity,"message":r.get::<Option<String>,_>("message"),"url":r.get::<Option<String>,_>("url")}))})
-        }).collect();
+        let mut versions: Vec<Value> = page
+            .versions
+            .iter()
+            .filter(|row| row.plugin_id == *plugin_id)
+            .map(|row| {
+                json!({
+                    "version":row.version,
+                    "target":row.target,
+                    "sha256":row.sha256,
+                    "size":row.size,
+                    "yanked":row.yanked,
+                    "keyRevoked":row.key_status!="approved",
+                    "publisherApproved":row.publisher_status=="approved",
+                    "advisory":row.advisory_severity.as_ref().map(|severity|json!({
+                        "severity":severity,
+                        "message":row.advisory_message,
+                        "url":row.advisory_url,
+                    })),
+                })
+            })
+            .collect();
         versions.sort_by(|a, b| {
             semver::Version::parse(b["version"].as_str().unwrap())
                 .ok()
@@ -240,14 +258,16 @@ async fn catalog_data(
             .map(|v| v["version"].clone());
         items.push(json!({"id":plugin_id,"latestStableVersion":latest,"metadataPath":format!("/api/v1/registry/generations/{generation}/files/{}",tiktools_plugin_registry::shard_path(plugin_id)),"versions":versions}));
     }
-    tx.commit().await.map_err(workspace::db)?;
     if id.is_some() {
         return Ok(
             json!({"generation":generation,"plugin":items.pop().ok_or(StatusCode::NOT_FOUND)?}),
         );
     }
-    Ok(json!({"generation":generation,"items":items,"nextCursor":if more {ids.last()} else {None}}))
+    Ok(
+        json!({"generation":generation,"items":items,"nextCursor":if page.more {ids.last()} else {None}}),
+    )
 }
+
 async fn plugins(
     State(state): State<AppState>,
     Query(query): Query<CatalogQuery>,

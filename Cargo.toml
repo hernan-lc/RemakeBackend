@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cloud-api", "crates/cloud-contracts", "crates/cloud-verifier", "crates/cloud-client", "crates/cloud-storage", "crates/cloud-snapshot", "crates/devtools-core", "crates/devtools", "crates/cloud-peer-relay"]
+members = ["crates/cloud-api", "crates/cloud-persistence", "crates/cloud-contracts", "crates/cloud-verifier", "crates/cloud-client", "crates/cloud-storage", "crates/cloud-snapshot", "crates/devtools-core", "crates/devtools", "crates/cloud-peer-relay"]
 
 [workspace.dependencies]
 # Git-pinned dependencies: the rev is the contract — declare once here so a
@@ -15,6 +15,7 @@ better-auth-core = { git = "https://github.com/nglmercer/better-auth-rs.git", re
 # Shared crates.io dependencies: minimal base — members add the features they
 # need with `dep = { workspace = true, features = [...] }`.
 anyhow = "1"
+async-trait = "0.1"
 base64 = "0.23"
 fs2 = "0.4"
 futures-util = "0.3"
@@ -24,6 +25,7 @@ reqwest = { version = "0.13", default-features = false }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sea-orm = { version = "=2.0.4", default-features = false, features = ["macros", "sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-uuid", "with-json"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false }
 tempfile = "3"

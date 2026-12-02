@@ -1,6 +1,9 @@
 //! Revisioned per-user sync. Only explicit, credential-free schemas may be added.
-use crate::{workspace::record, AppState};
-use cloud_contracts::WorkspaceRecord as Record;
+//!
+//! Handlers retain route validation, authentication adaptation, rate limits and
+//! HTTP preconditions. Cursor assignment, record/feed commits and retention are
+//! transactionally owned by `cloud-persistence`.
+use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -10,10 +13,16 @@ use better_auth::{
     axum_integration::AuthUser,
     rate_limit::{RateLimitPolicy, RateLimiter},
 };
+use cloud_contracts::WorkspaceRecord as Record;
+use cloud_persistence::{LegacySyncMutation, LegacySyncPrecondition, LegacySyncStoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Postgres, Row, Transaction};
 use std::time::Duration;
+
+#[cfg(test)]
+use cloud_persistence::{
+    AUTOMATION_PROFILES, MAX_AUTOMATION_PROFILE_VALUE_BYTES, PLUGIN_SELECTIONS,
+};
 
 pub async fn no_store(mut response: axum::response::Response) -> axum::response::Response {
     response.headers_mut().insert(
@@ -35,127 +44,59 @@ pub async fn sync_response(response: axum::response::Response) -> axum::response
     response
 }
 
-const PLUGIN_SELECTIONS: &str = "plugin-selections";
-const AUTOMATION_PROFILES: &str = "automation-profiles";
-const ALLOWED_COLLECTIONS: [&str; 2] = [PLUGIN_SELECTIONS, AUTOMATION_PROFILES];
 const PAGE_LIMIT: i64 = 100;
-const MAX_RECORDS: i64 = 1000;
-const MAX_CHANGES: i64 = 10_000;
-// 1 MiB, not the previous 512 KiB.
-const MAX_AUTOMATION_PROFILE_VALUE_BYTES: usize = 1024 * 1024;
-const AUTOMATION_PROFILE_KEYS: [&str; 5] = [
-    "schemaVersion",
-    "origin",
-    "revision",
-    "snapshot",
-    "updatedAt",
-];
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PluginSelection {
-    schema_version: u8,
-    plugin_id: String,
-    version: String,
-    enabled: bool,
-}
 
 pub(crate) fn valid_plugin_id(id: &str) -> bool {
-    id.len() <= 128
-        && id.split_once('.').is_some()
-        && id.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
-        })
+    cloud_persistence::valid_plugin_id(id)
 }
 
 fn allowed_collection(name: &str) -> bool {
-    ALLOWED_COLLECTIONS.contains(&name)
+    cloud_persistence::allowed_collection(name)
 }
 
 /// The key rule is collection-specific: plugin-selections keeps its legacy
 /// dotted plugin id rule, automation-profiles holds exactly one `library` record.
 fn valid_collection_key(collection: &str, key: &str) -> bool {
-    match collection {
-        PLUGIN_SELECTIONS => valid_plugin_id(key),
-        AUTOMATION_PROFILES => valid_automation_profile_key(key),
-        _ => false,
-    }
-}
-
-fn valid_automation_profile_key(key: &str) -> bool {
-    key == "library"
-}
-
-fn serialized_len(value: &Value) -> usize {
-    serde_json::to_string(value).map_or(usize::MAX, |s| s.len())
-}
-
-fn valid_automation_profiles_value(value: &Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    if object
-        .keys()
-        .any(|key| !AUTOMATION_PROFILE_KEYS.contains(&key.as_str()))
-    {
-        return false;
-    }
-    if !matches!(object.get("schemaVersion"), Some(Value::Number(n)) if n.as_u64() == Some(1)) {
-        return false;
-    }
-    if !object
-        .get("origin")
-        .and_then(Value::as_str)
-        .is_some_and(|origin| origin == "ui" || origin == "agent")
-    {
-        return false;
-    }
-    if !object
-        .get("revision")
-        .and_then(Value::as_str)
-        .is_some_and(|revision| !revision.is_empty() && revision.chars().count() <= 64)
-    {
-        return false;
-    }
-    if !object.get("snapshot").is_some_and(Value::is_object) {
-        return false;
-    }
-    if object
-        .get("updatedAt")
-        .is_some_and(|updated_at| !updated_at.is_number())
-    {
-        return false;
-    }
-    serialized_len(value) <= MAX_AUTOMATION_PROFILE_VALUE_BYTES
+    cloud_persistence::valid_collection_key(collection, key)
 }
 
 pub(crate) fn validate(name: &str, key: &str, value: &Value) -> bool {
-    match name {
-        PLUGIN_SELECTIONS => {
-            if !valid_plugin_id(key) {
-                return false;
-            }
-            let Ok(input) = serde_json::from_value::<PluginSelection>(value.clone()) else {
-                return false;
-            };
-            let _ = input.enabled;
-            input.schema_version == 1
-                && input.plugin_id == key
-                && input.version.len() <= 64
-                && semver::Version::parse(&input.version).is_ok()
-        }
-        AUTOMATION_PROFILES => {
-            valid_automation_profile_key(key) && valid_automation_profiles_value(value)
-        }
-        _ => false,
-    }
+    cloud_persistence::validate_legacy_sync_record(name, key, value)
 }
+
+#[cfg(test)]
+fn valid_record(record: &Record, cursor: i64) -> bool {
+    allowed_collection(&record.collection)
+        && valid_collection_key(&record.collection, &record.key)
+        && record.revision > 0
+        && record.revision <= cursor
+        && if record.deleted {
+            record.value.is_none()
+        } else {
+            record
+                .value
+                .as_ref()
+                .is_some_and(|value| validate(&record.collection, &record.key, value))
+        }
+}
+
 fn internal(_: sqlx::Error) -> StatusCode {
     tracing::error!("sync database operation failed");
     StatusCode::INTERNAL_SERVER_ERROR
+}
+
+fn store_error(error: LegacySyncStoreError) -> StatusCode {
+    match error {
+        LegacySyncStoreError::BadRequest => StatusCode::BAD_REQUEST,
+        LegacySyncStoreError::Conflict => StatusCode::CONFLICT,
+        LegacySyncStoreError::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
+        LegacySyncStoreError::Gone => StatusCode::GONE,
+        LegacySyncStoreError::InvalidData => {
+            tracing::error!("sync stored data is invalid or unsupported");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        LegacySyncStoreError::Database(error) => internal(error),
+    }
 }
 
 async fn limit(state: &AppState, user: &str, action: &str, count: i64) -> Result<(), StatusCode> {
@@ -175,22 +116,6 @@ async fn limit(state: &AppState, user: &str, action: &str, count: i64) -> Result
         })
 }
 
-
-fn valid_record(record: &Record, cursor: i64) -> bool {
-    allowed_collection(&record.collection)
-        && valid_collection_key(&record.collection, &record.key)
-        && record.revision > 0
-        && record.revision <= cursor
-        && if record.deleted {
-            record.value.is_none()
-        } else {
-            record
-                .value
-                .as_ref()
-                .is_some_and(|value| validate(&record.collection, &record.key, value))
-        }
-}
-
 /// A bounded, consistent export of the Cloud-owned sync dataset only.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,32 +130,15 @@ pub async fn export(
     State(state): State<AppState>,
 ) -> Result<Json<SyncExport>, StatusCode> {
     limit(&state, &user.user.id, "export", 30).await?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
+    let snapshot = state
+        .legacy_sync_store
+        .export_snapshot(&user.user.id)
         .await
-        .map_err(internal)?;
-    let cursor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT cursor FROM cloud_sync_cursors WHERE user_id=$1), 0)",
-    )
-    .bind(&user.user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let rows = sqlx::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=$1 ORDER BY collection,key LIMIT $2").bind(&user.user.id).bind(MAX_RECORDS + 1).fetch_all(&mut *tx).await.map_err(internal)?;
-    if rows.len() > MAX_RECORDS as usize {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    let records: Vec<_> = rows.into_iter().map(record).collect();
-    if records.iter().any(|r| !valid_record(r, cursor)) {
-        tracing::error!("sync export contains invalid or unsupported data");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_error)?;
     Ok(Json(SyncExport {
         schema_version: 1,
-        cursor,
-        records,
+        cursor: snapshot.cursor,
+        records: snapshot.records,
     }))
 }
 
@@ -267,23 +175,13 @@ pub async fn list(
         return Err(StatusCode::BAD_REQUEST);
     }
     limit(&state, &user.user.id, "read", 300).await?;
-    // Cursor comparison and order must use the same bytewise collation as
-    // native clients, regardless of the database's configured locale.
-    // Read record and cursor in one statement so a concurrent commit cannot
-    // make an otherwise valid record appear newer than an older head read.
-    let rows = sqlx::query(r#"SELECT r.collection, r.key, r.revision, r.deleted, r.value, COALESCE(c.cursor,0) AS observed_cursor FROM cloud_sync_records r LEFT JOIN cloud_sync_cursors c ON c.user_id=r.user_id WHERE r.user_id = $1 AND r.collection = $2 AND r.key COLLATE "C" > $3 ORDER BY r.key COLLATE "C" LIMIT $4"#)
-        .bind(&user.user.id).bind(&name).bind(query.after.unwrap_or_default()).bind(PAGE_LIMIT + 1).fetch_all(&state.pool).await.map_err(internal)?;
+    let rows = state
+        .legacy_sync_store
+        .list(&user.user.id, &name, query.after, PAGE_LIMIT + 1)
+        .await
+        .map_err(store_error)?;
     let has_more = rows.len() > PAGE_LIMIT as usize;
-    let mut records = Vec::with_capacity(rows.len());
-    for row in rows {
-        let observed_cursor: i64 = row.get("observed_cursor");
-        let value = record(row);
-        if !valid_record(&value, observed_cursor) {
-            tracing::error!("sync listing contains invalid or unsupported data");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        records.push(value);
-    }
+    let mut records: Vec<_> = rows.into_iter().map(|row| row.record).collect();
     records.truncate(PAGE_LIMIT as usize);
     let next_after = if has_more {
         records.last().map(|r| r.key.clone())
@@ -315,6 +213,7 @@ pub struct SyncHead {
 /// Cursor allocation and feed insertion are committed together under the
 /// account lock. A hole in the retained suffix means the page cannot safely
 /// advance a client, even when the surviving records are ordered.
+#[cfg(test)]
 pub(crate) fn complete_feed_page(
     after: i64,
     current: i64,
@@ -337,20 +236,20 @@ pub(crate) fn complete_feed_page(
         last == current
     }
 }
+
 pub async fn head(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<SyncHead>, StatusCode> {
     limit(&state, &user.user.id, "read", 300).await?;
-    let cursor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT cursor FROM cloud_sync_cursors WHERE user_id=$1), 0)",
-    )
-    .bind(&user.user.id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(internal)?;
+    let cursor = state
+        .legacy_sync_store
+        .head(&user.user.id)
+        .await
+        .map_err(store_error)?;
     Ok(Json(SyncHead { cursor }))
 }
+
 pub async fn changes(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -361,57 +260,15 @@ pub async fn changes(
         return Err(StatusCode::BAD_REQUEST);
     }
     limit(&state, &user.user.id, "read", 300).await?;
-    // Hold a shared cursor lock while checking the retention boundary and reading.
-    // A concurrent writer cannot prune rows between those two operations.
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    let current: Option<i64> =
-        sqlx::query_scalar("SELECT cursor FROM cloud_sync_cursors WHERE user_id = $1 FOR SHARE")
-            .bind(&user.user.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(internal)?;
-    let Some(current) = current else {
-        if cursor != 0 {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        // There was no cursor row to lock. Return immediately so a concurrent
-        // first write cannot race retention and make us skip its early changes.
-        return Ok(Json(ChangesResponse {
-            changes: Vec::new(),
-            cursor: 0,
-            has_more: false,
-        }));
-    };
-    if cursor > current {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if cursor < current.saturating_sub(MAX_CHANGES) {
-        return Err(StatusCode::GONE);
-    }
-    let rows = sqlx::query("SELECT collection, key, cursor AS revision, deleted, value FROM cloud_sync_changes WHERE user_id = $1 AND cursor > $2 ORDER BY cursor LIMIT $3")
-        .bind(&user.user.id).bind(cursor).bind(PAGE_LIMIT + 1).fetch_all(&mut *tx).await.map_err(internal)?;
-    let has_more = rows.len() > PAGE_LIMIT as usize;
-    let mut changes: Vec<_> = rows.into_iter().map(record).collect();
-    if changes.iter().any(|r| !valid_record(r, current)) {
-        tracing::error!("sync change history contains invalid or unsupported data");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    if !complete_feed_page(
-        cursor,
-        current,
-        changes.iter().map(|r| r.revision),
-        has_more,
-    ) {
-        tracing::error!("sync change history has a missing or invalid cursor");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    changes.truncate(PAGE_LIMIT as usize);
-    tx.commit().await.map_err(internal)?;
-    let cursor = changes.last().map_or(cursor, |r| r.revision);
+    let page = state
+        .legacy_sync_store
+        .changes(&user.user.id, cursor, PAGE_LIMIT)
+        .await
+        .map_err(store_error)?;
     Ok(Json(ChangesResponse {
-        changes,
-        cursor,
-        has_more,
+        changes: page.changes,
+        cursor: page.cursor,
+        has_more: page.has_more,
     }))
 }
 
@@ -420,6 +277,16 @@ enum Precondition {
     Create,
     Revision(i64),
 }
+
+impl From<&Precondition> for LegacySyncPrecondition {
+    fn from(value: &Precondition) -> Self {
+        match value {
+            Precondition::Create => Self::Create,
+            Precondition::Revision(revision) => Self::Revision(*revision),
+        }
+    }
+}
+
 fn precondition(headers: &HeaderMap) -> Result<Precondition, StatusCode> {
     let if_match: Vec<_> = headers.get_all(header::IF_MATCH).iter().collect();
     let if_none: Vec<_> = headers.get_all(header::IF_NONE_MATCH).iter().collect();
@@ -456,6 +323,7 @@ pub async fn put(
     let condition = precondition(&headers)?;
     mutate(&state, &user.user.id, name, key, Some(value), condition).await
 }
+
 pub async fn delete(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -471,6 +339,7 @@ pub async fn delete(
     }
     mutate(&state, &user.user.id, name, key, None, condition).await
 }
+
 async fn mutate(
     state: &AppState,
     user: &str,
@@ -483,93 +352,30 @@ async fn mutate(
         return Err(StatusCode::BAD_REQUEST);
     }
     limit(state, user, "write", 120).await?;
-    let mut tx: Transaction<'_, Postgres> = state.pool.begin().await.map_err(internal)?;
-    sqlx::query("INSERT INTO cloud_sync_cursors (user_id) VALUES ($1) ON CONFLICT DO NOTHING")
-        .bind(user)
-        .execute(&mut *tx)
+    let outcome = state
+        .legacy_sync_store
+        .mutate(user, collection, key, value, (&condition).into())
         .await
-        .map_err(internal)?;
-    let current_cursor: i64 =
-        sqlx::query_scalar("SELECT cursor FROM cloud_sync_cursors WHERE user_id = $1 FOR UPDATE")
-            .bind(user)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(internal)?;
-    let existing = sqlx::query(
-        "SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=$1 AND collection=$2 AND key=$3",
-    )
-    .bind(user)
-    .bind(&collection)
-    .bind(&key)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?
-    .map(record);
-    if existing
-        .as_ref()
-        .is_some_and(|value| !valid_record(value, current_cursor))
-    {
-        tracing::error!("sync write encountered an invalid stored record");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    match condition {
-        Precondition::Create if existing.is_none() => (),
-        Precondition::Revision(n) if existing.as_ref().is_some_and(|r| r.revision == n) => (),
-        _ => return Err(StatusCode::CONFLICT),
-    }
-    if existing.is_none() {
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM cloud_sync_records WHERE user_id = $1")
-                .bind(user)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(internal)?;
-        if count >= MAX_RECORDS {
-            return Err(StatusCode::INSUFFICIENT_STORAGE);
-        }
-    }
-    let revision: i64 = sqlx::query_scalar(
-        "UPDATE cloud_sync_cursors SET cursor = cursor + 1 WHERE user_id=$1 RETURNING cursor",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let deleted = value.is_none();
-    sqlx::query("INSERT INTO cloud_sync_records(user_id,collection,key,revision,value,deleted) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (user_id,collection,key) DO UPDATE SET revision=EXCLUDED.revision,value=EXCLUDED.value,deleted=EXCLUDED.deleted")
-        .bind(user).bind(&collection).bind(&key).bind(revision).bind(&value).bind(deleted).execute(&mut *tx).await.map_err(internal)?;
-    sqlx::query("INSERT INTO cloud_sync_changes(user_id,cursor,collection,key,value,deleted) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(user).bind(revision).bind(&collection).bind(&key).bind(&value).bind(deleted).execute(&mut *tx).await.map_err(internal)?;
-    // Prune in the same transaction as the cursor advance. Clients below the
-    // retained boundary get 410 and must rebuild from the collection listing.
-    sqlx::query("DELETE FROM cloud_sync_changes WHERE user_id = $1 AND cursor <= $2")
-        .bind(user)
-        .bind(revision.saturating_sub(MAX_CHANGES))
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
+        .map_err(store_error)?;
+    let (created, record) = match outcome {
+        LegacySyncMutation::Created(record) => (true, record),
+        LegacySyncMutation::Updated(record) => (false, record),
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         header::ETAG,
-        format!("\"{revision}\"")
+        format!("\"{}\"", record.revision)
             .parse()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
     Ok((
-        if existing.is_none() {
+        if created {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         },
         headers,
-        Json(Record {
-            collection,
-            key,
-            revision,
-            deleted,
-            value,
-        }),
+        Json(record),
     ))
 }
 

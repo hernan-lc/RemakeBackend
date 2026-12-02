@@ -8,13 +8,24 @@ use axum::{
     Json,
 };
 use better_auth::axum_integration::AuthUser;
+use cloud_persistence::{
+    PublisherReleaseItemRecord, ReleaseAdvisoryRecord, ReleaseModerationRecord, ReleaseStoreError,
+    ReleaseVerificationRecord,
+};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
-fn db(_: sqlx::Error) -> StatusCode {
-    tracing::error!("publisher release listing failed");
-    StatusCode::INTERNAL_SERVER_ERROR
+fn release_store_status(error: ReleaseStoreError) -> StatusCode {
+    match error {
+        ReleaseStoreError::NotFound => StatusCode::NOT_FOUND,
+        ReleaseStoreError::Forbidden => StatusCode::FORBIDDEN,
+        ReleaseStoreError::Conflict => StatusCode::CONFLICT,
+        ReleaseStoreError::BadRequest => StatusCode::BAD_REQUEST,
+        ReleaseStoreError::Database { message } => {
+            tracing::error!(error = %message, "publisher release listing failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
 }
 
 const PAGE_DEFAULT: i64 = 50;
@@ -43,6 +54,16 @@ pub struct AdvisoryView {
     url: Option<String>,
 }
 
+impl From<ReleaseAdvisoryRecord> for AdvisoryView {
+    fn from(record: ReleaseAdvisoryRecord) -> Self {
+        Self {
+            severity: record.severity,
+            message: record.message,
+            url: record.url,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModerationView {
@@ -50,11 +71,29 @@ pub struct ModerationView {
     reason_code: String,
 }
 
+impl From<ReleaseModerationRecord> for ModerationView {
+    fn from(record: ReleaseModerationRecord) -> Self {
+        Self {
+            decision: record.decision,
+            reason_code: record.reason_code,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationView {
     status: String,
     result_class: Option<String>,
+}
+
+impl From<ReleaseVerificationRecord> for VerificationView {
+    fn from(record: ReleaseVerificationRecord) -> Self {
+        Self {
+            status: record.status,
+            result_class: record.result_class,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -79,6 +118,30 @@ pub struct ReleaseItem {
     verification: Option<VerificationView>,
 }
 
+impl From<PublisherReleaseItemRecord> for ReleaseItem {
+    fn from(record: PublisherReleaseItemRecord) -> Self {
+        Self {
+            id: record.id,
+            publisher_id: record.publisher_id,
+            upload_id: record.upload_id,
+            publisher_key_id: record.publisher_key_id,
+            plugin_id: record.plugin_id,
+            version: record.version,
+            target: record.target,
+            status: record.status,
+            sha256: record.sha256,
+            size: record.size,
+            key_id: record.key_id,
+            key_fingerprint: record.key_fingerprint,
+            yanked: record.yanked,
+            yank_reason: record.yank_reason,
+            advisory: record.advisory.map(AdvisoryView::from),
+            moderation: record.moderation.map(ModerationView::from),
+            verification: record.verification.map(VerificationView::from),
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleasePage {
@@ -87,35 +150,8 @@ pub struct ReleasePage {
 }
 
 /// Any membership grants read access; non-members get NOT_FOUND so publisher
-/// release history is not enumerable by outsiders.
-async fn authorize(
-    tx: &mut Transaction<'_, Postgres>,
-    publisher: Uuid,
-    user: &str,
-) -> Result<(), StatusCode> {
-    let exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM cloud_publishers WHERE id = $1 FOR UPDATE")
-            .bind(publisher)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?;
-    if exists.is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let member: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id = $1 AND user_id = $2)",
-    )
-    .bind(publisher)
-    .bind(user)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
-    if !member {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    Ok(())
-}
-
+/// release history is not enumerable by outsiders. Authorization and cursor
+/// resolution remain inside the persistence unit of work.
 pub async fn list(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -123,89 +159,15 @@ pub async fn list(
     Query(query): Query<ReleasePageQuery>,
 ) -> Result<Json<ReleasePage>, StatusCode> {
     let limit = page_limit(query.limit)?;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    authorize(&mut tx, id, &user.user.id).await?;
-    // Resolve the cursor to a stable (created_at, id) position. An unknown
-    // cursor is a broken or forged page reference, not an empty page.
-    let cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = match query.cursor {
-        None => None,
-        Some(cursor_id) => {
-            let row = sqlx::query(
-                "SELECT created_at, id FROM cloud_plugin_releases WHERE id = $1 AND publisher_id = $2",
-            )
-            .bind(cursor_id)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?
-            .ok_or(StatusCode::BAD_REQUEST)?;
-            Some((row.get("created_at"), row.get("id")))
-        }
-    };
-    let (cursor_at, cursor_id) = match cursor {
-        Some((at, cursor_id)) => (Some(at), Some(cursor_id)),
-        None => (None, None),
-    };
-    let rows = sqlx::query(
-        "SELECT r.id, r.publisher_id, r.upload_id, r.publisher_key_id, r.plugin_id, r.version, r.target, r.status, r.created_at, u.expected_sha256, u.expected_size, k.key_id, k.fingerprint, y.reason AS yank_reason, a.severity AS advisory_severity, a.message AS advisory_message, a.url AS advisory_url, m.decision AS moderation_decision, m.reason_code AS moderation_reason, v.status AS verification_status, v.result_class AS verification_result FROM cloud_plugin_releases r JOIN cloud_upload_sessions u ON u.id = r.upload_id AND u.publisher_id = r.publisher_id JOIN cloud_publisher_keys k ON k.id = r.publisher_key_id AND k.publisher_id = r.publisher_id LEFT JOIN cloud_release_yanks y ON y.release_id = r.id LEFT JOIN cloud_release_advisories a ON a.release_id = r.id LEFT JOIN cloud_moderation_events m ON m.release_id = r.id LEFT JOIN cloud_verification_jobs v ON v.upload_id = u.id AND v.release_id = r.id WHERE r.publisher_id = $1 AND (($2::timestamptz IS NULL AND $3::uuid IS NULL) OR (r.created_at, r.id) < ($2, $3)) ORDER BY r.created_at DESC, r.id DESC LIMIT $4",
-    )
-    .bind(id)
-    .bind(cursor_at)
-    .bind(cursor_id)
-    .bind(limit + 1)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db)?;
-    tx.commit().await.map_err(db)?;
-    let more = rows.len() as i64 > limit;
-    let items: Vec<ReleaseItem> = rows
-        .into_iter()
-        .take(limit as usize)
-        .map(|row| {
-            let yank_reason: Option<String> = row.get("yank_reason");
-            ReleaseItem {
-                id: row.get("id"),
-                publisher_id: row.get("publisher_id"),
-                upload_id: row.get("upload_id"),
-                publisher_key_id: row.get("publisher_key_id"),
-                plugin_id: row.get("plugin_id"),
-                version: row.get("version"),
-                target: row.get("target"),
-                status: row.get("status"),
-                sha256: row.get("expected_sha256"),
-                size: row.get("expected_size"),
-                key_id: row.get("key_id"),
-                key_fingerprint: row.get("fingerprint"),
-                yanked: yank_reason.is_some(),
-                yank_reason,
-                advisory: row
-                    .get::<Option<String>, _>("advisory_severity")
-                    .map(|severity| AdvisoryView {
-                        severity,
-                        message: row.get("advisory_message"),
-                        url: row.get("advisory_url"),
-                    }),
-                moderation: row
-                    .get::<Option<String>, _>("moderation_decision")
-                    .map(|decision| ModerationView {
-                        decision,
-                        reason_code: row.get("moderation_reason"),
-                    }),
-                verification: row
-                    .get::<Option<String>, _>("verification_status")
-                    .map(|status| VerificationView {
-                        status,
-                        result_class: row.get("verification_result"),
-                    }),
-            }
-        })
-        .collect();
-    let next_cursor = if more {
-        items.last().map(|item| item.id)
-    } else {
-        None
-    };
-    Ok(Json(ReleasePage { items, next_cursor }))
+    let page = state
+        .releases
+        .publisher_release_page(&user.user.id, id, query.cursor, limit)
+        .await
+        .map_err(release_store_status)?;
+    Ok(Json(ReleasePage {
+        items: page.items.into_iter().map(ReleaseItem::from).collect(),
+        next_cursor: page.next_cursor,
+    }))
 }
 
 #[cfg(test)]

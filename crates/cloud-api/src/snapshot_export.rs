@@ -1,7 +1,7 @@
 //! Export private candidate files for offline inspection. This is not deployment.
 use cloud_storage::{ObjectVersion, QuarantineStore};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -62,25 +62,26 @@ fn valid_path(s: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_)))
 }
 pub(crate) async fn manifest(conn: &mut PgConnection, id: Uuid) -> Result<Manifest> {
-    let row=sqlx::query("SELECT status,root_fingerprint,inventory_sha256,file_count,xmin::text AS revision FROM cloud_snapshot_candidates WHERE id=$1").bind(id).fetch_optional(&mut *conn).await?.ok_or("candidate not found")?;
-    if row.get::<String, _>("status") != "candidate" {
+    let row = cloud_persistence::snapshots::snapshot_candidate(conn, id)
+        .await?
+        .ok_or("candidate not found")?;
+    if row.status != "candidate" {
         return Err("candidate unavailable".into());
     }
-    let expected: i32 = row.get("file_count");
-    let rows=sqlx::query("SELECT path,sha256,size,object_key,version_id,xmin::text AS revision FROM cloud_snapshot_candidate_files WHERE candidate_id=$1 ORDER BY path LIMIT 41001").bind(id).fetch_all(&mut *conn).await?;
-    if rows.len() != expected as usize || rows.is_empty() || rows.len() > 41000 {
+    let rows = cloud_persistence::snapshots::snapshot_candidate_files(conn, id).await?;
+    if rows.len() != row.file_count as usize || rows.is_empty() || rows.len() > 41000 {
         return Err("candidate file manifest incomplete".into());
     }
     let mut files = Vec::with_capacity(rows.len());
     let mut total = 0_u64;
     for row in rows {
         let file = File {
-            path: row.get("path"),
-            digest: row.get("sha256"),
-            size: row.get("size"),
-            key: row.get("object_key"),
-            version: row.get("version_id"),
-            revision: row.get("revision"),
+            path: row.path,
+            digest: row.sha256,
+            size: row.size,
+            key: row.object_key,
+            version: row.version_id,
+            revision: row.revision,
         };
         if !valid_path(&file.path)
             || file.path == MARKER
@@ -126,17 +127,14 @@ pub(crate) async fn manifest(conn: &mut PgConnection, id: Uuid) -> Result<Manife
         }
     }
     Ok(Manifest {
-        root: row.get("root_fingerprint"),
-        inventory: row.get("inventory_sha256"),
-        revision: row.get("revision"),
+        root: row.root_fingerprint,
+        inventory: row.inventory_sha256,
+        revision: row.revision,
         files,
     })
 }
 pub(crate) async fn current(pool: &PgPool, id: Uuid) -> Result<Manifest> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = cloud_persistence::snapshots::begin_repeatable_read(pool, true).await?;
     let value = manifest(&mut tx, id).await?;
     tx.commit().await?;
     Ok(value)

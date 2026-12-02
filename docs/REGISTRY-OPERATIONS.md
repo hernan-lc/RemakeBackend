@@ -115,7 +115,9 @@ Migration `20261102000012_publication_requests.sql` adds this queue;
 artifact references. Stop request
 traffic and workers before rollback and preserve queued jobs and their audit history.
 Restore a matching backup and reconcile any snapshot deployment separately; dropping
-the table loses requests. The rollback and snapshot deployment remain untested.
+the table loses requests. Database archive restoration is covered by the maintained
+database-only drill in DATABASE-RECOVERY.md; provider object versions, scanner state
+and production traffic reconciliation remain separate operational gates.
 
 ## Private candidate builder
 
@@ -187,8 +189,10 @@ simulated S3 and ClamAV servers, not a real provider or production scanner.
 Migration `20261102000014_snapshot_candidates.sql` adds private candidate, release and
 file records. Stop candidate builders before rollback and preserve candidate metadata
 and referenced object versions. Restoring a database backup requires reconciliation
-with private objects; dropping these tables loses candidate references. Rollback has
-not been rehearsed.
+with private objects; dropping these tables loses candidate references. Database
+archive restoration is covered by the maintained database-only drill in
+DATABASE-RECOVERY.md; provider object versions and production traffic reconciliation
+remain separate operational gates.
 
 ## Inspecting a private candidate
 

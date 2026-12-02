@@ -5,7 +5,7 @@ use cloud_snapshot::{CandidateSnapshot, ReleaseInput};
 use cloud_storage::{ObjectVersion, QuarantineStore};
 use cloud_verifier::ExpectedRelease;
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::PgPool;
 use std::{
     error::Error,
     fs,
@@ -117,66 +117,57 @@ impl Item {
         Ok(cloud_verifier::approved_publisher_key(key, &self.namespace))
     }
 }
-// One SQL statement takes a point-in-time view and includes every prepared job.
+// One persistence query takes a point-in-time view and includes every prepared job.
 // Never filter invalid prepared jobs away: any invalid row blocks the candidate.
-pub(crate) async fn capture(conn: &mut PgConnection) -> Result<Vec<Item>> {
-    let rows=sqlx::query("SELECT q.id AS job,q.prepared_key,q.prepared_version_id,q.requested_by AS requester,r.publisher_id,r.plugin_id,r.version,r.target,p.namespace,u.expected_sha256,u.expected_size,k.key_id,k.public_key,k.fingerprint,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,q.xmin::text AS qrev,r.xmin::text AS rrev,p.xmin::text AS prev,u.xmin::text AS urev,k.xmin::text AS krev,v.xmin::text AS vrev,m.xmin::text AS mrev,COALESCE(a.xmin::text,'') AS arev,COALESCE((SELECT string_agg(a.role||':'||a.xmin::text,',' ORDER BY a.role) FROM cloud_account_roles a WHERE a.user_id=q.requested_by AND a.role IN ('admin','moderator')),'') AS roles,COALESCE(q.result_class='prepared' AND p.status='approved' AND k.status='approved' AND r.status='review_approved' AND u.status='quarantined' AND v.status='antivirus_passed' AND v.result_class='antivirus_passed' AND m.decision='approve' AND y.release_id IS NULL AND q.requested_by<>r.requested_by AND q.requested_by<>u.requested_by AND q.requested_by<>k.requested_by AND EXISTS(SELECT 1 FROM cloud_account_roles a WHERE a.user_id=q.requested_by AND a.role IN ('admin','moderator')) AND NOT EXISTS(SELECT 1 FROM cloud_publisher_memberships x WHERE x.publisher_id=r.publisher_id AND x.user_id=q.requested_by),false) AS authorized FROM cloud_publication_jobs q JOIN cloud_plugin_releases r ON r.id=q.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE q.status='prepared' ORDER BY q.id LIMIT 10001").fetch_all(&mut *conn).await?;
-    if rows.len() > 10_000 {
-        return Err("snapshot inventory exceeds limit".into());
-    }
+pub(crate) async fn capture(conn: &mut sqlx::PgConnection) -> Result<Vec<Item>> {
+    let rows = cloud_persistence::capture_prepared_rows(conn).await?;
     let mut items = Vec::with_capacity(rows.len());
-    for r in rows {
-        if !r.get::<bool, _>("authorized") {
+    for row in rows {
+        if !row.authorized {
             return Err("prepared release authorization changed".into());
         }
-        let publisher: Uuid = r.get("publisher_id");
-        let prepared_key: String = r.get("prepared_key");
+        let publisher = row.publisher;
         let prefix = format!("prepared/{publisher}/");
-        let suffix = prepared_key
+        let suffix = row
+            .prepared_key
             .strip_prefix(&prefix)
             .ok_or("invalid prepared key")?;
         let attempt = Uuid::parse_str(suffix)?;
         if suffix != attempt.to_string() {
             return Err("invalid prepared key".into());
         }
-        let version: String = r.get("prepared_version_id");
-        if version.is_empty() || version == "null" || version.len() > 1024 {
+        if row.prepared_version.is_empty()
+            || row.prepared_version == "null"
+            || row.prepared_version.len() > 1024
+        {
             return Err("invalid prepared version".into());
         }
-        let revisions = [
-            "qrev", "rrev", "prev", "urev", "krev", "vrev", "mrev", "arev", "roles",
-        ]
-        .into_iter()
-        .map(|n| r.try_get::<String, _>(n))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-        let advisory = match r.try_get::<Option<String>, _>("advisory_severity")? {
+        let advisory = match row.advisory_severity {
             Some(severity) => Some(AdvisoryRecord {
                 severity,
-                message: r
-                    .try_get::<Option<String>, _>("advisory_message")?
-                    .ok_or("advisory without message")?,
-                url: r.try_get::<Option<String>, _>("advisory_url")?,
+                message: row.advisory_message.ok_or("advisory without message")?,
+                url: row.advisory_url,
             }),
             None => None,
         };
         let item = Item {
-            job: r.get("job"),
+            job: row.job,
             publisher,
-            namespace: r.get("namespace"),
-            plugin_id: r.get("plugin_id"),
-            version: r.get("version"),
-            target: r.get("target"),
-            sha256: r.get("expected_sha256"),
-            size: r.get("expected_size"),
-            prepared_key,
-            prepared_version: version,
-            key_id: r.get("key_id"),
-            public_key: r.get("public_key"),
-            requester: r.get("requester"),
-            revisions,
+            namespace: row.namespace,
+            plugin_id: row.plugin_id,
+            version: row.version,
+            target: row.target,
+            sha256: row.sha256,
+            size: row.size,
+            prepared_key: row.prepared_key,
+            prepared_version: row.prepared_version,
+            key_id: row.key_id,
+            public_key: row.public_key,
+            requester: row.requester,
+            revisions: row.revisions,
             advisory,
         };
-        if item.approved()?.key.fingerprint()?.as_hex() != r.get::<String, _>("fingerprint") {
+        if item.approved()?.key.fingerprint()?.as_hex() != row.fingerprint {
             return Err("publisher fingerprint mismatch".into());
         }
         items.push(item);
@@ -329,24 +320,49 @@ pub async fn build(
         .revalidate(&inputs.root, &index_public, &references)
         .map_err(|_| "candidate revalidation failed")?;
     let inventory_sha = Sha256Digest::of_bytes(&serde_json::to_vec(&inventory)?).to_string();
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = cloud_persistence::snapshots::begin_repeatable_read(pool, false).await?;
     if capture(&mut tx).await? != inventory {
         return Err("snapshot inventory changed during staging".into());
     }
-    sqlx::query("INSERT INTO cloud_snapshot_candidates (id,status,root_fingerprint,inventory_sha256,release_count,file_count) VALUES ($1,'candidate',$2,$3,$4,$5)")
-        .bind(candidate_id).bind(inputs.root.key.fingerprint()?.to_string()).bind(inventory_sha).bind(inventory.len() as i32).bind(staged.len() as i32).execute(&mut *tx).await?;
+    cloud_persistence::snapshots::insert_snapshot_candidate(
+        &mut tx,
+        candidate_id,
+        &inputs.root.key.fingerprint()?.to_string(),
+        &inventory_sha,
+        inventory.len() as i32,
+        staged.len() as i32,
+    )
+    .await?;
     for item in &inventory {
-        sqlx::query("INSERT INTO cloud_snapshot_candidate_releases (candidate_id,publication_job_id,prepared_key,prepared_version_id,sha256) VALUES ($1,$2,$3,$4,$5)")
-        .bind(candidate_id).bind(item.job).bind(&item.prepared_key).bind(&item.prepared_version).bind(&item.sha256).execute(&mut *tx).await?;
+        cloud_persistence::snapshots::insert_snapshot_candidate_release(
+            &mut tx,
+            candidate_id,
+            item.job,
+            &item.prepared_key,
+            &item.prepared_version,
+            &item.sha256,
+        )
+        .await?;
     }
     for file in staged {
-        sqlx::query("INSERT INTO cloud_snapshot_candidate_files (candidate_id,path,sha256,size,object_key,version_id) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(candidate_id).bind(file.path).bind(file.sha256).bind(file.size).bind(file.key).bind(file.version).execute(&mut *tx).await?;
+        cloud_persistence::snapshots::insert_snapshot_candidate_file(
+            &mut tx,
+            candidate_id,
+            &file.path,
+            &file.sha256,
+            file.size,
+            &file.key,
+            &file.version,
+        )
+        .await?;
     }
-    sqlx::query("INSERT INTO cloud_audit_events (id,actor_user_id,subject_id,action) VALUES ($1,'system:snapshot-builder',$2,'snapshot.candidate_created')").bind(Uuid::new_v4()).bind(candidate_id).execute(&mut *tx).await?;
+    cloud_persistence::snapshots::insert_system_audit_event(
+        &mut tx,
+        "system:snapshot-builder",
+        candidate_id,
+        "snapshot.candidate_created",
+    )
+    .await?;
     candidate
         .revalidate(&inputs.root, &index_public, &references)
         .map_err(|_| "candidate revalidation failed")?;

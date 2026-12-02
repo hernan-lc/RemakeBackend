@@ -7,9 +7,8 @@
 
 use crate::{
     api_error::{Authenticated, Kind, RequestId, V3Error},
-    assets::{lock_owner, sql_uuid_key},
     paging::{self, Position},
-    remote::{binding_digest, db, parse_body, parse_uuid, throttle},
+    remote::{binding_digest, parse_body, parse_uuid, throttle},
     AppState,
 };
 use axum::{
@@ -19,9 +18,8 @@ use axum::{
     routing::get,
     Extension, Json, Router,
 };
-use chrono::{DateTime, Utc};
+use cloud_persistence::OverlayStoreError;
 use serde_json::{json, Value};
-use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeSet, HashSet};
 use uuid::Uuid;
 
@@ -254,46 +252,6 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
     })
 }
 
-/// Confirms every referenced asset is owned by the same account. It runs under
-/// the owner lock, so a concurrent asset delete cannot slip between the check
-/// and the insert.
-async fn assets_owned(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &str,
-    assets: &BTreeSet<Uuid>,
-) -> Result<bool, sqlx::Error> {
-    if assets.is_empty() {
-        return Ok(true);
-    }
-    let ids: Vec<Uuid> = assets.iter().copied().collect();
-    let found: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cloud_assets WHERE owner_user_id=$1 AND id = ANY($2)",
-    )
-    .bind(owner)
-    .bind(&ids)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(found as usize == ids.len())
-}
-
-/// Bytes of every stored overlay revision of the owner, as the database counts them.
-async fn stored_bytes(tx: &mut Transaction<'_, Postgres>, owner: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COALESCE(sum(octet_length(v.document::text)),0)::bigint FROM cloud_library_versions v JOIN cloud_library_documents d ON d.id=v.document_id WHERE d.owner_user_id=$1 AND d.kind='overlay'")
-        .bind(owner)
-        .fetch_one(&mut **tx)
-        .await
-}
-
-async fn document_bytes(
-    tx: &mut Transaction<'_, Postgres>,
-    document: &Value,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT octet_length($1::jsonb::text)::bigint")
-        .bind(document)
-        .fetch_one(&mut **tx)
-        .await
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateOverlay {
@@ -313,6 +271,23 @@ fn refusal(rid: &RequestId, _reason: &'static str) -> V3Error {
     V3Error::new(rid, Kind::InvalidRequest)
 }
 
+fn overlay_error(rid: &RequestId, error: OverlayStoreError) -> V3Error {
+    match error {
+        OverlayStoreError::NotFound => V3Error::new(rid, Kind::NotFound),
+        OverlayStoreError::Conflict => V3Error::new(rid, Kind::Conflict),
+        OverlayStoreError::QuotaExceeded => V3Error::new(rid, Kind::QuotaExceeded),
+        OverlayStoreError::Database(error) => crate::api_error::database(rid, error),
+    }
+}
+
+fn document_title(document: &Value) -> String {
+    document["title"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
 pub async fn create(
     Authenticated(user): Authenticated,
     Extension(rid): Extension<RequestId>,
@@ -325,53 +300,24 @@ pub async fn create(
     let checked = check(&request.document).map_err(|r| refusal(&rid, r))?;
     let id = Uuid::new_v4();
     let slug = format!("ov-{}", id.simple());
-    let title = request.document["title"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+    let title = document_title(&request.document);
     let digest = binding_digest(&request.document);
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    lock_owner(&mut tx, &rid, owner).await?;
-    if !assets_owned(&mut tx, owner, &checked.assets)
-        .await
-        .map_err(db(&rid))?
-    {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    }
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=$1 AND kind='overlay'",
-    )
-    .bind(owner)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db(&rid))?;
     let limits = crate::plans::limits_for(&state.pool, owner).await;
-    if count >= limits.max_overlays
-        || stored_bytes(&mut tx, owner).await.map_err(db(&rid))?
-            + document_bytes(&mut tx, &request.document)
-                .await
-                .map_err(db(&rid))?
-            > limits.max_overlay_bytes
-    {
-        return Err(V3Error::new(&rid, Kind::QuotaExceeded));
-    }
-    sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug) VALUES($1,$2,'overlay',$3)")
-        .bind(id)
-        .bind(owner)
-        .bind(&slug)
-        .execute(&mut *tx)
+    state
+        .overlays
+        .create(
+            owner,
+            id,
+            &slug,
+            &title,
+            &request.document,
+            &digest,
+            checked.assets.iter().copied().collect(),
+            limits.max_overlays,
+            limits.max_overlay_bytes,
+        )
         .await
-        .map_err(db(&rid))?;
-    sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status) VALUES($1,1,$2,$3,$4,'draft')")
-        .bind(id)
-        .bind(&title)
-        .bind(&request.document)
-        .bind(&digest)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+        .map_err(|error| overlay_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": id, "revision": 1, "status": "draft", "schemaVersion": SCHEMA_VERSION})),
@@ -385,19 +331,17 @@ pub async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let overlay = parse_uuid(&rid, &id)?;
-    let row = sqlx::query("SELECT d.revision,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=$1 AND d.owner_user_id=$2 AND d.kind='overlay'")
-        .bind(overlay)
-        .bind(&user.user.id)
-        .fetch_optional(&state.pool)
+    let row = state
+        .overlays
+        .read(&user.user.id, overlay)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+        .map_err(|error| overlay_error(&rid, error))?;
     Ok(Json(json!({
         "id": overlay,
-        "revision": row.get::<i64, _>("revision"),
-        "status": row.get::<String, _>("status"),
+        "revision": row.revision,
+        "status": row.status,
         "schemaVersion": SCHEMA_VERSION,
-        "document": row.get::<Value, _>("document"),
+        "document": row.document,
     })))
 }
 
@@ -414,56 +358,22 @@ pub async fn revise(
     let overlay = parse_uuid(&rid, &id)?;
     let request: ReviseOverlay = parse_body(&rid, &body, MAX_DOCUMENT_BYTES + 1024)?;
     let checked = check(&request.document).map_err(|r| refusal(&rid, r))?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    lock_owner(&mut tx, &rid, owner).await?;
-    if !assets_owned(&mut tx, owner, &checked.assets)
-        .await
-        .map_err(db(&rid))?
-    {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    }
-    let current: i64 = sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind='overlay' FOR UPDATE")
-        .bind(overlay)
-        .bind(owner)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if current != request.expected_revision {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
     let limits = crate::plans::limits_for(&state.pool, owner).await;
-    if current >= limits.max_revisions_per_overlay
-        || stored_bytes(&mut tx, owner).await.map_err(db(&rid))?
-            + document_bytes(&mut tx, &request.document)
-                .await
-                .map_err(db(&rid))?
-            > limits.max_overlay_bytes
-    {
-        return Err(V3Error::new(&rid, Kind::QuotaExceeded));
-    }
-    let next = current + 1;
-    let title = request.document["title"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status) VALUES($1,$2,$3,$4,$5,'draft')")
-        .bind(overlay)
-        .bind(next)
-        .bind(&title)
-        .bind(&request.document)
-        .bind(binding_digest(&request.document))
-        .execute(&mut *tx)
+    let next = state
+        .overlays
+        .revise(
+            owner,
+            overlay,
+            request.expected_revision,
+            &document_title(&request.document),
+            &request.document,
+            &binding_digest(&request.document),
+            checked.assets.iter().copied().collect(),
+            limits.max_revisions_per_overlay,
+            limits.max_overlay_bytes,
+        )
         .await
-        .map_err(db(&rid))?;
-    sqlx::query("UPDATE cloud_library_documents SET revision=$2 WHERE id=$1")
-        .bind(overlay)
-        .bind(next)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+        .map_err(|error| overlay_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": overlay, "revision": next, "status": "draft"})),
@@ -491,28 +401,33 @@ pub async fn list(
             Position::Number(_) => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
         },
     };
-    let rows = sqlx::query("SELECT d.id,d.created_at,d.revision,v.status,v.title,v.created_at AS updated_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.owner_user_id=$1 AND d.kind='overlay' AND ($2::timestamptz IS NULL OR d.created_at < $2::timestamptz OR (d.created_at = $2::timestamptz AND d.id < $3::uuid)) ORDER BY d.created_at DESC, d.id DESC LIMIT $4")
-        .bind(owner)
-        .bind(after_at)
-        .bind(after_id)
-        .bind(limit + 1)
-        .fetch_all(&state.pool)
+    let rows = state
+        .overlays
+        .list(owner, after_at, after_id, limit + 1)
         .await
-        .map_err(db(&rid))?;
-    let (page, next) = paging::finish_page(&rows, limit, SCOPE, owner);
+        .map_err(|error| overlay_error(&rid, error))?;
+    let more = rows.len() as i64 > limit;
+    let page = &rows[..rows.len().min(limit as usize)];
+    let next = match (more, page.last()) {
+        (true, Some(last)) => Some(paging::encode(
+            SCOPE,
+            owner,
+            &Position::Time(last.created_at, last.id),
+        )),
+        _ => None,
+    };
     let items: Vec<Value> = page
         .iter()
         .map(|row| {
-            let document: Value = row.get("document");
             json!({
-                "id": row.get::<Uuid, _>("id"),
-                "kind": document["kind"],
-                "name": row.get::<String, _>("title"),
-                "revision": row.get::<i64, _>("revision"),
-                "status": row.get::<String, _>("status"),
-                "createdAt": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-                "updatedAt": row.get::<DateTime<Utc>, _>("updated_at").to_rfc3339(),
-                "elementCount": element_count(&document),
+                "id": row.id,
+                "kind": row.document["kind"],
+                "name": row.title,
+                "revision": row.revision,
+                "status": row.status,
+                "createdAt": row.created_at.to_rfc3339(),
+                "updatedAt": row.updated_at.to_rfc3339(),
+                "elementCount": element_count(&row.document),
             })
         })
         .collect();
@@ -539,27 +454,20 @@ pub async fn revisions(
             Position::Time(..) => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
         },
     };
-    let current: i64 = sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind='overlay'")
-        .bind(overlay)
-        .bind(owner)
-        .fetch_optional(&state.pool)
+    let result = state
+        .overlays
+        .revisions(owner, overlay, before, limit + 1)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    let rows = sqlx::query("SELECT revision,status,title,sha256,created_at FROM cloud_library_versions WHERE document_id=$1 AND ($2::bigint IS NULL OR revision < $2::bigint) ORDER BY revision DESC LIMIT $3")
-        .bind(overlay)
-        .bind(before)
-        .bind(limit + 1)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(db(&rid))?;
+        .map_err(|error| overlay_error(&rid, error))?;
+    let rows = result.rows;
+    let current = result.current;
     let more = rows.len() as i64 > limit;
     let page = &rows[..rows.len().min(limit as usize)];
     let next = match (more, page.last()) {
         (true, Some(last)) => Some(paging::encode(
             &scope,
             owner,
-            &Position::Number(last.get("revision")),
+            &Position::Number(last.revision),
         )),
         _ => None,
     };
@@ -567,12 +475,12 @@ pub async fn revisions(
         .iter()
         .map(|row| {
             json!({
-                "revision": row.get::<i64, _>("revision"),
-                "status": row.get::<String, _>("status"),
-                "name": row.get::<String, _>("title"),
-                "sha256": row.get::<String, _>("sha256"),
-                "createdAt": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-                "current": row.get::<i64, _>("revision") == current,
+                "revision": row.revision,
+                "status": row.status,
+                "name": row.title,
+                "sha256": row.sha256,
+                "createdAt": row.created_at.to_rfc3339(),
+                "current": row.revision == current,
             })
         })
         .collect();
@@ -595,42 +503,21 @@ pub async fn revision(
         .ok()
         .filter(|n| *n >= 1)
         .ok_or(V3Error::new(&rid, Kind::InvalidRequest))?;
-    let row = sqlx::query("SELECT d.revision AS current,v.status,v.sha256,v.created_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=$3 WHERE d.id=$1 AND d.owner_user_id=$2 AND d.kind='overlay'")
-        .bind(overlay)
-        .bind(&user.user.id)
-        .bind(number)
-        .fetch_optional(&state.pool)
+    let row = state
+        .overlays
+        .revision(&user.user.id, overlay, number)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+        .map_err(|error| overlay_error(&rid, error))?;
     Ok(Json(json!({
         "id": overlay,
         "revision": number,
-        "status": row.get::<String, _>("status"),
+        "status": row.status,
         "schemaVersion": SCHEMA_VERSION,
-        "sha256": row.get::<String, _>("sha256"),
-        "createdAt": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-        "current": row.get::<i64, _>("current") == number,
-        "document": row.get::<Value, _>("document"),
+        "sha256": row.sha256,
+        "createdAt": row.created_at.to_rfc3339(),
+        "current": row.current == number,
+        "document": row.document,
     })))
-}
-
-/// Whether a package of the owner pins any revision of the overlay.
-pub(crate) async fn pinned_by_package(
-    tx: &mut Transaction<'_, Postgres>,
-    rid: &RequestId,
-    owner: &str,
-    overlay: Uuid,
-) -> Result<bool, V3Error> {
-    let key = sql_uuid_key("i->>'id'");
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM cloud_library_documents p JOIN cloud_library_versions pv ON pv.document_id=p.id CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(pv.document->'items')='array' THEN pv.document->'items' ELSE '[]'::jsonb END) i WHERE p.owner_user_id=$1 AND p.kind='package' AND i->>'kind'='overlay' AND {key}=$2)"
-    )))
-    .bind(owner)
-    .bind(overlay.simple().to_string())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db(rid))
 }
 
 /// `DELETE /api/v3/overlays/{id}`: owner only. Refused with `conflict` while a
@@ -645,25 +532,11 @@ pub async fn remove(
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "overlay-write", 60).await?;
     let overlay = parse_uuid(&rid, &id)?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    lock_owner(&mut tx, &rid, owner).await?;
-    sqlx::query_scalar::<_, Uuid>("SELECT id FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind='overlay' FOR UPDATE")
-        .bind(overlay)
-        .bind(owner)
-        .fetch_optional(&mut *tx)
+    state
+        .overlays
+        .delete(owner, overlay)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if pinned_by_package(&mut tx, &rid, owner, overlay).await? {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    // The versions go with the document (ON DELETE CASCADE).
-    sqlx::query("DELETE FROM cloud_library_documents WHERE id=$1")
-        .bind(overlay)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+        .map_err(|error| overlay_error(&rid, error))?;
     Ok(Json(json!({"id": overlay, "deleted": true})))
 }
 

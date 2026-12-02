@@ -10,7 +10,8 @@ use better_auth::axum_integration::{AuthUser, NativeAuthUser};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::{admin::require_admin, AppState};
+use crate::AppState;
+use cloud_persistence::{PlanRepository, PlanStoreError, SqlxPlanRepository};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Plan {
@@ -103,13 +104,11 @@ pub struct PlanLimits {
 /// Missing row or database failure falls back to Free: fail closed, and never
 /// let a transient error temporarily grant a higher quota.
 pub async fn plan_for(pool: &PgPool, user_id: &str) -> Plan {
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT plan FROM cloud_account_plan WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
+    let row = SqlxPlanRepository::new(pool.clone())
+        .plan_for_user(user_id)
+        .await
+        .ok()
+        .flatten();
     row.as_deref().and_then(Plan::parse).unwrap_or(Plan::Free)
 }
 
@@ -133,44 +132,19 @@ pub struct PlanUsage {
 
 /// Current consumption of one account. A database failure is reported, never
 /// shown as zero usage.
-pub async fn usage_for(pool: &PgPool, user_id: &str) -> Result<PlanUsage, sqlx::Error> {
-    let (records, record_bytes): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), COALESCE(sum(octet_length(value::text)),0)::bigint \
-         FROM cloud_workspace_records WHERE user_id=$1",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-    let (assets, asset_bytes): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), COALESCE(sum(size),0)::bigint FROM cloud_assets WHERE owner_user_id=$1",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-    let (overlays, overlay_bytes): (i64, i64) = sqlx::query_as(
-        "SELECT count(DISTINCT d.id), COALESCE(sum(octet_length(v.document::text)),0)::bigint \
-         FROM cloud_library_documents d \
-         LEFT JOIN cloud_library_versions v ON v.document_id=d.id \
-         WHERE d.owner_user_id=$1 AND d.kind='overlay'",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-    let (backups, backup_bytes): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), COALESCE(sum(size_bytes),0)::bigint FROM cloud_backups WHERE owner_user_id=$1",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
+pub async fn usage_for(pool: &PgPool, user_id: &str) -> Result<PlanUsage, PlanStoreError> {
+    let usage = SqlxPlanRepository::new(pool.clone())
+        .usage_for_user(user_id)
+        .await?;
     Ok(PlanUsage {
-        records,
-        record_bytes,
-        assets,
-        asset_bytes,
-        overlays,
-        overlay_bytes,
-        backups,
-        backup_bytes,
+        records: usage.records,
+        record_bytes: usage.record_bytes,
+        assets: usage.assets,
+        asset_bytes: usage.asset_bytes,
+        overlays: usage.overlays,
+        overlay_bytes: usage.overlay_bytes,
+        backups: usage.backups,
+        backup_bytes: usage.backup_bytes,
     })
 }
 
@@ -213,25 +187,15 @@ pub async fn set_plan(
     Json(input): Json<SetPlanInput>,
 ) -> Result<StatusCode, StatusCode> {
     let plan = Plan::parse(&input.plan).ok_or(StatusCode::BAD_REQUEST)?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    require_admin(&mut tx, &principal.user.id).await?;
-    sqlx::query(
-        "INSERT INTO cloud_account_plan (user_id, plan, updated_at) \
-         VALUES ($1, $2, (extract(epoch from now()) * 1000)::bigint) \
-         ON CONFLICT (user_id) DO UPDATE SET plan = excluded.plan, \
-         updated_at = excluded.updated_at",
-    )
-    .bind(&input.user_id)
-    .bind(plan.as_str())
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
+    state
+        .plans
+        .set_plan_as_admin(&principal.user.id, &input.user_id, plan.as_str())
+        .await
+        .map_err(|error| match error {
+            PlanStoreError::Forbidden => StatusCode::FORBIDDEN,
+            PlanStoreError::Database { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn internal(_: impl std::fmt::Display) -> StatusCode {
-    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 #[cfg(test)]
@@ -338,5 +302,49 @@ mod usage_tests {
         assert_eq!(usage.overlays, 0);
         assert_eq!(usage.backups, 0);
         assert_eq!(usage.backup_bytes, 0);
+    }
+
+    /// Plan assignment is atomic with the admin-role check and can be repeated
+    /// to update the target account.
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
+    async fn admin_plan_assignment_checks_the_role_inside_the_unit_of_work() {
+        use cloud_persistence::{PlanRepository, SqlxPlanRepository};
+
+        let database = crate::test_support::migrated_url();
+        let (ctx, pool) =
+            crate::test_support::auth_context(&database, "https://cloud.example.test").await;
+        let (member, _) = crate::test_support::sign_up_user(&ctx, "Plan member").await;
+        let (admin, _) = crate::test_support::sign_up_user(&ctx, "Plan admin").await;
+        let (target, _) = crate::test_support::sign_up_user(&ctx, "Plan target").await;
+        sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'admin')")
+            .bind(&admin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repository = SqlxPlanRepository::new(pool.clone());
+
+        let denied = repository
+            .set_plan_as_admin(&member, &target, "pro")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            denied,
+            cloud_persistence::PlanStoreError::Forbidden
+        ));
+        assert_eq!(repository.plan_for_user(&target).await.unwrap(), None);
+
+        repository
+            .set_plan_as_admin(&admin, &target, "pro")
+            .await
+            .unwrap();
+        repository
+            .set_plan_as_admin(&admin, &target, "max")
+            .await
+            .unwrap();
+        assert_eq!(
+            repository.plan_for_user(&target).await.unwrap(),
+            Some("max".to_owned())
+        );
     }
 }

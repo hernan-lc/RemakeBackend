@@ -200,6 +200,50 @@ fn service_state(auth: &AuthContext, pool: &PgPool) -> AppState {
             "https://schema-test.example",
         )
         .expect("generate test sync credentials"),
+        publishers: std::sync::Arc::new(cloud_persistence::SqlxPublisherRepository::new(
+            pool.clone(),
+        )),
+        plans: std::sync::Arc::new(cloud_persistence::SqlxPlanRepository::new(pool.clone())),
+        integrations: std::sync::Arc::new(cloud_persistence::SqlxIntegrationRepository::new(
+            pool.clone(),
+        )),
+        admin: std::sync::Arc::new(cloud_persistence::SqlxAdminRepository::new(pool.clone())),
+        uploads: std::sync::Arc::new(cloud_persistence::SqlxUploadRepository::new(pool.clone())),
+        releases: std::sync::Arc::new(cloud_persistence::SqlxReleaseRepository::new(pool.clone())),
+        publisher_keys: std::sync::Arc::new(cloud_persistence::SqlxPublisherKeyRepository::new(
+            pool.clone(),
+        )),
+        moderation: std::sync::Arc::new(cloud_persistence::SqlxModerationRepository::new(
+            pool.clone(),
+        )),
+        catalog: std::sync::Arc::new(cloud_persistence::SqlxCatalogRepository::new(pool.clone())),
+        step_up_store: std::sync::Arc::new(cloud_persistence::SqlxStepUpRepository::new(
+            pool.clone(),
+        )),
+        library: std::sync::Arc::new(cloud_persistence::SqlxLibraryRepository::new(pool.clone())),
+        assets: std::sync::Arc::new(cloud_persistence::SqlxAssetRepository::new(pool.clone())),
+        packages: std::sync::Arc::new(cloud_persistence::SqlxPackageRepository::new(pool.clone())),
+        overlays: std::sync::Arc::new(cloud_persistence::SqlxOverlayRepository::new(pool.clone())),
+        workspace_store: std::sync::Arc::new(cloud_persistence::SqlxWorkspaceRepository::new(
+            pool.clone(),
+        )),
+        legacy_sync_store: std::sync::Arc::new(cloud_persistence::SqlxLegacySyncRepository::new(
+            pool.clone(),
+        )),
+        backups: std::sync::Arc::new(cloud_persistence::SqlxBackupRepository::new(pool.clone())),
+        catalog_pages: std::sync::Arc::new(cloud_persistence::SqlxCatalogPageRepository::new(
+            pool.clone(),
+        )),
+        catalog_v3: std::sync::Arc::new(cloud_persistence::SqlxCatalogV3Repository::new(
+            pool.clone(),
+        )),
+        account_store: std::sync::Arc::new(cloud_persistence::SqlxAccountRepository::new(
+            pool.clone(),
+        )),
+        registry: std::sync::Arc::new(cloud_persistence::SqlxRegistryRepository::new(pool.clone())),
+        temporary_log_approval_store: std::sync::Arc::new(
+            cloud_persistence::SqlxTemporaryLogApprovalRepository::new(pool.clone()),
+        ),
     }
 }
 async fn ready(auth: &AuthContext, pool: &PgPool) -> StatusCode {

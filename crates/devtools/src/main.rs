@@ -1,6 +1,6 @@
 mod cli;
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use clap::Parser;
 use cli::{Cli, Command, DatabaseCommand};
 use devtools_core::build;
@@ -8,8 +8,8 @@ use devtools_core::database::{DatabaseStatus, InstallOptions, InstallSource};
 use devtools_core::dev::{self, DevOptions};
 use devtools_core::probe;
 use devtools_core::report::{self, Level};
-use devtools_core::tests::{Status, TestRun, exit_code_for};
-use devtools_core::{DevConfig, DevEnvironment, clean};
+use devtools_core::tests::{exit_code_for, Status, TestRun};
+use devtools_core::{clean, DevConfig, DevEnvironment};
 use serde::Serialize;
 use serde_json::json;
 use std::fs;

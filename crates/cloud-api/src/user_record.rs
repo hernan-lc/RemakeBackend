@@ -5,17 +5,10 @@ use axum::http::StatusCode;
 use better_auth::email_password::User;
 use sqlx::PgPool;
 
-type UserRow = (String, String, String, bool, Option<String>, Option<String>);
-
 pub(crate) async fn load_user(pool: &PgPool, user_id: &str) -> Result<User, StatusCode> {
-    let row: Option<UserRow> = sqlx::query_as(
-        "SELECT id, email, name, email_verified, image, additional_fields \
-             FROM \"user\" WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let row = cloud_persistence::load_user_row(pool, user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (id, email, name, email_verified, image, additional) =
         row.ok_or(StatusCode::UNAUTHORIZED)?;
     let additional_fields = additional

@@ -5,7 +5,7 @@
 //! device; controller tickets also bind to the active grant and its revision.
 
 use super::{
-    binding_digest, db, new_secret, parse_body, parse_uuid, proof_message, secret_hash, throttle,
+    binding_digest, new_secret, parse_body, parse_uuid, proof_message, secret_hash, throttle,
     verify_proof, TICKET_TTL,
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 use axum::{body::Bytes, extract::State, http::StatusCode, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -54,6 +54,38 @@ fn parse_binding(rid: &RequestId, binding: &Value) -> Result<Binding, V3Error> {
     })
 }
 
+fn binding_error(rid: &RequestId, error: cloud_persistence::RemoteTicketBindingError) -> V3Error {
+    match error {
+        cloud_persistence::RemoteTicketBindingError::NotFound => V3Error::new(rid, Kind::NotFound),
+        cloud_persistence::RemoteTicketBindingError::Forbidden => {
+            V3Error::new(rid, Kind::Forbidden)
+        }
+        cloud_persistence::RemoteTicketBindingError::Database => {
+            tracing::error!(request_id = %rid.0, "remote ticket binding persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
+fn issue_error(rid: &RequestId, error: cloud_persistence::RemoteTicketIssueError) -> V3Error {
+    match error {
+        cloud_persistence::RemoteTicketIssueError::Expired => V3Error::new(rid, Kind::Expired),
+        cloud_persistence::RemoteTicketIssueError::InvalidRequest => {
+            V3Error::new(rid, Kind::InvalidRequest)
+        }
+        cloud_persistence::RemoteTicketIssueError::NotFound => V3Error::new(rid, Kind::NotFound),
+        cloud_persistence::RemoteTicketIssueError::Forbidden => V3Error::new(rid, Kind::Forbidden),
+        cloud_persistence::RemoteTicketIssueError::Conflict => V3Error::new(rid, Kind::Conflict),
+        cloud_persistence::RemoteTicketIssueError::Unauthorized => {
+            V3Error::new(rid, Kind::Unauthorized)
+        }
+        cloud_persistence::RemoteTicketIssueError::Database => {
+            tracing::error!(request_id = %rid.0, "remote ticket issuance persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
 /// Validates the authority a ticket would carry, before a challenge is issued.
 pub async fn check_ticket_binding(
     pool: &PgPool,
@@ -62,74 +94,15 @@ pub async fn check_ticket_binding(
     binding: &Value,
 ) -> Result<(), V3Error> {
     let parsed = parse_binding(rid, binding)?;
-    let device = sqlx::query(
-        "SELECT kind,host_id,status FROM cloud_remote_devices WHERE id=$1 AND owner_user_id=$2",
-    )
-    .bind(parsed.device)
-    .bind(owner)
-    .fetch_optional(pool)
-    .await
-    .map_err(db(rid))?
-    .ok_or(V3Error::new(rid, Kind::NotFound))?;
-    if device.get::<String, _>("status") != "active" {
-        return Err(V3Error::new(rid, Kind::Forbidden));
-    }
-    let host = sqlx::query("SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=$1")
-        .bind(parsed.host)
-        .fetch_optional(pool)
-        .await
-        .map_err(db(rid))?
-        .ok_or(V3Error::new(rid, Kind::NotFound))?;
-    // Host tickets belong to the team owner; controller tickets belong to a grant holder.
-    if parsed.role == "host" && host.get::<String, _>("owner_user_id") != *owner {
-        return Err(V3Error::new(rid, Kind::NotFound));
-    }
-    if host.get::<String, _>("status") != "active" {
-        return Err(V3Error::new(rid, Kind::NotFound));
-    }
-    authority_for(
+    cloud_persistence::check_remote_ticket_binding(
         pool,
-        rid,
         owner,
-        &parsed,
-        &device.get::<String, _>("kind"),
-        device.get::<Option<Uuid>, _>("host_id"),
+        parsed.host,
+        parsed.device,
+        &parsed.role,
     )
     .await
-    .map(|_| ())
-}
-
-/// The grant revision a controller ticket carries, or `None` for host tickets.
-async fn authority_for(
-    pool: &PgPool,
-    rid: &RequestId,
-    owner: &str,
-    parsed: &Binding,
-    kind: &str,
-    device_host: Option<Uuid>,
-) -> Result<Option<(Uuid, i64)>, V3Error> {
-    match parsed.role.as_str() {
-        "host" => {
-            if kind != "host" || device_host != Some(parsed.host) {
-                return Err(V3Error::new(rid, Kind::Forbidden));
-            }
-            Ok(None)
-        }
-        _ => {
-            if kind != "controller" {
-                return Err(V3Error::new(rid, Kind::Forbidden));
-            }
-            let grant = sqlx::query("SELECT id,revision FROM cloud_remote_grants WHERE host_id=$1 AND device_id=$2 AND status='active' AND requester_user_id=$3")
-                .bind(parsed.host)
-                .bind(parsed.device)
-                .bind(owner)
-                .fetch_optional(pool)
-                .await
-                .map_err(db(rid))?
-                .ok_or(V3Error::new(rid, Kind::Forbidden))?;
-            Ok(Some((grant.get("id"), grant.get("revision"))))
-        }
-    }
+    .map_err(|error| binding_error(rid, error))
 }
 
 pub async fn issue(
@@ -143,78 +116,29 @@ pub async fn issue(
     throttle(&state, &rid, owner, "remote-ticket", 60).await?;
     let parsed = parse_binding(&rid, &request.binding)?;
     let digest = binding_digest(&request.binding);
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let challenge = sqlx::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=$1 AND owner_user_id=$2 AND purpose='ticket' AND consumed_at IS NULL AND expires_at>now() FOR UPDATE")
-        .bind(request.challenge_id)
-        .bind(owner)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::Expired))?;
-    let nonce: Vec<u8> = challenge.get("nonce");
-    let stored: String = challenge.get("binding_sha256");
-    if stored != digest {
-        return Err(V3Error::new(&rid, Kind::InvalidRequest));
-    }
-    let device = sqlx::query("SELECT kind,host_id,status,public_key FROM cloud_remote_devices WHERE id=$1 AND owner_user_id=$2 FOR SHARE")
-        .bind(parsed.device)
-        .bind(owner)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if device.get::<String, _>("status") != "active" {
-        return Err(V3Error::new(&rid, Kind::Forbidden));
-    }
-    let host =
-        sqlx::query("SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=$1 FOR SHARE")
-            .bind(parsed.host)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db(&rid))?
-            .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if parsed.role == "host" && host.get::<String, _>("owner_user_id") != *owner {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    }
-    if host.get::<String, _>("status") != "active" {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    let public_key: Vec<u8> = device.get("public_key");
-    let message = proof_message("ticket", &nonce, &stored);
-    if !verify_proof(&public_key, &message, &request.signature) {
-        return Err(V3Error::new(&rid, Kind::Unauthorized));
-    }
-    let grant = authority_for(
-        &state.pool,
-        &rid,
-        owner,
-        &parsed,
-        &device.get::<String, _>("kind"),
-        device.get::<Option<Uuid>, _>("host_id"),
-    )
-    .await?;
     let secret = new_secret();
-    let id = Uuid::new_v4();
+    let token_hash = secret_hash(&secret);
+    let ticket_id = Uuid::new_v4();
     let expires = chrono::Utc::now() + chrono::Duration::from_std(TICKET_TTL).unwrap_or_default();
-    sqlx::query("INSERT INTO cloud_remote_tickets(id,token_sha256,role,owner_user_id,host_id,device_id,grant_id,grant_revision,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-        .bind(id)
-        .bind(secret_hash(&secret))
-        .bind(&parsed.role)
-        .bind(owner)
-        .bind(parsed.host)
-        .bind(parsed.device)
-        .bind(grant.map(|(g, _)| g))
-        .bind(grant.map(|(_, r)| r))
-        .bind(expires)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=now() WHERE id=$1")
-        .bind(request.challenge_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+    let signature = request.signature.clone();
+    cloud_persistence::issue_remote_ticket(
+        &state.pool,
+        owner,
+        request.challenge_id,
+        parsed.host,
+        parsed.device,
+        &parsed.role,
+        &digest,
+        ticket_id,
+        &token_hash,
+        expires,
+        move |public_key, nonce, binding_digest| {
+            let message = proof_message("ticket", nonce, binding_digest);
+            verify_proof(public_key, &message, &signature)
+        },
+    )
+    .await
+    .map_err(|error| issue_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({

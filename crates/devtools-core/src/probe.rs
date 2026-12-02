@@ -5,7 +5,7 @@
 //! It never prints credentials and only creates objects inside a unique temporary schema.
 //! Database-lifecycle checks are opt-in because they need CREATEDB privileges.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::types::chrono::{DateTime, TimeZone, Utc};

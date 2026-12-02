@@ -3,7 +3,7 @@
 use crate::{library, portable};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -83,29 +83,32 @@ pub async fn audit(
     if !(1..=100).contains(&limit) || after.is_some_and(|cursor| cursor.revision <= 0) {
         return Err(RepairError::InvalidInput);
     }
-    let rows = sqlx::query("SELECT d.id,d.kind,v.revision,v.status,v.document,v.sha256 FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE ($1::uuid IS NULL OR (d.id,v.revision)>($1,$2::bigint)) ORDER BY d.id,v.revision LIMIT $3")
-        .bind(after.map(|cursor| cursor.document_id))
-        .bind(after.map_or(0, |cursor| cursor.revision))
-        .bind(i64::from(limit) + 1).fetch_all(pool).await?;
+    let rows = cloud_persistence::library_digest::library_digest_audit_rows(
+        pool,
+        after.map(|cursor| cursor.document_id),
+        after.map_or(0, |cursor| cursor.revision),
+        i64::from(limit) + 1,
+    )
+    .await?;
     let more = rows.len() > limit as usize;
     let mut items = Vec::new();
     let mut last = None;
     for row in rows.iter().take(limit as usize) {
-        let document_id = row.get("id");
-        let revision = row.get("revision");
+        let document_id = row.document_id;
+        let revision = row.revision;
         last = Some(AuditCursor {
             document_id,
             revision,
         });
-        let document: Value = row.get("document");
-        let stored_sha256: String = row.get("sha256");
+        let document: Value = row.document.clone();
+        let stored_sha256: String = row.sha256.clone();
         let normalized_sha256 = library::digest(&document);
-        let portable = portable::document(&row.get::<String, _>("kind"), &document);
+        let portable = portable::document(&row.kind, &document);
         if stored_sha256 != normalized_sha256 || !portable {
             items.push(AuditItem {
                 document_id,
                 revision,
-                status: row.get("status"),
+                status: row.status.clone(),
                 stored_sha256,
                 normalized_sha256,
                 portable,
@@ -147,26 +150,34 @@ pub async fn repair(
         return Err(RepairError::InvalidInput);
     }
     let mut tx = pool.begin().await?;
-    let row = sqlx::query("SELECT d.kind,v.document,v.sha256 FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=$1 AND v.revision=$2 FOR UPDATE OF d,v")
-        .bind(document_id).bind(revision).fetch_optional(&mut *tx).await?.ok_or(RepairError::NotFound)?;
-    let document: Value = row.get("document");
-    if row.get::<String, _>("sha256") != expected_old_sha256
-        || library::digest(&document) != expected_normalized_sha256
+    let row =
+        cloud_persistence::library_digest::lock_library_digest_row(&mut tx, document_id, revision)
+            .await?
+            .ok_or(RepairError::NotFound)?;
+    let document: Value = row.document;
+    if row.sha256 != expected_old_sha256 || library::digest(&document) != expected_normalized_sha256
     {
         return Err(RepairError::Conflict);
     }
-    if !portable::document(&row.get::<String, _>("kind"), &document) {
+    if !portable::document(&row.kind, &document) {
         return Err(RepairError::InvalidPortable);
     }
-    sqlx::query("UPDATE cloud_library_versions SET sha256=$3 WHERE document_id=$1 AND revision=$2")
-        .bind(document_id)
-        .bind(revision)
-        .bind(expected_normalized_sha256)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO cloud_library_digest_repairs(id,document_id,revision,old_sha256,normalized_sha256,operator) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(Uuid::new_v4()).bind(document_id).bind(revision).bind(expected_old_sha256)
-        .bind(expected_normalized_sha256).bind(operator).execute(&mut *tx).await?;
+    cloud_persistence::library_digest::update_library_digest(
+        &mut tx,
+        document_id,
+        revision,
+        expected_normalized_sha256,
+    )
+    .await?;
+    cloud_persistence::library_digest::insert_library_digest_repair(
+        &mut tx,
+        document_id,
+        revision,
+        expected_old_sha256,
+        expected_normalized_sha256,
+        operator,
+    )
+    .await?;
     tx.commit().await?;
     Ok(RepairReceipt {
         document_id,

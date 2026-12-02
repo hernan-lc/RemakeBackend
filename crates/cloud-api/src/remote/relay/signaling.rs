@@ -143,24 +143,38 @@ async fn forward(
         Role::Host => ("host", actor.host),
         Role::Controller => ("session", input.session_id),
     };
-    let row = sqlx::query("SELECT s.device_id,g.revision,cp.endpoint_id AS controller_endpoint,hp.endpoint_id AS host_endpoint FROM cloud_remote_sessions s JOIN cloud_remote_grants g ON g.id=s.grant_id JOIN cloud_remote_hosts h ON h.id=s.host_id JOIN cloud_remote_devices cd ON cd.id=s.device_id JOIN cloud_remote_devices hd ON hd.id=$3 JOIN cloud_remote_peer_endpoints cp ON cp.device_id=cd.id JOIN cloud_remote_peer_endpoints hp ON hp.device_id=hd.id WHERE s.id=$1 AND s.host_id=$2 AND s.status='active' AND g.status='active' AND g.revision=s.grant_revision AND g.confirmed_revision=g.revision AND h.status='active' AND cd.status='active' AND hd.status='active' AND hd.kind='host' AND hd.host_id=h.id AND hd.owner_user_id=h.owner_user_id AND cp.expires_at>now() AND hp.expires_at>now() AND EXISTS(SELECT 1 FROM cloud_relay_leases l WHERE l.resource_kind=$4 AND l.resource_id=$5 AND l.node_id=$6 AND l.fencing_token=$7 AND l.expires_at>now()) FOR UPDATE OF s FOR SHARE OF g,h,cd,hd")
-        .bind(input.session_id).bind(actor.host).bind(input.host_device_id)
-        .bind(resource_kind).bind(resource).bind(state.remote.node()).bind(fencing)
-        .fetch_optional(&mut *tx).await.map_err(|_| "temporaryFailure")?.ok_or("revoked")?;
-    let device: Uuid = row.get("device_id");
-    let revision: i64 = row.get("revision");
+    let row = cloud_persistence::remote_rtc::rtc_signal_context(
+        &mut tx,
+        input.session_id,
+        actor.host,
+        input.host_device_id,
+        resource_kind,
+        resource,
+        state.remote.node(),
+        fencing,
+    )
+    .await
+    .map_err(|_| "temporaryFailure")?
+    .ok_or("revoked")?;
+    let device: Uuid = row.device_id;
+    let revision: i64 = row.revision;
     if matches!(actor.role, Role::Controller)
         && (actor.device != device || actor.grant_revision != revision)
     {
         return Err("revoked");
     }
-    let online = sqlx::query("SELECT 1 FROM cloud_relay_leases WHERE resource_kind='host' AND resource_id=$1 AND device_id=$2 AND expires_at>now() FOR SHARE")
-        .bind(actor.host).bind(input.host_device_id).fetch_optional(&mut *tx).await.map_err(|_| "temporaryFailure")?;
-    if online.is_none() {
+    let online = cloud_persistence::remote_rtc::rtc_host_lease_online(
+        &mut tx,
+        actor.host,
+        input.host_device_id,
+    )
+    .await
+    .map_err(|_| "temporaryFailure")?;
+    if !online {
         return Err("peerOffline");
     }
-    let controller_endpoint: String = row.get("controller_endpoint");
-    let host_endpoint: String = row.get("host_endpoint");
+    let controller_endpoint: String = row.controller_endpoint;
+    let host_endpoint: String = row.host_endpoint;
     let endpoint = if matches!(actor.role, Role::Controller) {
         &controller_endpoint
     } else {
@@ -179,45 +193,43 @@ async fn forward(
     }
 
     let expires_at = if offer {
-        sqlx::query(
-            "DELETE FROM cloud_remote_rtc_negotiations WHERE session_id=$1 AND expires_at<=now()",
+        match cloud_persistence::remote_rtc::insert_rtc_offer(
+            &mut tx,
+            input.negotiation_id,
+            input.session_id,
+            input.host_device_id,
+            &controller_endpoint,
+            &host_endpoint,
+            revision,
+            4,
         )
-        .bind(input.session_id)
-        .execute(&mut *tx)
         .await
-        .map_err(|_| "temporaryFailure")?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM cloud_remote_rtc_negotiations WHERE session_id=$1",
-        )
-        .bind(input.session_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| "temporaryFailure")?;
-        if count >= 4 {
-            return Err("busy");
+        .map_err(|_| "temporaryFailure")?
+        {
+            cloud_persistence::remote_rtc::RtcOfferInsert::Inserted(expires) => expires,
+            cloud_persistence::remote_rtc::RtcOfferInsert::Busy => return Err("busy"),
+            cloud_persistence::remote_rtc::RtcOfferInsert::Stale => return Err("stale"),
         }
-        sqlx::query_scalar::<_,chrono::DateTime<chrono::Utc>>("INSERT INTO cloud_remote_rtc_negotiations(id,session_id,host_device_id,controller_endpoint,host_endpoint,grant_revision,controller_sequence) VALUES($1,$2,$3,$4,$5,$6,1) ON CONFLICT(id) DO NOTHING RETURNING expires_at")
-            .bind(input.negotiation_id).bind(input.session_id).bind(input.host_device_id)
-            .bind(&controller_endpoint).bind(&host_endpoint).bind(revision)
-            .fetch_optional(&mut *tx).await.map_err(|_| "temporaryFailure")?.ok_or("stale")?
     } else {
-        let query = match actor.role {
-            Role::Controller => "UPDATE cloud_remote_rtc_negotiations SET controller_sequence=controller_sequence+1 WHERE id=$1 AND session_id=$2 AND host_device_id=$3 AND grant_revision=$4 AND controller_endpoint=$5 AND host_endpoint=$6 AND expires_at>now() AND controller_sequence=$7 RETURNING expires_at",
-            Role::Host if answer => "UPDATE cloud_remote_rtc_negotiations SET host_sequence=1,answered=TRUE WHERE id=$1 AND session_id=$2 AND host_device_id=$3 AND grant_revision=$4 AND controller_endpoint=$5 AND host_endpoint=$6 AND expires_at>now() AND host_sequence=$7 AND answered=FALSE RETURNING expires_at",
-            Role::Host => "UPDATE cloud_remote_rtc_negotiations SET host_sequence=host_sequence+1 WHERE id=$1 AND session_id=$2 AND host_device_id=$3 AND grant_revision=$4 AND controller_endpoint=$5 AND host_endpoint=$6 AND expires_at>now() AND host_sequence=$7 AND answered=TRUE RETURNING expires_at",
+        let persistence_actor = match actor.role {
+            Role::Controller => cloud_persistence::remote_rtc::RtcSignalActor::Controller,
+            Role::Host if answer => cloud_persistence::remote_rtc::RtcSignalActor::HostAnswer,
+            Role::Host => cloud_persistence::remote_rtc::RtcSignalActor::HostContinuation,
         };
-        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(query)
-            .bind(input.negotiation_id)
-            .bind(input.session_id)
-            .bind(input.host_device_id)
-            .bind(revision)
-            .bind(&controller_endpoint)
-            .bind(&host_endpoint)
-            .bind(input.sequence as i32)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| "temporaryFailure")?
-            .ok_or("stale")?
+        cloud_persistence::remote_rtc::advance_rtc_negotiation(
+            &mut tx,
+            persistence_actor,
+            input.negotiation_id,
+            input.session_id,
+            input.host_device_id,
+            revision,
+            &controller_endpoint,
+            &host_endpoint,
+            input.sequence as i32,
+        )
+        .await
+        .map_err(|_| "temporaryFailure")?
+        .ok_or("stale")?
     };
     tx.commit().await.map_err(|_| "temporaryFailure")?;
     let mut forwarded = signed;

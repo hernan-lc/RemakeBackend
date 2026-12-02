@@ -17,21 +17,17 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use better_auth::axum_integration::AuthUser;
 
 use crate::dual_auth::DualUser;
+use cloud_persistence::{
+    PublisherKeyRecord as StoreKeyRecord, PublisherKeyRegistrationInput, PublisherKeyStoreError,
+    StepUpTarget,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Postgres, Row, Transaction};
 use tiktools_plugin_package::{KeyId, PublicKey};
 use uuid::Uuid;
 
-type Tx<'a> = Transaction<'a, Postgres>;
 type KeyResult<T> = Result<T, (StatusCode, Json<Value>)>;
-fn db(_: sqlx::Error) -> (StatusCode, Json<Value>) {
-    tracing::error!("publisher key operation failed");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": "internal_error" })),
-    )
-}
+
 fn err(status: StatusCode) -> (StatusCode, Json<Value>) {
     let code = match status {
         StatusCode::NOT_FOUND => "not_found",
@@ -44,74 +40,32 @@ fn err(status: StatusCode) -> (StatusCode, Json<Value>) {
     (status, Json(serde_json::json!({ "error": code })))
 }
 
-async fn publisher(
-    tx: &mut Tx<'_>,
-    id: Uuid,
-    actor: &str,
-    manage: bool,
-    require_approved: bool,
-) -> KeyResult<()> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?;
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2",
-    )
-    .bind(id)
-    .bind(actor)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?;
-    if status.is_none() || role.is_none() {
-        return Err(err(StatusCode::NOT_FOUND));
-    }
-    if manage
-        && (!matches!(role.as_deref(), Some("owner" | "admin"))
-            || require_approved && status.as_deref() != Some("approved"))
-    {
-        return Err(err(StatusCode::FORBIDDEN));
-    }
-    Ok(())
+fn deny(status: StatusCode, code: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(serde_json::json!({ "error": code })))
 }
-async fn admin(tx: &mut Tx<'_>, id: Uuid, actor: &str) -> KeyResult<()> {
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM cloud_account_roles WHERE user_id=$1 AND role='admin' FOR SHARE",
-    )
-    .bind(actor)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?;
-    if role.is_none() {
-        return Err(err(StatusCode::FORBIDDEN));
+
+fn store_error(error: PublisherKeyStoreError) -> (StatusCode, Json<Value>) {
+    match error {
+        PublisherKeyStoreError::NotFound => err(StatusCode::NOT_FOUND),
+        PublisherKeyStoreError::Forbidden => err(StatusCode::FORBIDDEN),
+        PublisherKeyStoreError::Conflict => err(StatusCode::CONFLICT),
+        PublisherKeyStoreError::RateLimited => err(StatusCode::TOO_MANY_REQUESTS),
+        PublisherKeyStoreError::BadRequest => err(StatusCode::BAD_REQUEST),
+        PublisherKeyStoreError::StepUpRequired => deny(StatusCode::FORBIDDEN, "step_up_required"),
+        PublisherKeyStoreError::StepUpExpired => deny(StatusCode::FORBIDDEN, "step_up_expired"),
+        PublisherKeyStoreError::Database { message } => {
+            tracing::error!(error = %message, "publisher key operation failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
     }
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?;
-    if status.is_none() {
-        return Err(err(StatusCode::NOT_FOUND));
-    }
-    let member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=$1 AND user_id=$2)").bind(id).bind(actor).fetch_one(&mut **tx).await.map_err(db)?;
-    if member {
-        return Err(err(StatusCode::FORBIDDEN));
-    }
-    Ok(())
 }
-async fn audit(
-    tx: &mut Tx<'_>,
-    actor: &str,
-    publisher: Uuid,
-    key: Uuid,
-    action: &str,
-) -> KeyResult<()> {
-    sqlx::query("INSERT INTO cloud_audit_events (id,actor_user_id,publisher_id,subject_id,action) VALUES ($1,$2,$3,$4,$5)")
-        .bind(Uuid::new_v4()).bind(actor).bind(publisher).bind(key).bind(action).execute(&mut **tx).await.map_err(db)?;
-    Ok(())
+
+fn store_target(target: &step_up::Target) -> StepUpTarget {
+    StepUpTarget {
+        action: target.action,
+        publisher_id: target.publisher_id,
+        key_id: target.key_id,
+    }
 }
 
 #[derive(Serialize)]
@@ -121,6 +75,7 @@ pub struct Challenge {
     nonce: String,
     expires_in: u32,
 }
+
 pub async fn challenge(
     DualUser(user): DualUser,
     State(state): State<AppState>,
@@ -130,32 +85,21 @@ pub async fn challenge(
     step_up::limit_grant_use(&state, &user.user.id).await?;
     let target = step_up::validate_target(step_up::ACTION_ENROLL, id, None)
         .map_err(|()| err(StatusCode::BAD_REQUEST))?;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    // The enrollment grant spans challenge issuance and key registration; it
-    // is validated here and consumed when the key is registered.
-    step_up::require_grant(
-        &mut tx,
-        grant.step_up_grant,
-        &user.user.id,
-        &user.session.id,
-        &target,
-    )
-    .await?;
-    publisher(&mut tx, id, &user.user.id, true, true).await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_publisher_key_challenges WHERE publisher_id=$1 AND actor_user_id=$2 AND consumed_at IS NULL AND expires_at>now()")
-        .bind(id).bind(&user.user.id).fetch_one(&mut *tx).await.map_err(db)?;
-    if count >= 10 {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS));
-    }
-    let challenge_id = Uuid::new_v4();
-    let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    sqlx::query("INSERT INTO cloud_publisher_key_challenges (id,publisher_id,actor_user_id,nonce,expires_at) VALUES ($1,$2,$3,$4,now()+interval '5 minutes')")
-        .bind(challenge_id).bind(id).bind(&user.user.id).bind(&nonce).execute(&mut *tx).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
+    let challenge = state
+        .publisher_keys
+        .create_challenge(
+            &user.user.id,
+            &user.session.id,
+            id,
+            grant.step_up_grant,
+            store_target(&target),
+        )
+        .await
+        .map_err(store_error)?;
     Ok(Json(Challenge {
-        challenge_id,
-        nonce,
-        expires_in: 300,
+        challenge_id: challenge.challenge_id,
+        nonce: challenge.nonce,
+        expires_in: challenge.expires_in,
     }))
 }
 
@@ -168,7 +112,9 @@ pub struct RequestKey {
     signature: String,
     step_up_grant: Uuid,
 }
+
 // Domain separation plus an unpredictable, single-use, publisher- and actor-bound challenge.
+#[cfg(test)]
 pub fn proof_message(
     publisher: Uuid,
     challenge: Uuid,
@@ -176,8 +122,9 @@ pub fn proof_message(
     key_id: &str,
     public_key: &str,
 ) -> String {
-    format!("tiktools-cloud-publisher-key-v1\n{publisher}\n{challenge}\n{nonce}\n{key_id}\n{public_key}")
+    cloud_persistence::publisher_key_proof_message(publisher, challenge, nonce, key_id, public_key)
 }
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyRecord {
@@ -187,13 +134,16 @@ pub struct KeyRecord {
     fingerprint: String,
     status: String,
 }
-fn record(row: sqlx::postgres::PgRow) -> KeyRecord {
-    KeyRecord {
-        id: row.get("id"),
-        key_id: row.get("key_id"),
-        public_key: row.get("public_key"),
-        fingerprint: row.get("fingerprint"),
-        status: row.get("status"),
+
+impl From<StoreKeyRecord> for KeyRecord {
+    fn from(record: StoreKeyRecord) -> Self {
+        Self {
+            id: record.id,
+            key_id: record.key_id,
+            public_key: record.public_key,
+            fingerprint: record.fingerprint,
+            status: record.status,
+        }
     }
 }
 
@@ -224,103 +174,54 @@ pub async fn request_key(
         .fingerprint()
         .map_err(|_| err(StatusCode::BAD_REQUEST))?
         .to_string();
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    publisher(&mut tx, id, &user.user.id, true, true).await?;
-    let row=sqlx::query("SELECT nonce FROM cloud_publisher_key_challenges WHERE id=$1 AND publisher_id=$2 AND actor_user_id=$3 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE")
-        .bind(input.challenge_id).bind(id).bind(&user.user.id).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(err(StatusCode::CONFLICT))?;
-    let nonce: String = row.get("nonce");
-    let message = proof_message(
-        id,
-        input.challenge_id,
-        &nonce,
-        &input.key_id,
-        &input.public_key,
-    );
-    key.verify(message.as_bytes(), &signature)
-        .map_err(|_| err(StatusCode::BAD_REQUEST))?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM cloud_publisher_keys WHERE publisher_id=$1 AND status <> 'revoked'",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    if count >= 10 {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS));
-    }
-    // The step-up grant is spent in the same transaction as the key insert:
-    // current RBAC was rechecked above, and a concurrent second submission
-    // finds the grant already consumed.
-    step_up::consume_grant(
-        &mut tx,
-        input.step_up_grant,
-        &user.user.id,
-        &user.session.id,
-        &target,
-    )
-    .await?;
-    let key_row = Uuid::new_v4();
-    let result=sqlx::query("INSERT INTO cloud_publisher_keys (id,publisher_id,key_id,public_key,fingerprint,status,requested_by) VALUES ($1,$2,$3,$4,$5,'pending',$6)")
-        .bind(key_row).bind(id).bind(&input.key_id).bind(&input.public_key).bind(&fingerprint).bind(&user.user.id).execute(&mut *tx).await;
-    if let Err(e) = result {
-        if e.as_database_error()
-            .is_some_and(|e| e.is_unique_violation())
-        {
-            return Err(err(StatusCode::CONFLICT));
-        }
-        return Err(db(e));
-    }
-    sqlx::query("UPDATE cloud_publisher_key_challenges SET consumed_at=now() WHERE id=$1")
-        .bind(input.challenge_id)
-        .execute(&mut *tx)
+    let record = state
+        .publisher_keys
+        .register_key(
+            &user.user.id,
+            &user.session.id,
+            id,
+            PublisherKeyRegistrationInput {
+                challenge_id: input.challenge_id,
+                key_id: input.key_id,
+                public_key: input.public_key,
+                signature,
+                step_up_grant: input.step_up_grant,
+                fingerprint,
+                key,
+            },
+            store_target(&target),
+        )
         .await
-        .map_err(db)?;
-    audit(
-        &mut tx,
-        &user.user.id,
-        id,
-        key_row,
-        "publisher_key.requested",
-    )
-    .await?;
-    tx.commit().await.map_err(db)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(KeyRecord {
-            id: key_row,
-            key_id: input.key_id,
-            public_key: input.public_key,
-            fingerprint,
-            status: "pending".into(),
-        }),
-    ))
+        .map_err(store_error)?;
+    Ok((StatusCode::CREATED, Json(KeyRecord::from(record))))
 }
-async fn key_list(tx: &mut Tx<'_>, id: Uuid) -> KeyResult<Json<Vec<KeyRecord>>> {
-    let rows=sqlx::query("SELECT id,key_id,public_key,fingerprint,status FROM cloud_publisher_keys WHERE publisher_id=$1 ORDER BY created_at,id").bind(id).fetch_all(&mut **tx).await.map_err(db)?;
-    Ok(Json(rows.into_iter().map(record).collect()))
-}
+
 pub async fn list(
     DualUser(user): DualUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> KeyResult<Json<Vec<KeyRecord>>> {
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    publisher(&mut tx, id, &user.user.id, false, false).await?;
-    let result = key_list(&mut tx, id).await?;
-    tx.commit().await.map_err(db)?;
-    Ok(result)
+    let records = state
+        .publisher_keys
+        .list_member_keys(&user.user.id, id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(records.into_iter().map(KeyRecord::from).collect()))
 }
+
 pub async fn admin_list(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> KeyResult<Json<Vec<KeyRecord>>> {
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    admin(&mut tx, id, &user.user.id).await?;
-    let result = key_list(&mut tx, id).await?;
-    tx.commit().await.map_err(db)?;
-    Ok(result)
+    let records = state
+        .publisher_keys
+        .list_admin_keys(&user.user.id, id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(records.into_iter().map(KeyRecord::from).collect()))
 }
+
 struct Change<'a> {
     state: AppState,
     actor: &'a str,
@@ -349,59 +250,30 @@ async fn change(args: Change<'_>) -> KeyResult<StatusCode> {
         approve,
         grant,
     } = args;
-    let mut tx = state.pool.begin().await.map_err(db)?;
-    if as_admin {
-        admin(&mut tx, publisher_id, actor).await?;
-    } else {
-        publisher(&mut tx, publisher_id, actor, true, false).await?;
-    }
-    let row=sqlx::query("SELECT status, requested_by FROM cloud_publisher_keys WHERE id=$1 AND publisher_id=$2 FOR UPDATE").bind(key).bind(publisher_id).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(err(StatusCode::NOT_FOUND))?;
-    let status: String = row.get("status");
-    if approve {
-        let publisher_status: String =
-            sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=$1")
-                .bind(publisher_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db)?;
-        if publisher_status != "approved"
-            || row.get::<String, _>("requested_by") == actor
-            || status != "pending"
-        {
-            return Err(err(StatusCode::CONFLICT));
-        }
+    let target = if approve {
         let target = step_up::validate_target(step_up::ACTION_APPROVE, publisher_id, Some(key))
             .map_err(|()| err(StatusCode::BAD_REQUEST))?;
-        let grant = grant.ok_or_else(|| err(StatusCode::FORBIDDEN))?;
-        // The grant is spent in the same transaction as the approval, after
-        // current authorization was rechecked above.
-        step_up::consume_grant(&mut tx, grant, actor, session_id, &target).await?;
-    } else if status == "revoked" {
-        tx.commit().await.map_err(db)?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let new_status = if approve { "approved" } else { "revoked" };
-    sqlx::query("UPDATE cloud_publisher_keys SET status=$2 WHERE id=$1")
-        .bind(key)
-        .bind(new_status)
-        .execute(&mut *tx)
+        Some(store_target(&target))
+    } else {
+        None
+    };
+    state
+        .publisher_keys
+        .change_key(
+            actor,
+            session_id,
+            publisher_id,
+            key,
+            as_admin,
+            approve,
+            grant,
+            target,
+        )
         .await
-        .map_err(db)?;
-    audit(
-        &mut tx,
-        actor,
-        publisher_id,
-        key,
-        if approve {
-            "publisher_key.approved"
-        } else {
-            "publisher_key.revoked"
-        },
-    )
-    .await?;
-    tx.commit().await.map_err(db)?;
+        .map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
 pub async fn approve(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -421,6 +293,7 @@ pub async fn approve(
     })
     .await
 }
+
 pub async fn revoke(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -438,6 +311,7 @@ pub async fn revoke(
     })
     .await
 }
+
 pub async fn admin_revoke(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,

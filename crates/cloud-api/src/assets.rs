@@ -9,7 +9,7 @@ use crate::{
     catalog_v3::query_map,
     media::{self, Rejection},
     paging::{self, Position},
-    remote::{db, parse_body, parse_uuid, throttle},
+    remote::{parse_body, parse_uuid, throttle},
     AppState,
 };
 use axum::{
@@ -20,18 +20,15 @@ use axum::{
     routing::{get, patch},
     Extension, Json, Router,
 };
-use chrono::{DateTime, Utc};
+use cloud_persistence::{AssetRecord, AssetStoreError, AssetUploadOutcome};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
-use uuid::Uuid;
 
 /// Quotas per account. They bound storage in the shared database.
 pub const MAX_ASSETS_PER_OWNER: i64 = 200;
 pub const MAX_BYTES_PER_OWNER: i64 = 32 * 1024 * 1024;
 pub const MAX_LABEL_CHARS: usize = 120;
 const SCOPE: &str = "assets";
-const COLUMNS: &str = "id,sha256,mime,width,height,size,label,created_at";
 
 pub fn routes() -> Router<AppState> {
     let no_store = || axum::middleware::map_response(crate::sync::no_store);
@@ -43,19 +40,13 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-/// One per-owner lock serializes every change that creates or drops a
-/// reference between assets, overlays and packages, and every quota check.
-pub(crate) async fn lock_owner(
-    tx: &mut Transaction<'_, Postgres>,
-    rid: &RequestId,
-    owner: &str,
-) -> Result<(), V3Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("cloud-assets:{owner}"))
-        .execute(&mut **tx)
-        .await
-        .map_err(db(rid))?;
-    Ok(())
+fn asset_error(rid: &RequestId, error: AssetStoreError) -> V3Error {
+    match error {
+        AssetStoreError::NotFound => V3Error::new(rid, Kind::NotFound),
+        AssetStoreError::Conflict => V3Error::new(rid, Kind::Conflict),
+        AssetStoreError::QuotaExceeded => V3Error::new(rid, Kind::QuotaExceeded),
+        AssetStoreError::Database(error) => crate::api_error::database(rid, error),
+    }
 }
 
 /// A label is 1..=120 characters with no control or line-separator
@@ -69,17 +60,17 @@ pub fn check_label(label: &str) -> Option<String> {
     valid.then(|| label.to_owned())
 }
 
-fn view(row: &sqlx::postgres::PgRow) -> Value {
+fn view(row: &AssetRecord) -> Value {
     let mut item = json!({
-        "id": row.get::<Uuid, _>("id"),
-        "sha256": row.get::<String, _>("sha256"),
-        "mime": row.get::<String, _>("mime"),
-        "width": row.get::<i32, _>("width"),
-        "height": row.get::<i32, _>("height"),
-        "size": row.get::<i32, _>("size"),
-        "createdAt": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
+        "id": row.id,
+        "sha256": row.sha256,
+        "mime": row.mime,
+        "width": row.width,
+        "height": row.height,
+        "size": row.size,
+        "createdAt": row.created_at.to_rfc3339(),
     });
-    if let Some(label) = row.get::<Option<String>, _>("label") {
+    if let Some(label) = &row.label {
         item["label"] = json!(label);
     }
     item
@@ -105,50 +96,26 @@ pub async fn upload(
     let image =
         media::inspect(&body).map_err(|_: Rejection| V3Error::new(&rid, Kind::InvalidRequest))?;
     let digest = hex::encode(Sha256::digest(&body));
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    // Serialize quota checks per owner so concurrent uploads cannot both pass the limit.
-    lock_owner(&mut tx, &rid, owner).await?;
-    // Identical bytes keep their id and their existing label: a repeated upload
-    // never renames silently. Use PATCH to change the label.
-    if let Some(existing) = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM cloud_assets WHERE owner_user_id=$1 AND sha256=$2"
-    )))
-    .bind(owner)
-    .bind(&digest)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db(&rid))?
-    {
-        tx.commit().await.map_err(db(&rid))?;
-        return Ok((StatusCode::OK, Json(view(&existing))));
-    }
-    let totals = sqlx::query("SELECT count(*) AS n, COALESCE(sum(size),0)::bigint AS bytes FROM cloud_assets WHERE owner_user_id=$1")
-        .bind(owner)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    let count: i64 = totals.get("n");
-    let bytes: i64 = totals.get("bytes");
     let limits = crate::plans::limits_for(&state.pool, owner).await;
-    if count >= limits.max_assets || bytes + body.len() as i64 > limits.max_assets_bytes {
-        return Err(V3Error::new(&rid, Kind::QuotaExceeded));
-    }
-    let id = Uuid::new_v4();
-    let created = sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,label) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING {COLUMNS}")))
-        .bind(id)
-        .bind(owner)
-        .bind(&digest)
-        .bind(image.format.mime())
-        .bind(image.width as i32)
-        .bind(image.height as i32)
-        .bind(body.len() as i32)
-        .bind(body.as_ref())
-        .bind(&label)
-        .fetch_one(&mut *tx)
+    let outcome = state
+        .assets
+        .upload(
+            owner,
+            &digest,
+            image.format.mime(),
+            image.width as i32,
+            image.height as i32,
+            body.as_ref(),
+            label,
+            limits.max_assets,
+            limits.max_assets_bytes,
+        )
         .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
-    Ok((StatusCode::CREATED, Json(view(&created))))
+        .map_err(|error| asset_error(&rid, error))?;
+    match outcome {
+        AssetUploadOutcome::Existing(record) => Ok((StatusCode::OK, Json(view(&record)))),
+        AssetUploadOutcome::Created(record) => Ok((StatusCode::CREATED, Json(view(&record)))),
+    }
 }
 
 /// The caller's assets, newest first (`created_at`, then `id`), as keyset pages.
@@ -167,15 +134,21 @@ pub async fn list(
             Position::Number(_) => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
         },
     };
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM cloud_assets WHERE owner_user_id=$1 AND ($2::timestamptz IS NULL OR created_at < $2::timestamptz OR (created_at = $2::timestamptz AND id < $3::uuid)) ORDER BY created_at DESC, id DESC LIMIT $4")))
-        .bind(owner)
-        .bind(after_at)
-        .bind(after_id)
-        .bind(limit + 1)
-        .fetch_all(&state.pool)
+    let rows = state
+        .assets
+        .list(owner, after_at, after_id, limit + 1)
         .await
-        .map_err(db(&rid))?;
-    let (page, next) = paging::finish_page(&rows, limit, SCOPE, owner);
+        .map_err(|error| asset_error(&rid, error))?;
+    let more = rows.len() as i64 > limit;
+    let page = &rows[..rows.len().min(limit as usize)];
+    let next = match (more, page.last()) {
+        (true, Some(last)) => Some(paging::encode(
+            SCOPE,
+            owner,
+            &Position::Time(last.created_at, last.id),
+        )),
+        _ => None,
+    };
     let items: Vec<Value> = page.iter().map(view).collect();
     Ok(Json(json!({"items": items, "nextCursor": next})))
 }
@@ -189,20 +162,16 @@ pub async fn read(
     Path(id): Path<String>,
 ) -> Result<Response, V3Error> {
     let asset = parse_uuid(&rid, &id)?;
-    let row = sqlx::query("SELECT mime,content FROM cloud_assets WHERE id=$1 AND owner_user_id=$2")
-        .bind(asset)
-        .bind(&user.user.id)
-        .fetch_optional(&state.pool)
+    let row = state
+        .assets
+        .read(&user.user.id, asset)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    let mime: String = row.get("mime");
-    let content: Vec<u8> = row.get("content");
-    let mut response = (StatusCode::OK, content).into_response();
+        .map_err(|error| asset_error(&rid, error))?;
+    let mut response = (StatusCode::OK, row.content).into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&mime)
+        HeaderValue::from_str(&row.mime)
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     headers.insert(
@@ -242,41 +211,12 @@ pub async fn rename(
         }
         _ => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
     };
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE cloud_assets SET label=$3 WHERE id=$1 AND owner_user_id=$2 RETURNING {COLUMNS}"
-    )))
-    .bind(asset)
-    .bind(owner)
-    .bind(&label)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(db(&rid))?
-    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+    let row = state
+        .assets
+        .rename(owner, asset, label)
+        .await
+        .map_err(|error| asset_error(&rid, error))?;
     Ok(Json(view(&row)))
-}
-
-/// Normalizes a stored reference the way `Uuid::parse_str` reads it, so the
-/// hyphenated, simple, braced and `urn:uuid:` spellings of one id all match.
-pub(crate) fn sql_uuid_key(expression: &str) -> String {
-    format!("replace(replace(replace(replace(lower({expression}),'urn:uuid:',''),'{{',''),'}}',''),'-','')")
-}
-
-/// Whether any overlay revision of this owner still names the asset.
-async fn referenced(
-    tx: &mut Transaction<'_, Postgres>,
-    rid: &RequestId,
-    owner: &str,
-    asset: Uuid,
-) -> Result<bool, V3Error> {
-    let key = sql_uuid_key("e->>'assetId'");
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(v.document->'elements')='array' THEN v.document->'elements' ELSE '[]'::jsonb END) e WHERE d.owner_user_id=$1 AND d.kind='overlay' AND {key}=$2)"
-    )))
-    .bind(owner)
-    .bind(asset.simple().to_string())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db(rid))
 }
 
 /// `DELETE /api/v3/assets/{id}`. Owner only (`notFound` for anyone else, and for
@@ -292,26 +232,11 @@ pub async fn remove(
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "asset-write", 60).await?;
     let asset = parse_uuid(&rid, &id)?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    lock_owner(&mut tx, &rid, owner).await?;
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM cloud_assets WHERE id=$1 AND owner_user_id=$2 FOR UPDATE",
-    )
-    .bind(asset)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db(&rid))?
-    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if referenced(&mut tx, &rid, owner, asset).await? {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    sqlx::query("DELETE FROM cloud_assets WHERE id=$1")
-        .bind(asset)
-        .execute(&mut *tx)
+    state
+        .assets
+        .delete(owner, asset)
         .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+        .map_err(|error| asset_error(&rid, error))?;
     Ok(Json(json!({"id": asset, "deleted": true})))
 }
 
@@ -344,7 +269,7 @@ mod tests {
 
     #[test]
     fn uuid_key_expression_strips_every_accepted_spelling() {
-        let sql = sql_uuid_key("x");
+        let sql = cloud_persistence::assets::sql_uuid_key("x");
         assert!(sql.contains("'urn:uuid:'") && sql.contains("'{'") && sql.contains("'}'"));
         assert!(sql.starts_with("replace(") && sql.contains("lower(x)"));
     }

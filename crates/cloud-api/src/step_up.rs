@@ -49,19 +49,15 @@ use better_auth::{
     HttpOAuthProvider,
 };
 use better_auth_core::error::AuthError;
+use cloud_persistence::{StepUpGrantError, StepUpTarget};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Row, Transaction};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 use uuid::Uuid;
 
-pub const ACTION_ENROLL: &str = "publisher.key.enroll";
-pub const ACTION_APPROVE: &str = "publisher.key.approve";
-/// Maximum lifetime of a minted grant. Verification must be this recent when
-/// the protected mutation executes.
-pub const GRANT_TTL_SECS: i64 = 300;
-/// Lifetime of a pending OAuth step-up flow (state, nonce, PKCE verifier).
-pub const OAUTH_STATE_TTL_SECS: i64 = 600;
+pub use cloud_persistence::step_up::{
+    ACTION_APPROVE, ACTION_ENROLL, GRANT_TTL_SECS, OAUTH_STATE_TTL_SECS,
+};
 /// Requested (and enforced) maximum age of the provider authentication, in
 /// seconds. Sent as OIDC `max_age` and enforced against `auth_time`.
 pub const MAX_AUTH_AGE_SECS: u64 = 300;
@@ -284,99 +280,41 @@ async fn limit(
         })
 }
 
-async fn audit(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &str,
-    publisher: Uuid,
-    grant: Option<Uuid>,
-    action: &str,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    sqlx::query("INSERT INTO cloud_audit_events (id,actor_user_id,publisher_id,subject_id,action) VALUES ($1,$2,$3,$4,$5)")
-        .bind(Uuid::new_v4()).bind(actor).bind(publisher).bind(grant).bind(action).execute(&mut **tx).await.map_err(|_| db_error())?;
-    Ok(())
+fn store_target(target: &Target) -> StepUpTarget {
+    StepUpTarget {
+        action: target.action,
+        publisher_id: target.publisher_id,
+        key_id: target.key_id,
+    }
 }
 
-async fn mint_grant(
-    tx: &mut Transaction<'_, Postgres>,
-    user_id: &str,
-    session_id: &str,
-    target: &Target,
-    method: &str,
-) -> Result<Uuid, (StatusCode, Json<serde_json::Value>)> {
-    let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO cloud_step_up_grants (id,user_id,session_id,action,publisher_id,key_id,method,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()+make_interval(secs=>$8))")
-        .bind(id).bind(user_id).bind(session_id).bind(target.action).bind(target.publisher_id).bind(target.key_id).bind(method).bind(GRANT_TTL_SECS as f64)
-        .execute(&mut **tx).await.map_err(|_| db_error())?;
-    Ok(id)
+fn grant_store_error(error: StepUpGrantError) -> (StatusCode, Json<serde_json::Value>) {
+    match error {
+        StepUpGrantError::Required => deny(StatusCode::FORBIDDEN, "step_up_required"),
+        StepUpGrantError::Expired => deny(StatusCode::FORBIDDEN, "step_up_expired"),
+        StepUpGrantError::Database(_) => db_error(),
+    }
 }
 
-async fn publisher_exists(
-    pool: &sqlx::PgPool,
-    id: Uuid,
-) -> Result<bool, (StatusCode, Json<serde_json::Value>)> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM cloud_publishers WHERE id=$1)")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .map_err(|_| db_error())
-}
-
-/// Consume one grant atomically: user, session, action, and target must match
-/// an unconsumed, unexpired grant, and the session must still be valid. The
-/// session row is rechecked here (Better Auth resolved it for this request,
-/// but a logout, expiry, or account deletion landing just before the mutation
-/// must still revoke the grant). A concurrent second submission finds the row
-/// already consumed and fails.
+/// Consume one grant atomically through the persistence primitive. The caller
+/// supplies the transaction that also performs the protected mutation.
+#[cfg(test)]
 pub async fn consume_grant(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     grant_id: Uuid,
     user_id: &str,
     session_id: &str,
     target: &Target,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    let now = now_seconds() as i64;
-    let consumed: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE cloud_step_up_grants SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL AND expires_at>now() AND user_id=$2 AND session_id=$3 AND action=$4 AND publisher_id=$5 AND ((key_id=$6) OR (key_id IS NULL AND $6 IS NULL)) AND EXISTS (SELECT 1 FROM session WHERE id=$3 AND user_id=$2 AND expires_at>$7) RETURNING id",
+    cloud_persistence::step_up::consume_grant(
+        tx,
+        grant_id,
+        user_id,
+        session_id,
+        store_target(target),
     )
-    .bind(grant_id)
-    .bind(user_id)
-    .bind(session_id)
-    .bind(target.action)
-    .bind(target.publisher_id)
-    .bind(target.key_id)
-    .bind(now)
-    .fetch_optional(&mut **tx)
     .await
-    .map_err(|_| db_error())?;
-    if consumed.is_none() {
-        return Err(grant_failure_reason(tx, grant_id, user_id).await?);
-    }
-    Ok(())
-}
-
-/// Map a failed consumption to a generic answer: expired or already-consumed
-/// grants are distinguishable (the client must re-verify), while anything
-/// else stays a plain requirement so one session cannot probe another's
-/// grants.
-async fn grant_failure_reason(
-    tx: &mut Transaction<'_, Postgres>,
-    grant_id: Uuid,
-    user_id: &str,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    let row = sqlx::query("SELECT user_id, expires_at<=now() AS expired, consumed_at IS NOT NULL AS consumed FROM cloud_step_up_grants WHERE id=$1")
-        .bind(grant_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| db_error())?;
-    match row {
-        Some(row)
-            if row.get::<String, _>("user_id") == user_id
-                && (row.get::<bool, _>("expired") || row.get::<bool, _>("consumed")) =>
-        {
-            Err(deny(StatusCode::FORBIDDEN, "step_up_expired"))
-        }
-        _ => Err(deny(StatusCode::FORBIDDEN, "step_up_required")),
-    }
+    .map_err(grant_store_error)
 }
 
 /// Verify the caller's password through Better Auth and mint an
@@ -398,7 +336,12 @@ pub async fn password(
     .await?;
     let target = validate_target(&input.action, input.publisher_id, input.key_id)
         .map_err(|()| deny(StatusCode::BAD_REQUEST, "invalid_target"))?;
-    if !publisher_exists(&state.pool, target.publisher_id).await? {
+    if !state
+        .step_up_store
+        .publisher_exists(target.publisher_id)
+        .await
+        .map_err(grant_store_error)?
+    {
         return Err(deny(StatusCode::NOT_FOUND, "unknown_publisher"));
     }
     if input.password.is_empty() || input.password.len() > MAX_PASSWORD_LEN {
@@ -406,22 +349,17 @@ pub async fn password(
     }
     // Social-only accounts have no password credential to re-check; they must
     // use the OAuth path. This only describes the caller's own account.
-    let credential: Option<String> = sqlx::query_scalar("SELECT id FROM account WHERE id=$1")
-        .bind(format!("{}:credential", principal.user.id))
-        .fetch_optional(&state.pool)
+    if !state
+        .step_up_store
+        .password_credential_exists(&principal.user.id)
         .await
-        .map_err(|_| db_error())?;
-    if credential.is_none() {
-        let mut tx = state.pool.begin().await.map_err(|_| db_error())?;
-        audit(
-            &mut tx,
-            &principal.user.id,
-            target.publisher_id,
-            None,
-            "step_up.failed",
-        )
-        .await?;
-        tx.commit().await.map_err(|_| db_error())?;
+        .map_err(grant_store_error)?
+    {
+        state
+            .step_up_store
+            .record_failure(&principal.user.id, target.publisher_id)
+            .await
+            .map_err(grant_store_error)?;
         return Err(deny(StatusCode::FORBIDDEN, "password_unavailable"));
     }
     let service = EmailPasswordService::new(state.auth.clone()).map_err(|_| db_error())?;
@@ -434,36 +372,23 @@ pub async fn password(
     // `input.password` is moved into the verification call above and is never
     // logged, stored, or included in an error or audit row.
     if verified.is_err() {
-        let mut tx = state.pool.begin().await.map_err(|_| db_error())?;
-        audit(
-            &mut tx,
-            &principal.user.id,
-            target.publisher_id,
-            None,
-            "step_up.failed",
-        )
-        .await?;
-        tx.commit().await.map_err(|_| db_error())?;
+        state
+            .step_up_store
+            .record_failure(&principal.user.id, target.publisher_id)
+            .await
+            .map_err(grant_store_error)?;
         return Err(deny(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
-    let mut tx = state.pool.begin().await.map_err(|_| db_error())?;
-    let grant = mint_grant(
-        &mut tx,
-        &principal.user.id,
-        &principal.session.id,
-        &target,
-        "password",
-    )
-    .await?;
-    audit(
-        &mut tx,
-        &principal.user.id,
-        target.publisher_id,
-        Some(grant),
-        "step_up.granted",
-    )
-    .await?;
-    tx.commit().await.map_err(|_| db_error())?;
+    let grant = state
+        .step_up_store
+        .mint_grant_with_audit(
+            &principal.user.id,
+            &principal.session.id,
+            store_target(&target),
+            "password",
+        )
+        .await
+        .map_err(grant_store_error)?;
     Ok((
         StatusCode::OK,
         Json(GrantResponse {
@@ -493,7 +418,12 @@ pub async fn oauth_start(
         .map_err(|()| deny(StatusCode::BAD_REQUEST, "invalid_target"))?;
     let return_to = validate_return_to(&input.return_to)
         .map_err(|()| deny(StatusCode::BAD_REQUEST, "invalid_return_to"))?;
-    if !publisher_exists(&state.pool, target.publisher_id).await? {
+    if !state
+        .step_up_store
+        .publisher_exists(target.publisher_id)
+        .await
+        .map_err(grant_store_error)?
+    {
         return Err(deny(StatusCode::NOT_FOUND, "unknown_publisher"));
     }
     let oauth = state
@@ -503,9 +433,20 @@ pub async fn oauth_start(
     let pair = better_auth::oauth::PkcePair::generate();
     let flow_state = Uuid::new_v4().simple().to_string();
     let nonce = Uuid::new_v4().simple().to_string();
-    sqlx::query("INSERT INTO cloud_step_up_oauth_states (state,user_id,session_id,action,publisher_id,key_id,nonce,code_verifier,redirect_uri,return_to,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()+make_interval(secs=>$11))")
-        .bind(&flow_state).bind(&principal.user.id).bind(&principal.session.id).bind(target.action).bind(target.publisher_id).bind(target.key_id).bind(&nonce).bind(&pair.verifier).bind(&oauth.redirect_uri).bind(return_to).bind(OAUTH_STATE_TTL_SECS as f64)
-        .execute(&state.pool).await.map_err(|_| db_error())?;
+    state
+        .step_up_store
+        .create_oauth_state(
+            &flow_state,
+            &principal.user.id,
+            &principal.session.id,
+            store_target(&target),
+            &nonce,
+            &pair.verifier,
+            &oauth.redirect_uri,
+            return_to,
+        )
+        .await
+        .map_err(grant_store_error)?;
     let mut url = oauth.authorization_endpoint.clone();
     {
         let mut query = url.query_pairs_mut();
@@ -527,36 +468,6 @@ pub async fn oauth_start(
             expires_in: OAUTH_STATE_TTL_SECS as u32,
         }),
     ))
-}
-
-/// Validate a grant without consuming it: used when issuing the
-/// proof-of-possession challenge, which the single enrollment grant spans but
-/// does not itself spend. The grant is spent when the key is registered.
-pub async fn require_grant(
-    tx: &mut Transaction<'_, Postgres>,
-    grant_id: Uuid,
-    user_id: &str,
-    session_id: &str,
-    target: &Target,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    let now = now_seconds() as i64;
-    let valid: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM cloud_step_up_grants WHERE id=$1 AND consumed_at IS NULL AND expires_at>now() AND user_id=$2 AND session_id=$3 AND action=$4 AND publisher_id=$5 AND ((key_id=$6) OR (key_id IS NULL AND $6 IS NULL)) AND EXISTS (SELECT 1 FROM session WHERE id=$3 AND user_id=$2 AND expires_at>$7))",
-    )
-    .bind(grant_id)
-    .bind(user_id)
-    .bind(session_id)
-    .bind(target.action)
-    .bind(target.publisher_id)
-    .bind(target.key_id)
-    .bind(now)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|_| db_error())?;
-    if !valid {
-        return Err(grant_failure_reason(tx, grant_id, user_id).await?);
-    }
-    Ok(())
 }
 
 /// Read `auth_time` from an ID token whose signature, issuer, audience,
@@ -617,80 +528,50 @@ pub async fn oauth_callback(
     let Some(flow_state) = query.state.clone() else {
         return deny(StatusCode::BAD_REQUEST, "invalid_callback").into_response();
     };
-    // Load the pending flow first: provider errors only become redirects once
-    // the stored application return path is known.
-    let mut tx = match state.pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return db_error().into_response(),
-    };
-    let pending = match sqlx::query("SELECT user_id,session_id,action,publisher_id,key_id,nonce,code_verifier,redirect_uri,return_to,expires_at<=now() AS expired,consumed_at IS NOT NULL AS consumed FROM cloud_step_up_oauth_states WHERE state=$1 FOR UPDATE")
-        .bind(&flow_state).fetch_optional(&mut *tx).await
-    {
-        Ok(row) => row,
-        Err(_) => return db_error().into_response(),
-    };
-    let Some(row) = pending else {
-        let _ = tx.rollback().await;
-        return deny(StatusCode::BAD_REQUEST, "invalid_callback").into_response();
-    };
-    let stored_user: String = row.get("user_id");
-    let stored_session: String = row.get("session_id");
-    let action: String = row.get("action");
-    let publisher_id: Uuid = row.get("publisher_id");
-    let key_id: Option<Uuid> = row.get("key_id");
-    let nonce: String = row.get("nonce");
-    let verifier: String = row.get("code_verifier");
-    let redirect_uri: String = row.get("redirect_uri");
-    let return_to: String = row.get("return_to");
-    let expired: bool = row.get("expired");
-    let consumed: bool = row.get("consumed");
-    if query.error.is_some() {
-        sqlx::query("UPDATE cloud_step_up_oauth_states SET consumed_at=now() WHERE state=$1")
-            .bind(&flow_state)
-            .execute(&mut *tx)
-            .await
-            .ok();
-        let _ = audit(&mut tx, &stored_user, publisher_id, None, "step_up.failed").await;
-        let _ = tx.commit().await;
-        return step_up_redirect(&return_to, "stepUpError", "provider_denied");
-    }
-    let Some(code) = query.code.clone() else {
-        let _ = tx.rollback().await;
-        return step_up_redirect(&return_to, "stepUpError", "invalid_callback");
-    };
-    if stored_user != principal.user.id
-        || stored_session != principal.session.id
-        || expired
-        || consumed
-    {
-        let _ = tx.rollback().await;
-        let code = if consumed || expired {
-            "step_up_expired"
-        } else {
-            "invalid_callback"
-        };
-        return step_up_redirect(&return_to, "stepUpError", code);
-    }
-    // One-time consumption commits before the exchange and validation
-    // below, so only the first callback presentation can proceed; a replayed
-    // callback lands on `consumed` above.
-    if sqlx::query("UPDATE cloud_step_up_oauth_states SET consumed_at=now() WHERE state=$1 AND consumed_at IS NULL")
-        .bind(&flow_state)
-        .execute(&mut *tx)
+    // Load/consume the pending flow inside persistence: provider-error cleanup,
+    // session binding, expiry/replay checks, and one-time consumption are one
+    // database unit of work. Network exchange happens only after consumption.
+    let consumption = match state
+        .step_up_store
+        .consume_oauth_callback_state(
+            &flow_state,
+            &principal.user.id,
+            &principal.session.id,
+            query.error.is_some(),
+            query.code.is_some(),
+        )
         .await
-        .is_err()
-        || tx.commit().await.is_err()
     {
+        Ok(consumption) => consumption,
+        Err(_) => return db_error().into_response(),
+    };
+    let record = match consumption {
+        cloud_persistence::OAuthCallbackConsumption::Missing => {
+            return deny(StatusCode::BAD_REQUEST, "invalid_callback").into_response();
+        }
+        cloud_persistence::OAuthCallbackConsumption::ProviderDenied { return_to } => {
+            return step_up_redirect(&return_to, "stepUpError", "provider_denied");
+        }
+        cloud_persistence::OAuthCallbackConsumption::Invalid { return_to, reason } => {
+            return step_up_redirect(&return_to, "stepUpError", reason);
+        }
+        cloud_persistence::OAuthCallbackConsumption::Valid(record) => record,
+    };
+    let Some(code) = query.code.clone() else {
         return db_error().into_response();
-    }
+    };
+    let publisher_id = record.publisher_id;
+    let return_to = record.return_to.clone();
     let fail = |code: &'static str| {
         let state = &state;
-        let stored_user = stored_user.clone();
+        let stored_user = record.user_id.clone();
         let return_to = return_to.clone();
         async move {
-            let mut tx = state.pool.begin().await.map_err(|_| db_error())?;
-            audit(&mut tx, &stored_user, publisher_id, None, "step_up.failed").await?;
-            tx.commit().await.map_err(|_| db_error())?;
+            state
+                .step_up_store
+                .record_failure(&stored_user, publisher_id)
+                .await
+                .map_err(|_| db_error())?;
             Ok::<Response, (StatusCode, Json<serde_json::Value>)>(step_up_redirect(
                 &return_to,
                 "stepUpError",
@@ -705,7 +586,7 @@ pub async fn oauth_callback(
     }
     let tokens = match oauth
         .exchange
-        .exchange_code(&code, &redirect_uri, &verifier)
+        .exchange_code(&code, &record.redirect_uri, &record.code_verifier)
         .await
     {
         Ok(tokens) => tokens,
@@ -720,7 +601,7 @@ pub async fn oauth_callback(
             .await
             .unwrap_or_else(|e| e.into_response());
     };
-    let claims = match oauth.verifier.validate(id_token, Some(&nonce)).await {
+    let claims = match oauth.verifier.validate(id_token, Some(&record.nonce)).await {
         Ok(claims) => claims,
         Err(_) => {
             return fail("invalid_token")
@@ -742,13 +623,10 @@ pub async fn oauth_callback(
     }
     // The token subject must be the caller's own linked provider account, not
     // merely an account the caller can sign into at the provider.
-    let linked: Vec<String> = match sqlx::query_scalar(
-        "SELECT account_id FROM account WHERE user_id=$1 AND provider_id=$2",
-    )
-    .bind(&principal.user.id)
-    .bind(&oauth.provider_id)
-    .fetch_all(&state.pool)
-    .await
+    let linked = match state
+        .step_up_store
+        .linked_account_ids(&principal.user.id, &oauth.provider_id)
+        .await
     {
         Ok(rows) => rows,
         Err(_) => return db_error().into_response(),
@@ -758,7 +636,7 @@ pub async fn oauth_callback(
             .await
             .unwrap_or_else(|e| e.into_response());
     }
-    let target = match validate_target(&action, publisher_id, key_id) {
+    let target = match validate_target(&record.action, record.publisher_id, record.key_id) {
         Ok(target) => target,
         Err(()) => {
             return fail("invalid_callback")
@@ -766,40 +644,18 @@ pub async fn oauth_callback(
                 .unwrap_or_else(|e| e.into_response())
         }
     };
-    let mut tx = match state.pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return db_error().into_response(),
-    };
-    let grant = match mint_grant(
-        &mut tx,
-        &principal.user.id,
-        &principal.session.id,
-        &target,
-        "oauth",
-    )
-    .await
+    let grant = match state
+        .step_up_store
+        .mint_grant_with_audit(
+            &principal.user.id,
+            &principal.session.id,
+            store_target(&target),
+            "oauth",
+        )
+        .await
     {
         Ok(grant) => grant,
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return e.into_response();
-        }
+        Err(_) => return db_error().into_response(),
     };
-    if audit(
-        &mut tx,
-        &principal.user.id,
-        target.publisher_id,
-        Some(grant),
-        "step_up.granted",
-    )
-    .await
-    .is_err()
-    {
-        let _ = tx.rollback().await;
-        return db_error().into_response();
-    }
-    if tx.commit().await.is_err() {
-        return db_error().into_response();
-    }
-    step_up_redirect(&return_to, "stepUpGrant", &grant.to_string())
+    step_up_redirect(&record.return_to, "stepUpGrant", &grant.to_string())
 }

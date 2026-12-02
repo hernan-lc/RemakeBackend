@@ -8,7 +8,7 @@
 
 use crate::{
     api_error::{Authenticated, Kind, RequestId, V3Error},
-    remote::{binding_digest, db, parse_body, parse_uuid, throttle},
+    remote::{binding_digest, parse_body, parse_uuid, throttle},
     AppState,
 };
 use axum::{
@@ -18,9 +18,9 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
+use cloud_persistence::PackageStoreError;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -99,6 +99,13 @@ pub fn check(title: &str, items: &[Item]) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn package_error(rid: &RequestId, error: PackageStoreError) -> V3Error {
+    match error {
+        PackageStoreError::NotFound => V3Error::new(rid, Kind::NotFound),
+        PackageStoreError::Database(error) => crate::api_error::database(rid, error),
+    }
+}
+
 pub async fn create(
     Authenticated(user): Authenticated,
     Extension(rid): Extension<RequestId>,
@@ -126,44 +133,26 @@ pub async fn create(
         "items": request.items,
     });
     let digest = binding_digest(&document);
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    // Same per-owner lock as overlay/asset deletion: a pinned overlay cannot be
-    // deleted between the check above and this insert.
-    crate::assets::lock_owner(&mut tx, &rid, owner).await?;
+    // The repository takes the same per-owner lock as overlay/asset deletion:
+    // a pinned overlay cannot be deleted inside the creation transaction.
     let pinned: HashSet<Uuid> = request
         .items
         .iter()
         .filter(|item| item.kind == "overlay")
         .filter_map(|item| Uuid::parse_str(&item.id).ok())
         .collect();
-    if !pinned.is_empty() {
-        let ids: Vec<Uuid> = pinned.iter().copied().collect();
-        let found: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=$1 AND kind='overlay' AND id = ANY($2)")
-            .bind(owner)
-            .bind(&ids)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db(&rid))?;
-        if found as usize != ids.len() {
-            return Err(V3Error::new(&rid, Kind::NotFound));
-        }
-    }
-    sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug) VALUES($1,$2,'package',$3)")
-        .bind(id)
-        .bind(owner)
-        .bind(format!("pkg-{}", id.simple()))
-        .execute(&mut *tx)
+    state
+        .packages
+        .create(
+            owner,
+            id,
+            request.title.trim(),
+            &document,
+            &digest,
+            pinned.iter().copied().collect(),
+        )
         .await
-        .map_err(db(&rid))?;
-    sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status) VALUES($1,1,$2,$3,$4,'draft')")
-        .bind(id)
-        .bind(request.title.trim())
-        .bind(&document)
-        .bind(&digest)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+        .map_err(|error| package_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(
@@ -179,17 +168,15 @@ pub async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let package = parse_uuid(&rid, &id)?;
-    let row = sqlx::query("SELECT d.revision,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=$1 AND d.owner_user_id=$2 AND d.kind='package'")
-        .bind(package)
-        .bind(&user.user.id)
-        .fetch_optional(&state.pool)
+    let row = state
+        .packages
+        .read(&user.user.id, package)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+        .map_err(|error| package_error(&rid, error))?;
     Ok(Json(json!({
         "id": package,
-        "revision": row.get::<i64, _>("revision"),
-        "document": row.get::<Value, _>("document"),
+        "revision": row.revision,
+        "document": row.document,
     })))
 }
 
@@ -205,20 +192,11 @@ pub async fn remove(
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "package-write", 30).await?;
     let package = parse_uuid(&rid, &id)?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    crate::assets::lock_owner(&mut tx, &rid, owner).await?;
-    let deleted = sqlx::query(
-        "DELETE FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind='package'",
-    )
-    .bind(package)
-    .bind(owner)
-    .execute(&mut *tx)
-    .await
-    .map_err(db(&rid))?;
-    if deleted.rows_affected() == 0 {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    }
-    tx.commit().await.map_err(db(&rid))?;
+    state
+        .packages
+        .delete(owner, package)
+        .await
+        .map_err(|error| package_error(&rid, error))?;
     Ok(Json(json!({"id": package, "deleted": true})))
 }
 
@@ -229,73 +207,33 @@ async fn evaluate(
     owner: &str,
     item: &Item,
 ) -> Result<&'static str, V3Error> {
-    match item.kind.as_str() {
+    let status = match item.kind.as_str() {
         "plugin" => {
-            let generation: Option<i64> = sqlx::query_scalar(
-                "SELECT generation FROM cloud_registry_generations WHERE status='active'",
-            )
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(db(rid))?;
-            let Some(generation) = generation else {
-                return Ok("noActiveGeneration");
-            };
-            let version = item.version.clone().unwrap_or_default();
-            let row = sqlx::query("SELECT (y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id WHERE g.generation=$1 AND g.plugin_id=$2 AND g.version=$3 LIMIT 1")
-                .bind(generation)
-                .bind(&item.id)
-                .bind(&version)
-                .fetch_optional(&state.pool)
+            state
+                .packages
+                .evaluate_plugin(&item.id, item.version.as_deref().unwrap_or_default())
                 .await
-                .map_err(db(rid))?;
-            Ok(match row {
-                None => "missing",
-                Some(row) => {
-                    let installable = !row.get::<bool, _>("yanked")
-                        && row.get::<String, _>("key_status") == "approved"
-                        && row.get::<String, _>("publisher_status") == "approved";
-                    if installable {
-                        "ready"
-                    } else {
-                        "notInstallable"
-                    }
-                }
-            })
         }
         "template" | "profile" => {
             let uuid =
                 Uuid::parse_str(&item.id).map_err(|_| V3Error::new(rid, Kind::InvalidRequest))?;
-            let published: Option<i64> = sqlx::query_scalar("SELECT d.published_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=$1 AND d.kind=$2 AND v.status='published'")
-                .bind(uuid)
-                .bind(&item.kind)
-                .fetch_optional(&state.pool)
+            state
+                .packages
+                .evaluate_public_document(uuid, &item.kind, item.revision)
                 .await
-                .map_err(db(rid))?
-                .flatten();
-            Ok(match published {
-                None => "missing",
-                Some(revision) if Some(revision) == item.revision => "ready",
-                Some(_) => "revisionChanged",
-            })
         }
         _ => {
             // Overlays and packages are private: only the owner's own copy can satisfy them.
             let uuid =
                 Uuid::parse_str(&item.id).map_err(|_| V3Error::new(rid, Kind::InvalidRequest))?;
-            let current: Option<i64> = sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind=$3")
-                .bind(uuid)
-                .bind(owner)
-                .bind(&item.kind)
-                .fetch_optional(&state.pool)
+            state
+                .packages
+                .evaluate_private_document(owner, uuid, &item.kind, item.revision)
                 .await
-                .map_err(db(rid))?;
-            Ok(match current {
-                None => "missing",
-                Some(revision) if Some(revision) == item.revision => "ready",
-                Some(_) => "revisionChanged",
-            })
         }
     }
+    .map_err(|error| package_error(rid, error))?;
+    Ok(status.as_str())
 }
 
 /// Read-only preflight: what the package needs, what is ready, and what blocks
@@ -308,14 +246,12 @@ pub async fn preflight(
 ) -> Result<Json<Value>, V3Error> {
     let owner = &user.user.id;
     let package = parse_uuid(&rid, &id)?;
-    let row = sqlx::query("SELECT v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=$1 AND d.owner_user_id=$2 AND d.kind='package'")
-        .bind(package)
-        .bind(owner)
-        .fetch_optional(&state.pool)
+    let row = state
+        .packages
+        .read(owner, package)
         .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    let document: Value = row.get("document");
+        .map_err(|error| package_error(&rid, error))?;
+    let document: Value = row.document;
     let items: Vec<Item> = serde_json::from_value(document["items"].clone())
         .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?;
     let mut report = Vec::new();

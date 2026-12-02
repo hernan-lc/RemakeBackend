@@ -1,6 +1,6 @@
 //! Confirms an owner-approved revision using the host device's key over HTTP.
 //! Native P2P hosts do not need a legacy command-relay socket just for approval.
-use super::{binding_digest, db, parse_body, proof_message, throttle, verify_proof};
+use super::{binding_digest, parse_body, persistence_db, proof_message, throttle, verify_proof};
 use crate::{
     api_error::{Kind, RemoteUser, RequestId, V3Error},
     AppState,
@@ -8,7 +8,6 @@ use crate::{
 use axum::{body::Bytes, extract::State, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -36,10 +35,17 @@ pub async fn check_binding(
     value: &Value,
 ) -> Result<(), V3Error> {
     let binding = parse(rid, value)?;
-    let found: Option<Uuid> = sqlx::query_scalar("SELECT g.id FROM cloud_remote_grants g JOIN cloud_remote_hosts h ON h.id=g.host_id JOIN cloud_remote_devices d ON d.host_id=h.id WHERE g.id=$1 AND h.id=$2 AND h.owner_user_id=$3 AND h.status='active' AND d.id=$4 AND d.owner_user_id=$3 AND d.kind='host' AND d.status='active' AND g.revision=$5 AND g.status IN ('pendingHost','active')")
-        .bind(binding.grant_id).bind(binding.host_id).bind(owner).bind(binding.device_id).bind(binding.revision)
-        .fetch_optional(&state.pool).await.map_err(db(rid))?;
-    if found.is_none() {
+    let found = cloud_persistence::peer_grant_binding_exists(
+        &state.pool,
+        owner,
+        binding.grant_id,
+        binding.host_id,
+        binding.device_id,
+        binding.revision,
+    )
+    .await
+    .map_err(persistence_db(rid))?;
+    if !found {
         return Err(V3Error::new(rid, Kind::NotFound));
     }
     Ok(())
@@ -63,36 +69,37 @@ pub async fn confirm(
     let binding = parse(&rid, &request.binding)?;
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "peer-grant-confirm", 120).await?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let device = sqlx::query("SELECT d.public_key FROM cloud_remote_devices d JOIN cloud_remote_hosts h ON h.id=d.host_id WHERE h.id=$1 AND h.owner_user_id=$2 AND h.status='active' AND d.id=$3 AND d.owner_user_id=$2 AND d.kind='host' AND d.status='active' FOR UPDATE")
-        .bind(binding.host_id).bind(owner).bind(binding.device_id).fetch_optional(&mut *tx).await.map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    let challenge = sqlx::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=$1 AND owner_user_id=$2 AND purpose='peer-grant' AND consumed_at IS NULL AND expires_at>now() FOR UPDATE")
-        .bind(request.challenge_id).bind(owner).fetch_optional(&mut *tx).await.map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::Expired))?;
-    let digest: String = challenge.get("binding_sha256");
-    if digest != binding_digest(&request.binding) {
-        return Err(V3Error::new(&rid, Kind::InvalidRequest));
-    }
-    let message = proof_message("peer-grant", &challenge.get::<Vec<u8>, _>("nonce"), &digest);
-    if !verify_proof(
-        &device.get::<Vec<u8>, _>("public_key"),
-        &message,
-        &request.signature,
-    ) {
-        return Err(V3Error::new(&rid, Kind::Unauthorized));
-    }
-    let updated = sqlx::query("UPDATE cloud_remote_grants SET status='active',confirmed_revision=revision,updated_at=now() WHERE id=$1 AND host_id=$2 AND revision=$3 AND status IN ('pendingHost','active')")
-        .bind(binding.grant_id).bind(binding.host_id).bind(binding.revision).execute(&mut *tx).await.map_err(db(&rid))?;
-    if updated.rows_affected() != 1 {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=now() WHERE id=$1")
-        .bind(request.challenge_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    tx.commit().await.map_err(db(&rid))?;
+    let digest = binding_digest(&request.binding);
+    let signature = request.signature.clone();
+    cloud_persistence::confirm_peer_grant(
+        &state.pool,
+        owner,
+        request.challenge_id,
+        binding.host_id,
+        binding.device_id,
+        binding.grant_id,
+        binding.revision,
+        &digest,
+        move |public_key, nonce, binding_digest| {
+            let message = proof_message("peer-grant", nonce, binding_digest);
+            verify_proof(public_key, &message, &signature)
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        cloud_persistence::PeerGrantConfirmError::NotFound => V3Error::new(&rid, Kind::NotFound),
+        cloud_persistence::PeerGrantConfirmError::Expired => V3Error::new(&rid, Kind::Expired),
+        cloud_persistence::PeerGrantConfirmError::InvalidRequest => {
+            V3Error::new(&rid, Kind::InvalidRequest)
+        }
+        cloud_persistence::PeerGrantConfirmError::Unauthorized => {
+            V3Error::new(&rid, Kind::Unauthorized)
+        }
+        cloud_persistence::PeerGrantConfirmError::Conflict => V3Error::new(&rid, Kind::Conflict),
+        cloud_persistence::PeerGrantConfirmError::Database => {
+            V3Error::new(&rid, Kind::TemporaryFailure)
+        }
+    })?;
     Ok(Json(
         json!({"grantId":binding.grant_id,"revision":binding.revision,"status":"active"}),
     ))

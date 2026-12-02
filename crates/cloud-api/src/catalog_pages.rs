@@ -6,9 +6,9 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cloud_persistence::CatalogPageStoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{Postgres, Row, Transaction};
 
 const PAGE_ITEMS: usize = 50;
 const PAGE_BYTES: usize = 512 * 1024;
@@ -76,34 +76,14 @@ fn validate(generation: Option<i64>, target: Option<&str>) -> Result<(), StatusC
     }
     Ok(())
 }
-async fn generation(
-    tx: &mut Transaction<'_, Postgres>,
-    requested: Option<i64>,
-) -> Result<Option<i64>, StatusCode> {
-    let result = if let Some(id) = requested {
-        sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE generation=$1 AND status IN ('active','superseded','rolled_back')")
-            .bind(id).fetch_optional(&mut **tx).await.map_err(workspace::db)?
-    } else {
-        sqlx::query_scalar(
-            "SELECT generation FROM cloud_registry_generations WHERE status='active'",
-        )
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(workspace::db)?
-    };
-    if result.is_none() && requested.is_some() {
-        return Err(StatusCode::NOT_FOUND);
+
+fn store_error(error: CatalogPageStoreError) -> StatusCode {
+    match error {
+        CatalogPageStoreError::NotFound => StatusCode::NOT_FOUND,
+        CatalogPageStoreError::Database(error) => workspace::db(error),
     }
-    Ok(result)
 }
-async fn transaction(state: &AppState) -> Result<Transaction<'_, Postgres>, StatusCode> {
-    let mut tx = state.pool.begin().await.map_err(workspace::db)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(workspace::db)?;
-    Ok(tx)
-}
+
 fn metadata_path(generation: i64, id: &str) -> Result<String, StatusCode> {
     if !tiktools_plugin_api::manifest::is_valid_plugin_id(id) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -159,36 +139,36 @@ pub async fn summaries(
     } else {
         None
     };
-    let mut tx = transaction(&state).await?;
-    let Some(generation) = generation(&mut tx, query.generation).await? else {
+    let result = state
+        .catalog_pages
+        .summaries(
+            query.generation,
+            last,
+            query.q.clone(),
+            query.target.clone(),
+            PAGE_ITEMS as i64 + 1,
+        )
+        .await
+        .map_err(store_error)?;
+    let Some(generation) = result.generation else {
         return Ok(Json(
             json!({"generation":null,"items":[],"nextCursor":null}),
         ));
     };
-    let ids: Vec<String> = sqlx::query_scalar(r#"SELECT DISTINCT plugin_id COLLATE "C" AS plugin_id FROM cloud_registry_generation_releases WHERE generation=$1 AND ($2::text IS NULL OR plugin_id COLLATE "C">$2) AND ($3::text IS NULL OR strpos(lower(plugin_id),lower($3))>0) AND ($4::text IS NULL OR target=$4 OR target='any') ORDER BY plugin_id COLLATE "C" LIMIT 51"#)
-        .bind(generation).bind(last).bind(&query.q).bind(&query.target).fetch_all(&mut *tx).await.map_err(workspace::db)?;
-    let more = ids.len() > PAGE_ITEMS;
-    let ids: Vec<_> = ids.into_iter().take(PAGE_ITEMS).collect();
+    let more = result.ids.len() > PAGE_ITEMS;
+    let ids: Vec<_> = result.ids.into_iter().take(PAGE_ITEMS).collect();
     // Bound work even if a corrupt database violates the published inventory limit.
-    let rows = sqlx::query("SELECT g.plugin_id,g.version,(y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id WHERE g.generation=$1 AND g.plugin_id=ANY($2) AND ($3::text IS NULL OR g.target=$3 OR g.target='any') LIMIT 10001")
-        .bind(generation).bind(&ids).bind(&query.target).fetch_all(&mut *tx).await.map_err(workspace::db)?;
-    if rows.len() > 10000 {
+    if result.releases.len() > 10000 {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut items = Vec::with_capacity(ids.len());
     for id in &ids {
         let mut latest: Option<semver::Version> = None;
-        for row in rows
-            .iter()
-            .filter(|r| r.get::<String, _>("plugin_id") == *id)
-        {
-            if row.get::<bool, _>("yanked")
-                || row.get::<String, _>("key_status") != "approved"
-                || row.get::<String, _>("publisher_status") != "approved"
-            {
+        for row in result.releases.iter().filter(|row| row.plugin_id == *id) {
+            if row.yanked || row.key_status != "approved" || row.publisher_status != "approved" {
                 continue;
             }
-            let version = semver::Version::parse(&row.get::<String, _>("version"))
+            let version = semver::Version::parse(&row.version)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if version.pre.is_empty() && latest.as_ref().is_none_or(|old| version > *old) {
                 latest = Some(version);
@@ -210,7 +190,6 @@ pub async fn summaries(
     if response_size(&page)? > PAGE_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    tx.commit().await.map_err(workspace::db)?;
     Ok(Json(page))
 }
 
@@ -247,40 +226,38 @@ pub async fn versions(
     } else {
         (None, None)
     };
-    let mut tx = transaction(&state).await?;
-    let generation = generation(&mut tx, query.generation)
-        .await?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let result = state
+        .catalog_pages
+        .versions(
+            query.generation,
+            &id,
+            query.target.clone(),
+            last_version,
+            last_target,
+            PAGE_ITEMS as i64 + 1,
+        )
+        .await
+        .map_err(store_error)?;
+    let generation = result.generation;
     let path = metadata_path(generation, &id)?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_registry_generation_releases WHERE generation=$1 AND plugin_id=$2 AND ($3::text IS NULL OR target=$3 OR target='any'))")
-        .bind(generation).bind(&id).bind(&query.target).fetch_one(&mut *tx).await.map_err(workspace::db)?;
-    if !exists {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    // Never pull arbitrarily large stored advisory strings into memory.
-    let rows = sqlx::query(r#"SELECT g.version,g.target,g.sha256,g.size,(y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status,a.severity,CASE WHEN coalesce(octet_length(a.message),0)+coalesce(octet_length(a.url),0)<=524288 THEN a.message END AS message,CASE WHEN coalesce(octet_length(a.message),0)+coalesce(octet_length(a.url),0)<=524288 THEN a.url END AS url,coalesce(octet_length(a.message),0) AS message_bytes,coalesce(octet_length(a.url),0) AS url_bytes FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE g.generation=$1 AND g.plugin_id=$2 AND ($3::text IS NULL OR g.target=$3 OR g.target='any') AND ($4::text IS NULL OR (g.version COLLATE "C",g.target COLLATE "C")>($4::text COLLATE "C",$5::text COLLATE "C")) ORDER BY g.version COLLATE "C",g.target COLLATE "C" LIMIT 51"#)
-        .bind(generation).bind(&id).bind(&query.target).bind(last_version).bind(last_target).fetch_all(&mut *tx).await.map_err(workspace::db)?;
     let mut items = Vec::new();
     let mut last = None;
     let mut more = false;
-    for row in &rows {
+    for row in &result.rows {
         if items.len() == PAGE_ITEMS {
             more = true;
             break;
         }
-        if i64::from(row.get::<i32, _>("message_bytes")) + i64::from(row.get::<i32, _>("url_bytes"))
-            > PAGE_BYTES as i64
-        {
+        if i64::from(row.message_bytes) + i64::from(row.url_bytes) > PAGE_BYTES as i64 {
             if items.is_empty() {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
             more = true;
             break;
         }
-        let version: String = row.get("version");
-        let target: String = row.get("target");
-        let severity: Option<String> = row.get("severity");
-        let item = json!({"version":version,"target":target,"sha256":row.get::<String,_>("sha256"),"size":row.get::<i64,_>("size").to_string(),"yanked":row.get::<bool,_>("yanked"),"keyRevoked":row.get::<String,_>("key_status") != "approved","publisherApproved":row.get::<String,_>("publisher_status") == "approved","advisory":severity.map(|severity|json!({"severity":severity,"message":row.get::<Option<String>,_>("message"),"url":row.get::<Option<String>,_>("url")}))});
+        let version = row.version.clone();
+        let target = row.target.clone();
+        let item = json!({"version":version,"target":target,"sha256":row.sha256,"size":row.size.to_string(),"yanked":row.yanked,"keyRevoked":row.key_status != "approved","publisherApproved":row.publisher_status == "approved","advisory":row.severity.clone().map(|severity|json!({"severity":severity,"message":row.message,"url":row.url}))});
         let candidate_cursor = encode(&Cursor::Versions {
             generation,
             id: id.clone(),
@@ -313,7 +290,6 @@ pub async fn versions(
         None
     };
     let page = json!({"generation":generation.to_string(),"id":id,"metadataPath":path,"items":items,"nextCursor":next});
-    tx.commit().await.map_err(workspace::db)?;
     Ok(Json(page))
 }
 

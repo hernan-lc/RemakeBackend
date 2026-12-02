@@ -68,7 +68,11 @@ rather than implying production readiness.
 
 ## Operations and recovery
 
+- [OPERATIONAL-PROCEDURES.md](OPERATIONAL-PROCEDURES.md) — Migration,
+  backup, restore, database rollback and registry rollback runbook.
 - [DATABASE-RECOVERY.md](DATABASE-RECOVERY.md) — Upgrade guards, backup
   before migrate, restore evidence.
+- [SQLITE-LOCAL.md](SQLITE-LOCAL.md) — PostgreSQL/SQLite compatibility
+  matrix, local-first contexts, migration rules and Turso driver status.
 - [LOCAL-PGRUST.md](LOCAL-PGRUST.md) — Docker-free local database via the
   pinned pgrust submodule.

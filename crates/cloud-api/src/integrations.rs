@@ -9,7 +9,7 @@
 
 use crate::{
     api_error::{Authenticated, Kind, RequestId, V3Error},
-    remote::{db, parse_body, throttle},
+    remote::{parse_body, throttle},
     AppState,
 };
 use aes_gcm::{
@@ -24,11 +24,11 @@ use axum::{
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cloud_persistence::{DeliveryRecordOutcome, IntegrationRevokeOutcome, IntegrationStoreError};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
-use sqlx::Row;
 use uuid::Uuid;
 
 const KEY_ENV: &str = "INTEGRATION_SECRET_KEY";
@@ -117,6 +117,13 @@ fn misconfigured(rid: &RequestId) -> V3Error {
     V3Error::new(rid, Kind::Misconfigured)
 }
 
+fn store_db(rid: &RequestId) -> impl Fn(IntegrationStoreError) -> V3Error + '_ {
+    move |error| {
+        tracing::error!(request_id = %rid.0, error = %error, "integration persistence operation failed");
+        V3Error::new(rid, Kind::TemporaryFailure)
+    }
+}
+
 async fn providers() -> Json<Value> {
     let published: Vec<Value> = published_providers()
         .into_iter()
@@ -130,20 +137,20 @@ async fn connections(
     Extension(rid): Extension<RequestId>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, V3Error> {
-    let rows = sqlx::query("SELECT id,provider,label,status,created_at FROM cloud_integration_connections WHERE owner_user_id=$1 ORDER BY created_at DESC, id LIMIT 100")
-        .bind(&user.user.id)
-        .fetch_all(&state.pool)
+    let records = state
+        .integrations
+        .list_connections(&user.user.id, 100)
         .await
-        .map_err(db(&rid))?;
-    let items: Vec<Value> = rows
+        .map_err(store_db(&rid))?;
+    let items: Vec<Value> = records
         .iter()
-        .map(|row| {
+        .map(|record| {
             json!({
-                "id": row.get::<Uuid, _>("id"),
-                "provider": row.get::<String, _>("provider"),
-                "label": row.get::<String, _>("label"),
-                "status": row.get::<String, _>("status"),
-                "createdAt": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at").to_rfc3339(),
+                "id": record.id,
+                "provider": record.provider,
+                "label": record.label,
+                "status": record.status,
+                "createdAt": record.created_at.to_rfc3339(),
             })
         })
         .collect();
@@ -178,14 +185,11 @@ async fn connect(
     let secret = hex::encode(secret_bytes);
     let id = Uuid::new_v4();
     let sealed = seal(&key, id, secret.as_bytes());
-    sqlx::query("INSERT INTO cloud_integration_connections(id,owner_user_id,provider,label,secret_sealed) VALUES($1,$2,'webhook',$3,$4)")
-        .bind(id)
-        .bind(&user.user.id)
-        .bind(&label)
-        .bind(&sealed)
-        .execute(&state.pool)
+    state
+        .integrations
+        .create_connection(id, &user.user.id, "webhook", &label, &sealed)
         .await
-        .map_err(db(&rid))?;
+        .map_err(store_db(&rid))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -215,27 +219,17 @@ async fn disconnect(
     Path(connection_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let connection = crate::remote::parse_uuid(&rid, &connection_id)?;
-    let updated = sqlx::query("UPDATE cloud_integration_connections SET status='revoked', secret_sealed=NULL, revoked_at=now() WHERE id=$1 AND owner_user_id=$2 AND status='active'")
-        .bind(connection)
-        .bind(&user.user.id)
-        .execute(&state.pool)
+    match state
+        .integrations
+        .revoke_connection(connection, &user.user.id)
         .await
-        .map_err(db(&rid))?;
-    if updated.rows_affected() == 0 {
-        let exists: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM cloud_integration_connections WHERE id=$1 AND owner_user_id=$2",
-        )
-        .bind(connection)
-        .bind(&user.user.id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(db(&rid))?;
-        return match exists {
-            Some(_) => Ok(Json(json!({"id": connection, "status": "revoked"}))),
-            None => Err(V3Error::new(&rid, Kind::NotFound)),
-        };
+        .map_err(store_db(&rid))?
+    {
+        IntegrationRevokeOutcome::NotFound => Err(V3Error::new(&rid, Kind::NotFound)),
+        IntegrationRevokeOutcome::Revoked | IntegrationRevokeOutcome::AlreadyRevoked => {
+            Ok(Json(json!({"id": connection, "status": "revoked"})))
+        }
     }
-    Ok(Json(json!({"id": connection, "status": "revoked"})))
 }
 
 async fn events(
@@ -245,30 +239,26 @@ async fn events(
     Path(connection_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let connection = crate::remote::parse_uuid(&rid, &connection_id)?;
-    let owned: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM cloud_integration_connections WHERE id=$1 AND owner_user_id=$2",
-    )
-    .bind(connection)
-    .bind(&user.user.id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(db(&rid))?;
-    if owned.is_none() {
+    let owned = state
+        .integrations
+        .connection_owned(connection, &user.user.id)
+        .await
+        .map_err(store_db(&rid))?;
+    if !owned {
         return Err(V3Error::new(&rid, Kind::NotFound));
     }
-    let rows = sqlx::query("SELECT delivery_id,received_at,payload FROM cloud_integration_events WHERE connection_id=$1 ORDER BY received_at DESC LIMIT $2")
-        .bind(connection)
-        .bind(MAX_EVENTS_PER_CONNECTION)
-        .fetch_all(&state.pool)
+    let records = state
+        .integrations
+        .list_events(connection, MAX_EVENTS_PER_CONNECTION as u64)
         .await
-        .map_err(db(&rid))?;
-    let items: Vec<Value> = rows
+        .map_err(store_db(&rid))?;
+    let items: Vec<Value> = records
         .iter()
-        .map(|row| {
+        .map(|record| {
             json!({
-                "deliveryId": row.get::<String, _>("delivery_id"),
-                "receivedAt": row.get::<chrono::DateTime<chrono::Utc>, _>("received_at").to_rfc3339(),
-                "payload": row.get::<Value, _>("payload"),
+                "deliveryId": record.delivery_id,
+                "receivedAt": record.received_at.to_rfc3339(),
+                "payload": record.payload,
             })
         })
         .collect();
@@ -318,15 +308,11 @@ async fn deliver(
     if !valid_delivery || (now - timestamp_seconds).abs() > MAX_SKEW_SECONDS {
         return Err(V3Error::new(&rid, Kind::Unauthorized));
     }
-    let row = sqlx::query(
-        "SELECT secret_sealed FROM cloud_integration_connections WHERE id=$1 AND status='active'",
-    )
-    .bind(connection)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(db(&rid))?
-    .ok_or_else(|| V3Error::new(&rid, Kind::Unauthorized))?;
-    let sealed: Option<Vec<u8>> = row.get("secret_sealed");
+    let sealed = state
+        .integrations
+        .active_connection_secret(connection)
+        .await
+        .map_err(store_db(&rid))?;
     let secret = sealed
         .and_then(|sealed| open(&key, connection, &sealed))
         .ok_or_else(|| V3Error::new(&rid, Kind::Unauthorized))?;
@@ -346,30 +332,21 @@ async fn deliver(
     if !payload.is_object() {
         return Err(V3Error::new(&rid, Kind::InvalidRequest));
     }
-    let inserted = sqlx::query("INSERT INTO cloud_integration_events(connection_id,delivery_id,payload) VALUES($1,$2,$3) ON CONFLICT (connection_id,delivery_id) DO NOTHING")
-        .bind(connection)
-        .bind(&delivery)
-        .bind(&payload)
-        .execute(&state.pool)
+    match state
+        .integrations
+        .record_delivery(connection, &delivery, payload, MAX_EVENTS_PER_CONNECTION)
         .await
-        .map_err(db(&rid))?;
-    if inserted.rows_affected() == 0 {
-        return Ok((
+        .map_err(store_db(&rid))?
+    {
+        DeliveryRecordOutcome::Duplicate => Ok((
             StatusCode::OK,
             Json(json!({"accepted": true, "duplicate": true})),
-        ));
+        )),
+        DeliveryRecordOutcome::Inserted => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"accepted": true, "duplicate": false})),
+        )),
     }
-    // Keep only the newest events for each connection.
-    sqlx::query("DELETE FROM cloud_integration_events WHERE connection_id=$1 AND delivery_id IN (SELECT delivery_id FROM cloud_integration_events WHERE connection_id=$1 ORDER BY received_at DESC OFFSET $2)")
-        .bind(connection)
-        .bind(MAX_EVENTS_PER_CONNECTION)
-        .execute(&state.pool)
-        .await
-        .map_err(db(&rid))?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"accepted": true, "duplicate": false})),
-    ))
 }
 
 #[cfg(test)]

@@ -308,6 +308,15 @@ pub fn db(rid: &RequestId) -> impl Fn(sqlx::Error) -> V3Error + '_ {
     move |error| crate::api_error::database(rid, error)
 }
 
+pub fn persistence_db(
+    rid: &RequestId,
+) -> impl Fn(cloud_persistence::RemoteStoreError) -> V3Error + '_ {
+    move |error| {
+        tracing::error!(request_id = %rid.0, error = %error, "v3 remote persistence operation failed");
+        V3Error::new(rid, Kind::TemporaryFailure)
+    }
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }

@@ -30,27 +30,20 @@ pub struct PromotionCheck {
 /// first. Returns an empty list for unknown candidates: listing never fails
 /// closed because it changes nothing.
 pub async fn list_checks(pool: &PgPool, candidate_id: Uuid) -> Result<Vec<PromotionCheck>> {
-    use sqlx::Row;
-    let rows = sqlx::query(
-        "SELECT id,candidate_id,inventory_sha256,manifest_sha256,decision,operator,reason,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at FROM cloud_snapshot_promotion_checks WHERE candidate_id=$1 ORDER BY cloud_snapshot_promotion_checks.created_at,id",
-    )
-    .bind(candidate_id)
-    .fetch_all(pool)
-    .await?;
-    let mut checks = Vec::with_capacity(rows.len());
-    for row in rows {
-        checks.push(PromotionCheck {
-            id: row.try_get("id")?,
-            candidate_id: row.try_get("candidate_id")?,
-            inventory_sha256: row.try_get("inventory_sha256")?,
-            manifest_sha256: row.try_get("manifest_sha256")?,
-            decision: row.try_get("decision")?,
-            operator: row.try_get("operator")?,
-            reason: row.try_get("reason")?,
-            created_at: row.try_get("created_at")?,
-        });
-    }
-    Ok(checks)
+    let rows = cloud_persistence::snapshots::list_promotion_checks(pool, candidate_id).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| PromotionCheck {
+            id: row.id,
+            candidate_id: row.candidate_id,
+            inventory_sha256: row.inventory_sha256,
+            manifest_sha256: row.manifest_sha256,
+            decision: row.decision,
+            operator: row.operator,
+            reason: row.reason,
+            created_at: row.created_at,
+        })
+        .collect())
 }
 
 fn valid_operator(operator: &str) -> bool {
@@ -117,23 +110,14 @@ async fn record_decision_inner(
         return Err("reason must be between 1 and 1024 characters".into());
     }
     let mut tx = pool.begin().await?;
-    let inventory: Option<String> = sqlx::query_scalar(
-        "SELECT inventory_sha256 FROM cloud_snapshot_candidates WHERE id=$1 FOR UPDATE",
-    )
-    .bind(candidate_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let inventory =
+        cloud_persistence::snapshots::candidate_inventory_for_update(&mut tx, candidate_id).await?;
     let Some(inventory) = inventory else {
         return Err("candidate not found".into());
     };
     let manifest_hash = if let Some(expected) = expected_manifest {
         // The parent lock prevents new referenced rows while the file locks fence updates/deletes.
-        sqlx::query(
-            "SELECT path FROM cloud_snapshot_candidate_files WHERE candidate_id=$1 FOR SHARE",
-        )
-        .bind(candidate_id)
-        .fetch_all(&mut *tx)
-        .await?;
+        cloud_persistence::snapshots::lock_candidate_files_for_share(&mut tx, candidate_id).await?;
         let current = snapshot_export::manifest(&mut tx, candidate_id).await?;
         if current != *expected || current.inventory != inventory {
             return Err("candidate manifest changed after verification".into());
@@ -145,32 +129,27 @@ async fn record_decision_inner(
     } else {
         None
     };
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO cloud_snapshot_promotion_checks(id,candidate_id,inventory_sha256,manifest_sha256,decision,operator,reason) VALUES($1,$2,$3,$4,$5,$6,$7)",
+    let id = cloud_persistence::snapshots::insert_promotion_check(
+        &mut tx,
+        candidate_id,
+        &inventory,
+        manifest_hash.as_deref(),
+        decision,
+        operator,
+        reason,
     )
-    .bind(id)
-    .bind(candidate_id)
-    .bind(&inventory)
-    .bind(&manifest_hash)
-    .bind(decision)
-    .bind(operator)
-    .bind(reason)
-    .execute(&mut *tx)
     .await?;
     let action = if decision == "verified" {
         "snapshot.candidate_verified"
     } else {
         "snapshot.candidate_verification_blocked"
     };
-    sqlx::query(
-        "INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action) VALUES($1,$2,$3,$4)",
+    cloud_persistence::snapshots::insert_system_audit_event(
+        &mut tx,
+        &format!("operator:{operator}"),
+        candidate_id,
+        action,
     )
-    .bind(Uuid::new_v4())
-    .bind(format!("operator:{operator}"))
-    .bind(candidate_id)
-    .bind(action)
-    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(id)

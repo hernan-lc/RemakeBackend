@@ -4,9 +4,9 @@
 //! a grant that stays `pendingHost` until the host confirms the exact revision
 //! it persisted over the relay.
 
-use super::hosts::{audit as audit_from, owned_host};
+use super::hosts::owned_host;
 use super::{
-    db, new_secret, parse_body, parse_uuid, secret_hash, throttle, INVITATION_DEFAULT_TTL_SECONDS,
+    new_secret, parse_body, parse_uuid, secret_hash, throttle, INVITATION_DEFAULT_TTL_SECONDS,
     INVITATION_MAX_TTL_SECONDS, MAX_LIST, MAX_POLICY_BYTES, OPERATIONS, PRESET_ROLES,
 };
 use crate::{
@@ -21,7 +21,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
 use uuid::Uuid;
 
 const SMALL_BODY: usize = 4 * 1024;
@@ -121,6 +120,69 @@ fn valid_policy(rid: &RequestId, role: &str, policy: &Value) -> Result<(), V3Err
     }
 }
 
+fn store_error(rid: &RequestId, error: cloud_persistence::RemoteStoreError) -> V3Error {
+    tracing::error!(request_id = %rid.0, error = %error, "remote access persistence failed");
+    V3Error::new(rid, Kind::TemporaryFailure)
+}
+
+fn redeem_error(rid: &RequestId, error: cloud_persistence::RemoteRedeemError) -> V3Error {
+    match error {
+        cloud_persistence::RemoteRedeemError::NotFound => V3Error::new(rid, Kind::NotFound),
+        cloud_persistence::RemoteRedeemError::Forbidden => V3Error::new(rid, Kind::Forbidden),
+        cloud_persistence::RemoteRedeemError::Conflict => V3Error::new(rid, Kind::Conflict),
+        cloud_persistence::RemoteRedeemError::Expired => V3Error::new(rid, Kind::Expired),
+        cloud_persistence::RemoteRedeemError::Database => {
+            tracing::error!(request_id = %rid.0, "remote invitation redeem persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
+fn decision_error(rid: &RequestId, error: cloud_persistence::RemoteDecisionError) -> V3Error {
+    match error {
+        cloud_persistence::RemoteDecisionError::NotFound => V3Error::new(rid, Kind::NotFound),
+        cloud_persistence::RemoteDecisionError::Conflict => V3Error::new(rid, Kind::Conflict),
+        cloud_persistence::RemoteDecisionError::InvalidRequest => {
+            V3Error::new(rid, Kind::InvalidRequest)
+        }
+        cloud_persistence::RemoteDecisionError::Database => {
+            tracing::error!(request_id = %rid.0, "remote request decision persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
+fn grant_update_error(
+    rid: &RequestId,
+    error: cloud_persistence::RemoteGrantUpdateError,
+) -> V3Error {
+    match error {
+        cloud_persistence::RemoteGrantUpdateError::NotFound => V3Error::new(rid, Kind::NotFound),
+        cloud_persistence::RemoteGrantUpdateError::Conflict => V3Error::new(rid, Kind::Conflict),
+        cloud_persistence::RemoteGrantUpdateError::InvalidRequest => {
+            V3Error::new(rid, Kind::InvalidRequest)
+        }
+        cloud_persistence::RemoteGrantUpdateError::Database => {
+            tracing::error!(request_id = %rid.0, "remote grant update persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
+fn grant_revoke_error(
+    rid: &RequestId,
+    error: cloud_persistence::RemoteGrantRevokeError,
+) -> V3Error {
+    match error {
+        cloud_persistence::RemoteGrantRevokeError::NotFound => V3Error::new(rid, Kind::NotFound),
+        cloud_persistence::RemoteGrantRevokeError::Conflict => V3Error::new(rid, Kind::Conflict),
+        cloud_persistence::RemoteGrantRevokeError::Database => {
+            tracing::error!(request_id = %rid.0, "remote grant revoke persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
 pub async fn create_invitation(
     RemoteUser(user): RemoteUser,
     Extension(rid): Extension<RequestId>,
@@ -149,28 +211,27 @@ pub async fn create_invitation(
         if recipient == &user.user.id || recipient.len() > 256 {
             return Err(V3Error::new(&rid, Kind::InvalidRequest));
         }
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id=$1)")
-            .bind(recipient)
-            .fetch_one(&state.pool)
+        let exists = cloud_persistence::remote_user_exists(&state.pool, recipient)
             .await
-            .map_err(db(&rid))?;
+            .map_err(|error| store_error(&rid, error))?;
         if !exists {
             return Err(V3Error::new(&rid, Kind::NotFound));
         }
     }
     let id = Uuid::new_v4();
     let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl);
-    sqlx::query("INSERT INTO cloud_remote_invitations(id,host_id,created_by,token_sha256,requested_role,expires_at,recipient_user_id) VALUES($1,$2,$3,$4,$5,$6,$7)")
-        .bind(id)
-        .bind(host)
-        .bind(&user.user.id)
-        .bind(secret_hash(&token))
-        .bind(&request.requested_role)
-        .bind(expires)
-        .bind(&request.recipient_id)
-        .execute(&state.pool)
-        .await
-        .map_err(db(&rid))?;
+    cloud_persistence::create_remote_invitation(
+        &state.pool,
+        id,
+        host,
+        &user.user.id,
+        &secret_hash(&token),
+        &request.requested_role,
+        expires,
+        request.recipient_id.as_deref(),
+    )
+    .await
+    .map_err(|error| store_error(&rid, error))?;
     // The token is returned exactly once; only its hash is stored.
     Ok((
         StatusCode::CREATED,
@@ -192,21 +253,18 @@ pub async fn list_invitations(
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
     owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = sqlx::query("SELECT id,requested_role,status,expires_at,created_at,redeemed_at FROM cloud_remote_invitations WHERE host_id=$1 ORDER BY created_at DESC, id LIMIT $2")
-        .bind(host)
-        .bind(MAX_LIST)
-        .fetch_all(&state.pool)
+    let rows = cloud_persistence::list_remote_invitations(&state.pool, host, MAX_LIST)
         .await
-        .map_err(db(&rid))?;
+        .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows
-        .iter()
+        .into_iter()
         .map(|row| {
             json!({
-                "id": row.get::<Uuid, _>("id"),
-                "requestedRole": row.get::<String, _>("requested_role"),
-                "status": row.get::<String, _>("status"),
-                "expiresAt": row.get::<chrono::DateTime<chrono::Utc>, _>("expires_at").to_rfc3339(),
-                "redeemedAt": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("redeemed_at").map(|t| t.to_rfc3339()),
+                "id": row.id,
+                "requestedRole": row.requested_role,
+                "status": row.status,
+                "expiresAt": row.expires_at.to_rfc3339(),
+                "redeemedAt": row.redeemed_at.map(|time| time.to_rfc3339()),
             })
         })
         .collect();
@@ -222,13 +280,10 @@ pub async fn revoke_invitation(
     let host = parse_uuid(&rid, &host_id)?;
     let invitation = parse_uuid(&rid, &invitation_id)?;
     owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let updated = sqlx::query("UPDATE cloud_remote_invitations SET status='revoked' WHERE id=$1 AND host_id=$2 AND status='open'")
-        .bind(invitation)
-        .bind(host)
-        .execute(&state.pool)
+    let updated = cloud_persistence::revoke_remote_invitation(&state.pool, host, invitation)
         .await
-        .map_err(db(&rid))?;
-    if updated.rows_affected() == 0 {
+        .map_err(|error| store_error(&rid, error))?;
+    if !updated {
         return Err(V3Error::new(&rid, Kind::Conflict));
     }
     Ok(Json(json!({"id": invitation, "status": "revoked"})))
@@ -245,105 +300,22 @@ pub async fn redeem_invitation(
     let request: Redeem = parse_body(&rid, &body, SMALL_BODY)?;
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "remote-redeem", 30).await?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let device = sqlx::query(
-        "SELECT kind,status FROM cloud_remote_devices WHERE id=$1 AND owner_user_id=$2 FOR UPDATE",
-    )
-    .bind(request.device_id)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db(&rid))?
-    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if device.get::<String, _>("kind") != "controller"
-        || device.get::<String, _>("status") != "active"
-    {
-        return Err(V3Error::new(&rid, Kind::Forbidden));
-    }
-    let invitation = sqlx::query("SELECT id,host_id,requested_role,status,expires_at,recipient_user_id FROM cloud_remote_invitations WHERE token_sha256=$1 FOR UPDATE")
-        .bind(secret_hash(&request.token))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    let invitation_id: Uuid = invitation.get("id");
-    if invitation
-        .get::<Option<String>, _>("recipient_user_id")
-        .is_some_and(|id| id != *owner)
-    {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    }
-    let host: Uuid = invitation.get("host_id");
-    match invitation.get::<String, _>("status").as_str() {
-        "open" => {}
-        _ => return Err(V3Error::new(&rid, Kind::Conflict)),
-    }
-    let expires: chrono::DateTime<chrono::Utc> = invitation.get("expires_at");
-    if expires <= chrono::Utc::now() {
-        return Err(V3Error::new(&rid, Kind::Expired));
-    }
-    let (_, host_status) = owned_host_any(&mut tx, &rid, host).await?;
-    if host_status != "active" {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_remote_grants WHERE host_id=$1 AND device_id=$2 AND status<>'revoked'")
-        .bind(host)
-        .bind(request.device_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    if live > 0 {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    let requested_role: String = invitation.get("requested_role");
     let request_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO cloud_remote_requests(id,host_id,invitation_id,requester_user_id,device_id,requested_role) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(request_id)
-        .bind(host)
-        .bind(invitation_id)
-        .bind(owner)
-        .bind(request.device_id)
-        .bind(&requested_role)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    sqlx::query(
-        "UPDATE cloud_remote_invitations SET status='redeemed', redeemed_at=now() WHERE id=$1",
-    )
-    .bind(invitation_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db(&rid))?;
-    audit_from(
-        &mut tx,
-        &rid,
+    let redeemed = cloud_persistence::redeem_remote_invitation(
+        &state.pool,
         owner,
-        Some(host),
-        "request.created",
+        request.device_id,
+        &secret_hash(&request.token),
         request_id,
     )
-    .await?;
-    tx.commit().await.map_err(db(&rid))?;
+    .await
+    .map_err(|error| redeem_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(
-            json!({"requestId": request_id, "hostId": host, "status": "pending", "requestedRole": requested_role}),
+            json!({"requestId": redeemed.request_id, "hostId": redeemed.host_id, "status": "pending", "requestedRole": redeemed.requested_role}),
         ),
     ))
-}
-
-async fn owned_host_any(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    rid: &RequestId,
-    host: Uuid,
-) -> Result<(i64, String), V3Error> {
-    let row = sqlx::query("SELECT revision,status FROM cloud_remote_hosts WHERE id=$1 FOR UPDATE")
-        .bind(host)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db(rid))?
-        .ok_or(V3Error::new(rid, Kind::NotFound))?;
-    Ok((row.get("revision"), row.get("status")))
 }
 
 pub async fn list_requests(
@@ -354,21 +326,18 @@ pub async fn list_requests(
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
     owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = sqlx::query("SELECT r.id,r.requested_role,r.status,r.created_at,d.label FROM cloud_remote_requests r JOIN cloud_remote_devices d ON d.id=r.device_id WHERE r.host_id=$1 ORDER BY (r.status='pending') DESC, r.created_at DESC, r.id LIMIT $2")
-        .bind(host)
-        .bind(MAX_LIST)
-        .fetch_all(&state.pool)
+    let rows = cloud_persistence::list_remote_requests(&state.pool, host, MAX_LIST)
         .await
-        .map_err(db(&rid))?;
+        .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows
-        .iter()
+        .into_iter()
         .map(|row| {
             json!({
-                "id": row.get::<Uuid, _>("id"),
-                "requestedRole": row.get::<String, _>("requested_role"),
-                "status": row.get::<String, _>("status"),
-                "deviceLabel": row.get::<String, _>("label"),
-                "createdAt": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at").to_rfc3339(),
+                "id": row.id,
+                "requestedRole": row.requested_role,
+                "status": row.status,
+                "deviceLabel": row.device_label,
+                "createdAt": row.created_at.to_rfc3339(),
             })
         })
         .collect();
@@ -388,75 +357,31 @@ pub async fn decide_request(
     let request = parse_uuid(&rid, &request_id)?;
     let decision: Decision = parse_body(&rid, &body, SMALL_BODY)?;
     let owner = &user.user.id;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let found = sqlx::query("SELECT r.status,r.requested_role,r.device_id,r.requester_user_id,h.owner_user_id,h.status AS host_status FROM cloud_remote_requests r JOIN cloud_remote_hosts h ON h.id=r.host_id WHERE r.id=$1 AND r.host_id=$2 FOR UPDATE OF r")
-        .bind(request)
-        .bind(host)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if found.get::<String, _>("owner_user_id") != *owner {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    }
-    if found.get::<String, _>("status") != "pending" {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    if found.get::<String, _>("host_status") != "active" {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    match decision.decision.as_str() {
-        "deny" => {
-            sqlx::query("UPDATE cloud_remote_requests SET status='denied', decided_by=$2, decided_at=now() WHERE id=$1")
-                .bind(request)
-                .bind(owner)
-                .execute(&mut *tx)
-                .await
-                .map_err(db(&rid))?;
-            audit_from(&mut tx, &rid, owner, Some(host), "request.denied", request).await?;
-            tx.commit().await.map_err(db(&rid))?;
+    let grant = Uuid::new_v4();
+    let decided = cloud_persistence::decide_remote_request(
+        &state.pool,
+        owner,
+        host,
+        request,
+        &decision.decision,
+        decision.role,
+        grant,
+        |role| PRESET_ROLES.contains(&role),
+    )
+    .await
+    .map_err(|error| decision_error(&rid, error))?;
+    match decided {
+        cloud_persistence::RemoteRequestDecision::Denied => {
             Ok(Json(json!({"requestId": request, "status": "denied"})))
         }
-        "approve" => {
-            let role = decision
-                .role
-                .clone()
-                .unwrap_or_else(|| found.get::<String, _>("requested_role"));
-            if !PRESET_ROLES.contains(&role.as_str()) {
-                return Err(V3Error::new(&rid, Kind::InvalidRequest));
-            }
-            let device: Uuid = found.get("device_id");
-            let requester: String = found.get("requester_user_id");
-            let grant = Uuid::new_v4();
-            let inserted = sqlx::query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,request_id,role,policy,status,revision) VALUES($1,$2,$3,$4,$5,$6,'{}','pendingHost',1) ON CONFLICT DO NOTHING")
-                .bind(grant)
-                .bind(host)
-                .bind(device)
-                .bind(&requester)
-                .bind(request)
-                .bind(&role)
-                .execute(&mut *tx)
-                .await
-                .map_err(db(&rid))?;
-            if inserted.rows_affected() == 0 {
-                return Err(V3Error::new(&rid, Kind::Conflict));
-            }
-            sqlx::query("UPDATE cloud_remote_requests SET status='approved', decided_by=$2, decided_at=now() WHERE id=$1")
-                .bind(request)
-                .bind(owner)
-                .execute(&mut *tx)
-                .await
-                .map_err(db(&rid))?;
-            audit_from(&mut tx, &rid, owner, Some(host), "request.approved", grant).await?;
-            tx.commit().await.map_err(db(&rid))?;
+        cloud_persistence::RemoteRequestDecision::Approved { grant_id, role } => {
             state.remote.notify_grants_changed(&state.pool, host).await;
             Ok(Json(json!({
                 "requestId": request,
                 "status": "approved",
-                "grant": {"id": grant, "role": role, "status": "pendingHost", "revision": 1},
+                "grant": {"id": grant_id, "role": role, "status": "pendingHost", "revision": 1},
             })))
         }
-        _ => Err(V3Error::new(&rid, Kind::InvalidRequest)),
     }
 }
 
@@ -468,26 +393,23 @@ pub async fn list_grants(
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
     owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = sqlx::query("SELECT g.id,g.role,g.policy,g.status,g.revision,g.confirmed_revision,g.device_id,d.label FROM cloud_remote_grants g JOIN cloud_remote_devices d ON d.id=g.device_id WHERE g.host_id=$1 ORDER BY g.id LIMIT $2")
-        .bind(host)
-        .bind(MAX_LIST * 4)
-        .fetch_all(&state.pool)
+    let rows = cloud_persistence::list_remote_grants(&state.pool, host, MAX_LIST * 4)
         .await
-        .map_err(db(&rid))?;
-    let items: Vec<Value> = rows.iter().map(grant_view).collect();
+        .map_err(|error| store_error(&rid, error))?;
+    let items: Vec<Value> = rows.into_iter().map(grant_view).collect();
     Ok(Json(json!({"items": items})))
 }
 
-fn grant_view(row: &sqlx::postgres::PgRow) -> Value {
+fn grant_view(row: cloud_persistence::RemoteGrantRecord) -> Value {
     json!({
-        "id": row.get::<Uuid, _>("id"),
-        "deviceId": row.get::<Uuid, _>("device_id"),
-        "deviceLabel": row.get::<String, _>("label"),
-        "role": row.get::<String, _>("role"),
-        "policy": row.get::<Value, _>("policy"),
-        "status": row.get::<String, _>("status"),
-        "revision": row.get::<i64, _>("revision"),
-        "confirmedRevision": row.get::<Option<i64>, _>("confirmed_revision"),
+        "id": row.id,
+        "deviceId": row.device_id,
+        "deviceLabel": row.device_label,
+        "role": row.role,
+        "policy": row.policy,
+        "status": row.status,
+        "revision": row.revision,
+        "confirmedRevision": row.confirmed_revision,
     })
 }
 
@@ -505,57 +427,27 @@ pub async fn update_grant(
     let request: UpdateGrant = parse_body(&rid, &body, POLICY_BODY)?;
     let owner = &user.user.id;
     owned_host(&state.pool, &rid, owner, host).await?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let current = sqlx::query("SELECT role,policy,status,revision FROM cloud_remote_grants WHERE id=$1 AND host_id=$2 FOR UPDATE")
-        .bind(grant)
-        .bind(host)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if current.get::<String, _>("status") == "revoked" {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    if current.get::<i64, _>("revision") != request.expected_revision {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    let role = request.role.clone().unwrap_or_else(|| current.get("role"));
-    let policy = match &request.policy {
-        Some(policy) => policy.clone(),
-        None => {
-            // Keeping the stored policy is only valid when the role does not change its meaning.
-            current.get::<Value, _>("policy")
-        }
-    };
-    valid_policy(&rid, &role, &policy)?;
-    let revision: i64 = sqlx::query_scalar("UPDATE cloud_remote_grants SET role=$2, policy=$3, status='pendingHost', revision=revision+1, confirmed_revision=NULL, updated_at=now() WHERE id=$1 RETURNING revision")
-        .bind(grant)
-        .bind(&role)
-        .bind(&policy)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    let closed = sqlx::query("UPDATE cloud_remote_sessions SET status='closed', closed_at=now() WHERE grant_id=$1 AND status='active' RETURNING id")
-        .bind(grant)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    sqlx::query("UPDATE cloud_remote_tickets SET consumed_at=now() WHERE grant_id=$1 AND consumed_at IS NULL")
-        .bind(grant)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    audit_from(&mut tx, &rid, owner, Some(host), "grant.updated", grant).await?;
-    tx.commit().await.map_err(db(&rid))?;
-    for row in closed {
+    let update = cloud_persistence::update_remote_grant(
+        &state.pool,
+        owner,
+        host,
+        grant,
+        request.expected_revision,
+        request.role,
+        request.policy,
+        |role, policy| valid_policy(&rid, role, policy).is_ok(),
+    )
+    .await
+    .map_err(|error| grant_update_error(&rid, error))?;
+    for session in &update.closed_sessions {
         state
             .remote
-            .close_session(&state.pool, row.get("id"), "grantChanged")
+            .close_session(&state.pool, *session, "grantChanged")
             .await;
     }
     state.remote.notify_grants_changed(&state.pool, host).await;
     Ok(Json(
-        json!({"id": grant, "role": role, "status": "pendingHost", "revision": revision}),
+        json!({"id": grant, "role": update.role, "status": "pendingHost", "revision": update.revision}),
     ))
 }
 
@@ -571,44 +463,22 @@ pub async fn revoke_grant(
     let request: ExpectRevision = parse_body(&rid, &body, SMALL_BODY)?;
     let owner = &user.user.id;
     owned_host(&state.pool, &rid, owner, host).await?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let current = sqlx::query(
-        "SELECT status,revision FROM cloud_remote_grants WHERE id=$1 AND host_id=$2 FOR UPDATE",
+    let revocation = cloud_persistence::revoke_remote_grant(
+        &state.pool,
+        owner,
+        host,
+        grant,
+        request.expected_revision,
     )
-    .bind(grant)
-    .bind(host)
-    .fetch_optional(&mut *tx)
     .await
-    .map_err(db(&rid))?
-    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if current.get::<String, _>("status") == "revoked" {
-        tx.commit().await.map_err(db(&rid))?;
+    .map_err(|error| grant_revoke_error(&rid, error))?;
+    if revocation.already_revoked {
         return Ok(Json(json!({"id": grant, "status": "revoked"})));
     }
-    if current.get::<i64, _>("revision") != request.expected_revision {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    sqlx::query("UPDATE cloud_remote_grants SET status='revoked', revision=revision+1, confirmed_revision=NULL, updated_at=now() WHERE id=$1")
-        .bind(grant)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    let closed = sqlx::query("UPDATE cloud_remote_sessions SET status='revoked', closed_at=now() WHERE grant_id=$1 AND status='active' RETURNING id")
-        .bind(grant)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    sqlx::query("UPDATE cloud_remote_tickets SET consumed_at=now() WHERE grant_id=$1 AND consumed_at IS NULL")
-        .bind(grant)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    audit_from(&mut tx, &rid, owner, Some(host), "grant.revoked", grant).await?;
-    tx.commit().await.map_err(db(&rid))?;
-    for row in closed {
+    for session in &revocation.closed_sessions {
         state
             .remote
-            .close_session(&state.pool, row.get("id"), "grantRevoked")
+            .close_session(&state.pool, *session, "grantRevoked")
             .await;
     }
     state.remote.notify_grants_changed(&state.pool, host).await;
@@ -623,21 +493,18 @@ pub async fn list_sessions(
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
     owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = sqlx::query("SELECT id,grant_id,device_id,grant_revision,opened_at FROM cloud_remote_sessions WHERE host_id=$1 AND status='active' ORDER BY opened_at DESC, id LIMIT $2")
-        .bind(host)
-        .bind(MAX_LIST)
-        .fetch_all(&state.pool)
+    let rows = cloud_persistence::list_remote_sessions(&state.pool, host, MAX_LIST)
         .await
-        .map_err(db(&rid))?;
+        .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows
-        .iter()
+        .into_iter()
         .map(|row| {
             json!({
-                "id": row.get::<Uuid, _>("id"),
-                "grantId": row.get::<Uuid, _>("grant_id"),
-                "deviceId": row.get::<Uuid, _>("device_id"),
-                "grantRevision": row.get::<i64, _>("grant_revision"),
-                "openedAt": row.get::<chrono::DateTime<chrono::Utc>, _>("opened_at").to_rfc3339(),
+                "id": row.id,
+                "grantId": row.grant_id,
+                "deviceId": row.device_id,
+                "grantRevision": row.grant_revision,
+                "openedAt": row.opened_at.to_rfc3339(),
             })
         })
         .collect();
@@ -653,13 +520,10 @@ pub async fn revoke_session(
     let host = parse_uuid(&rid, &host_id)?;
     let session = parse_uuid(&rid, &session_id)?;
     owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let updated = sqlx::query("UPDATE cloud_remote_sessions SET status='revoked', closed_at=now() WHERE id=$1 AND host_id=$2 AND status='active'")
-        .bind(session)
-        .bind(host)
-        .execute(&state.pool)
+    let updated = cloud_persistence::revoke_remote_session(&state.pool, host, session)
         .await
-        .map_err(db(&rid))?;
-    if updated.rows_affected() == 0 {
+        .map_err(|error| store_error(&rid, error))?;
+    if !updated {
         return Err(V3Error::new(&rid, Kind::NotFound));
     }
     state

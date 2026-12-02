@@ -24,7 +24,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use std::{
     collections::HashMap,
     sync::{
@@ -340,14 +340,10 @@ impl Hub {
             &json!({"type": CLOSE_FRAME, "reason": reason}),
         )
         .await;
-        let remote_sessions: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT s.id FROM cloud_remote_sessions s JOIN cloud_relay_leases l ON l.resource_kind='session' AND l.resource_id=s.id \
-             WHERE s.host_id=$1 AND s.status='active' AND l.expires_at > now()",
-        )
-        .bind(host)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let remote_sessions =
+            cloud_persistence::remote_relay::active_remote_session_ids_with_live_leases(pool, host)
+                .await
+                .unwrap_or_default();
         for session in remote_sessions {
             self.enqueue_remote(
                 pool,
@@ -479,12 +475,9 @@ pub async fn upgrade(
             Ok(upgraded) => upgraded,
             Err(_) => return,
         };
-        let socket = WebSocketStream::from_raw_socket(
-            TokioIo::new(upgraded),
-            WsRole::Server,
-            Some(config),
-        )
-        .await;
+        let socket =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), WsRole::Server, Some(config))
+                .await;
         run(state, socket).await;
     });
 
@@ -513,94 +506,30 @@ struct Authorized {
 /// Consumes the ticket on first use, then re-checks everything it authorizes.
 /// A ticket is spent even when validation fails.
 async fn authenticate(pool: &PgPool, ticket: &str) -> Result<Authorized, &'static str> {
-    let row = sqlx::query("UPDATE cloud_remote_tickets SET consumed_at=now() WHERE token_sha256=$1 AND consumed_at IS NULL AND expires_at>now() RETURNING role,owner_user_id,host_id,device_id,grant_id,grant_revision")
-        .bind(super::secret_hash(ticket))
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| "temporaryFailure")?
-        .ok_or("ticketInvalid")?;
-    let role: String = row.get("role");
-    let owner: String = row.get("owner_user_id");
-    let host: Uuid = row.get("host_id");
-    let device: Uuid = row.get("device_id");
-    let host_row = sqlx::query("SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=$1")
-        .bind(host)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| "temporaryFailure")?
-        .ok_or("hostUnavailable")?;
-    if host_row.get::<String, _>("status") != "active" {
-        return Err("hostUnavailable");
-    }
-    if role == "host" && host_row.get::<String, _>("owner_user_id") != owner {
-        return Err("ticketInvalid");
-    }
-    let device_row = sqlx::query(
-        "SELECT kind,host_id,status FROM cloud_remote_devices WHERE id=$1 AND owner_user_id=$2",
+    let authorization = cloud_persistence::remote_relay::authenticate_remote_ticket(
+        pool,
+        &super::secret_hash(ticket),
     )
-    .bind(device)
-    .bind(&owner)
-    .fetch_optional(pool)
     .await
-    .map_err(|_| "temporaryFailure")?
-    .ok_or("deviceRevoked")?;
-    if device_row.get::<String, _>("status") != "active" {
-        return Err("deviceRevoked");
-    }
-    match role.as_str() {
-        "host" => {
-            if device_row.get::<String, _>("kind") != "host"
-                || device_row.get::<Option<Uuid>, _>("host_id") != Some(host)
-            {
-                return Err("ticketInvalid");
-            }
-            Ok(Authorized {
-                role: Role::Host,
-                host,
-                device,
-                session: None,
-                grant_revision: 0,
-            })
+    .map_err(|error| match error {
+        cloud_persistence::remote_relay::RemoteRelayAuthError::TicketInvalid => "ticketInvalid",
+        cloud_persistence::remote_relay::RemoteRelayAuthError::HostUnavailable => "hostUnavailable",
+        cloud_persistence::remote_relay::RemoteRelayAuthError::DeviceRevoked => "deviceRevoked",
+        cloud_persistence::remote_relay::RemoteRelayAuthError::GrantNotCurrent => "grantNotCurrent",
+        cloud_persistence::remote_relay::RemoteRelayAuthError::TemporaryFailure => {
+            "temporaryFailure"
         }
-        _ => {
-            let grant: Uuid = row.get("grant_id");
-            let revision: i64 = row.get("grant_revision");
-            if device_row.get::<String, _>("kind") != "controller" {
-                return Err("ticketInvalid");
-            }
-            let current = sqlx::query("SELECT status,revision FROM cloud_remote_grants WHERE id=$1 AND host_id=$2 AND device_id=$3 AND requester_user_id=$4")
-                .bind(grant)
-                .bind(host)
-                .bind(device)
-                .bind(&owner)
-                .fetch_optional(pool)
-                .await
-                .map_err(|_| "temporaryFailure")?
-                .ok_or("grantNotCurrent")?;
-            if current.get::<String, _>("status") != "active"
-                || current.get::<i64, _>("revision") != revision
-            {
-                return Err("grantNotCurrent");
-            }
-            let session = Uuid::new_v4();
-            sqlx::query("INSERT INTO cloud_remote_sessions(id,host_id,grant_id,device_id,grant_revision) VALUES($1,$2,$3,$4,$5)")
-                .bind(session)
-                .bind(host)
-                .bind(grant)
-                .bind(device)
-                .bind(revision)
-                .execute(pool)
-                .await
-                .map_err(|_| "temporaryFailure")?;
-            Ok(Authorized {
-                role: Role::Controller,
-                host,
-                device,
-                session: Some(session),
-                grant_revision: revision,
-            })
-        }
-    }
+    })?;
+    Ok(Authorized {
+        role: match authorization.role {
+            cloud_persistence::remote_relay::RemoteRelayRole::Host => Role::Host,
+            cloud_persistence::remote_relay::RemoteRelayRole::Controller => Role::Controller,
+        },
+        host: authorization.host_id,
+        device: authorization.device_id,
+        session: authorization.session_id,
+        grant_revision: authorization.grant_revision,
+    })
 }
 
 fn frame(kind: &str, fields: Value) -> String {
@@ -612,10 +541,7 @@ fn frame(kind: &str, fields: Value) -> String {
     Value::Object(object).to_string()
 }
 
-async fn run(
-    state: AppState,
-    socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
-) {
+async fn run(state: AppState, socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) {
     let (mut sink, mut stream) = socket.split();
     let first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, stream.next()).await;
     let ticket = match first {
@@ -762,10 +688,7 @@ async fn run(
 }
 
 async fn close_session_row(pool: &PgPool, session: Uuid) {
-    let _ = sqlx::query("UPDATE cloud_remote_sessions SET status='closed', closed_at=now() WHERE id=$1 AND status='active'")
-        .bind(session)
-        .execute(pool)
-        .await;
+    let _ = cloud_persistence::remote_relay::close_remote_session_row(pool, session).await;
 }
 
 /// Releases routing state. Commands in flight on a lost host become `unknown`.
@@ -781,14 +704,15 @@ async fn cleanup(state: &AppState, authorized: &Authorized, connection: u64) {
                     fencing,
                 )
                 .await;
-                let lost = sqlx::query("UPDATE cloud_remote_commands SET status='unknown', code='hostDisconnected', updated_at=now() WHERE host_id=$1 AND status IN ('accepted','running') RETURNING command_id,session_id")
-                    .bind(authorized.host)
-                    .fetch_all(&state.pool)
-                    .await
-                    .unwrap_or_default();
+                let lost = cloud_persistence::remote_relay::mark_host_commands_disconnected(
+                    &state.pool,
+                    authorized.host,
+                )
+                .await
+                .unwrap_or_default();
                 for row in lost {
-                    let session: Uuid = row.get("session_id");
-                    let command: String = row.get("command_id");
+                    let session: Uuid = row.session_id;
+                    let command: String = row.command_id;
                     state.remote.route_to_session(&state.pool, session, &json!({"type": "result", "commandId": command, "status": "unknown", "code": "hostDisconnected"})).await;
                 }
             }
@@ -853,14 +777,15 @@ async fn confirm_grant(state: &AppState, host: Uuid, value: &Value) -> String {
     let (Some(grant), Some(revision)) = (grant, revision) else {
         return frame("error", json!({"code": "invalidFrame"}));
     };
-    let updated = sqlx::query("UPDATE cloud_remote_grants SET status='active', confirmed_revision=$3, updated_at=now() WHERE id=$1 AND host_id=$2 AND status='pendingHost' AND revision=$3")
-        .bind(grant)
-        .bind(host)
-        .bind(revision)
-        .execute(&state.pool)
-        .await;
+    let updated = cloud_persistence::remote_relay::confirm_remote_grant_revision(
+        &state.pool,
+        grant,
+        host,
+        revision,
+    )
+    .await;
     match updated {
-        Ok(result) if result.rows_affected() == 1 => frame(
+        Ok(true) => frame(
             "ack",
             json!({"grantId": grant, "revision": revision, "status": "active"}),
         ),
@@ -906,34 +831,31 @@ async fn host_result(state: &AppState, host: Uuid, value: &Value) -> String {
         }
         _ => None,
     };
-    let Ok(Some(row)) = sqlx::query(
-        "SELECT status,session_id FROM cloud_remote_commands WHERE host_id=$1 AND command_id=$2",
-    )
-    .bind(host)
-    .bind(command)
-    .fetch_optional(&state.pool)
-    .await
+    let Ok(Some(row)) =
+        cloud_persistence::remote_relay::load_remote_command_state(&state.pool, host, command)
+            .await
     else {
         return frame("error", json!({"code": "unknownCommand"}));
     };
-    let from: String = row.get("status");
-    let session: Uuid = row.get("session_id");
+    let from: String = row.status;
+    let session: Uuid = row.session_id;
     if from == to {
         return frame("ack", json!({"commandId": command, "status": to}));
     }
     if !transition_allowed(&from, to) {
         return frame("error", json!({"code": "invalidTransition"}));
     }
-    let updated = sqlx::query("UPDATE cloud_remote_commands SET status=$3, code=$4, result=$5, updated_at=now() WHERE host_id=$1 AND command_id=$2 AND status=$6")
-        .bind(host)
-        .bind(command)
-        .bind(to)
-        .bind(&code)
-        .bind(&result)
-        .bind(&from)
-        .execute(&state.pool)
-        .await;
-    if !matches!(updated, Ok(ref r) if r.rows_affected() == 1) {
+    let updated = cloud_persistence::remote_relay::update_remote_command_status(
+        &state.pool,
+        host,
+        command,
+        to,
+        code.as_deref(),
+        result.as_ref(),
+        &from,
+    )
+    .await;
+    if !matches!(updated, Ok(true)) {
         return frame("error", json!({"code": "conflict"}));
     }
     state
@@ -960,17 +882,14 @@ struct Receipt {
 }
 
 async fn load_receipt(pool: &PgPool, host: Uuid, command: &str) -> Option<Receipt> {
-    sqlx::query("SELECT status,session_id,args_sha256 FROM cloud_remote_commands WHERE host_id=$1 AND command_id=$2")
-        .bind(host)
-        .bind(command)
-        .fetch_optional(pool)
+    cloud_persistence::remote_relay::load_remote_command_receipt(pool, host, command)
         .await
         .ok()
         .flatten()
         .map(|row| Receipt {
-            status: row.get("status"),
-            session: row.get("session_id"),
-            digest: row.get("args_sha256"),
+            status: row.status,
+            session: row.session_id,
+            digest: row.args_sha256,
         })
 }
 
@@ -1058,17 +977,18 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
         .await;
         return reject(&command, "offline");
     }
-    let inserted = sqlx::query("INSERT INTO cloud_remote_commands(host_id,command_id,session_id,operation,args_sha256,status,expires_at) VALUES($1,$2,$3,$4,$5,'accepted',to_timestamp($6::double precision / 1000)) ON CONFLICT (host_id,command_id) DO NOTHING")
-        .bind(authorized.host)
-        .bind(&command)
-        .bind(session)
-        .bind(&operation)
-        .bind(&digest)
-        .bind(expires_at.unwrap_or(now) as f64)
-        .execute(&state.pool)
-        .await;
+    let inserted = cloud_persistence::remote_relay::insert_accepted_remote_command(
+        &state.pool,
+        authorized.host,
+        &command,
+        session,
+        &operation,
+        &digest,
+        expires_at.unwrap_or(now),
+    )
+    .await;
     match inserted {
-        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(true) => {}
         Ok(_) => {
             return match load_receipt(&state.pool, authorized.host, &command).await {
                 Some(receipt) => replay(&command, &receipt, session, &digest),
@@ -1097,11 +1017,12 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
         .await
     {
         // Nothing reached the host, so the receipt can close as rejected without ambiguity.
-        let _ = sqlx::query("UPDATE cloud_remote_commands SET status='rejected', code='offline', updated_at=now() WHERE host_id=$1 AND command_id=$2 AND status='accepted'")
-            .bind(authorized.host)
-            .bind(&command)
-            .execute(&state.pool)
-            .await;
+        let _ = cloud_persistence::remote_relay::reject_accepted_remote_command_offline(
+            &state.pool,
+            authorized.host,
+            &command,
+        )
+        .await;
         return reject(&command, "offline");
     }
     frame("command.accepted", json!({"commandId": command}))
@@ -1131,27 +1052,22 @@ async fn admit(
         return Err("unknownOperation");
     }
     let session = authorized.session.ok_or("forbidden")?;
-    let inflight: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_remote_commands WHERE session_id=$1 AND status IN ('accepted','running')")
-        .bind(session)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| "temporaryFailure")?;
+    let inflight =
+        cloud_persistence::remote_relay::count_inflight_remote_commands(&state.pool, session)
+            .await
+            .map_err(|_| "temporaryFailure")?;
     if inflight as usize >= MAX_INFLIGHT_PER_SESSION {
         return Err("busy");
     }
-    let grant = sqlx::query("SELECT g.role,g.policy,g.status,g.revision FROM cloud_remote_grants g JOIN cloud_remote_sessions s ON s.grant_id=g.id WHERE s.id=$1")
-        .bind(session)
-        .fetch_optional(&state.pool)
+    let grant = cloud_persistence::remote_relay::load_remote_grant_admission(&state.pool, session)
         .await
         .map_err(|_| "temporaryFailure")?
         .ok_or("revoked")?;
-    if grant.get::<String, _>("status") != "active"
-        || grant.get::<i64, _>("revision") != authorized.grant_revision
-    {
+    if grant.status != "active" || grant.revision != authorized.grant_revision {
         return Err("revoked");
     }
-    let role: String = grant.get("role");
-    let policy: Value = grant.get("policy");
+    let role: String = grant.role;
+    let policy: Value = grant.policy;
     if !role_admits(&role, &policy, operation) {
         return Err("forbidden");
     }
@@ -1170,17 +1086,18 @@ async fn insert_receipt(
     code: Option<&str>,
     expires_at_ms: i64,
 ) {
-    let _ = sqlx::query("INSERT INTO cloud_remote_commands(host_id,command_id,session_id,operation,args_sha256,status,code,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::double precision / 1000)) ON CONFLICT (host_id,command_id) DO NOTHING")
-        .bind(host)
-        .bind(command)
-        .bind(session)
-        .bind(operation)
-        .bind(digest)
-        .bind(status)
-        .bind(code)
-        .bind(expires_at_ms as f64)
-        .execute(pool)
-        .await;
+    let _ = cloud_persistence::remote_relay::insert_remote_command_receipt(
+        pool,
+        host,
+        command,
+        session,
+        operation,
+        digest,
+        status,
+        code,
+        expires_at_ms,
+    )
+    .await;
 }
 
 /// Owners of a team, and the controller's own account, may read a receipt.
@@ -1194,25 +1111,21 @@ pub async fn command_status(
     if !is_command_id(&command_id) {
         return Err(V3Error::new(&rid, Kind::InvalidRequest));
     }
-    let row = sqlx::query("SELECT c.status,c.code,c.result,c.operation,c.expires_at,h.owner_user_id AS host_owner,d.owner_user_id AS controller_owner FROM cloud_remote_commands c JOIN cloud_remote_hosts h ON h.id=c.host_id JOIN cloud_remote_sessions s ON s.id=c.session_id JOIN cloud_remote_devices d ON d.id=s.device_id WHERE c.host_id=$1 AND c.command_id=$2")
-        .bind(host)
-        .bind(&command_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+    let row =
+        cloud_persistence::remote_relay::load_remote_command_status(&state.pool, host, &command_id)
+            .await
+            .map_err(db(&rid))?
+            .ok_or(V3Error::new(&rid, Kind::NotFound))?;
     let owner: String = user.user.id.clone();
-    if row.get::<String, _>("host_owner") != owner
-        && row.get::<String, _>("controller_owner") != owner
-    {
+    if row.host_owner != owner && row.controller_owner != owner {
         return Err(V3Error::new(&rid, Kind::NotFound));
     }
     Ok(Json(json!({
         "commandId": command_id,
-        "operation": row.get::<String, _>("operation"),
-        "status": row.get::<String, _>("status"),
-        "code": row.get::<Option<String>, _>("code"),
-        "result": row.get::<Option<Value>, _>("result"),
+        "operation": row.operation,
+        "status": row.status,
+        "code": row.code,
+        "result": row.result,
     })))
 }
 
@@ -1245,24 +1158,16 @@ pub fn spawn_background(pool: PgPool, hub: std::sync::Arc<Hub>) {
 /// Marks accepted commands whose lifetime ended as `expired`. Running commands are
 /// left alone: the host may still be executing them, so they stay in flight.
 pub async fn expire_stale(pool: &PgPool, hub: &Hub) -> u64 {
-    let _ = sqlx::query("DELETE FROM cloud_remote_relay_tunnels WHERE expires_at<=now() OR closed")
-        .execute(pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM cloud_remote_rtc_negotiations WHERE expires_at<=now()")
-        .execute(pool)
-        .await;
-    let rows = sqlx::query("UPDATE cloud_remote_commands SET status='expired', updated_at=now() WHERE status='accepted' AND expires_at < now() RETURNING command_id,session_id")
-        .fetch_all(pool)
+    cloud_persistence::remote_relay::cleanup_remote_relay_runtime_rows(pool).await;
+    let rows = cloud_persistence::remote_relay::expire_accepted_remote_commands(pool)
         .await
         .unwrap_or_default();
     let count = rows.len() as u64;
     for row in rows {
-        let session: Uuid = row.get("session_id");
-        let command: String = row.get("command_id");
         hub.route_to_session(
             pool,
-            session,
-            &json!({"type": "result", "commandId": command, "status": "expired"}),
+            row.session_id,
+            &json!({"type": "result", "commandId": row.command_id, "status": "expired"}),
         )
         .await;
     }

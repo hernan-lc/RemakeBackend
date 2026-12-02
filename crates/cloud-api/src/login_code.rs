@@ -20,7 +20,6 @@ use better_auth_core::{options::BaseUrl, StorageValue};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::AppState;
 
@@ -225,9 +224,7 @@ pub async fn reserve(
     )
     .await?;
 
-    let user_id: Option<String> = sqlx::query_scalar("SELECT id FROM \"user\" WHERE email = $1")
-        .bind(&input.email)
-        .fetch_optional(&state.pool)
+    let user_id = cloud_persistence::user_id_for_email(&state.pool, &input.email)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let reservation_id = random_hex(16);
@@ -277,17 +274,10 @@ pub async fn relay(
         .as_deref()
         .ok_or(StatusCode::FORBIDDEN)?; // use OAuth
 
-    let sessions: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT s.id FROM cloud_remote_sessions s \
-         JOIN cloud_remote_hosts h ON h.id = s.host_id \
-         WHERE h.owner_user_id = $1 AND s.status = 'active' \
-         ORDER BY s.opened_at DESC LIMIT $2",
-    )
-    .bind(user_id)
-    .bind(MAX_DEVICES)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let sessions =
+        cloud_persistence::active_session_ids_for_owner(&state.pool, user_id, MAX_DEVICES)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if sessions.is_empty() {
         return Err(StatusCode::CONFLICT); // master only: no remote control possible
     }
@@ -348,7 +338,6 @@ pub async fn relay(
         expires_at,
     }))
 }
-
 
 /// Redeem a relayed code for a native Bearer session token.
 pub async fn redeem(

@@ -31,9 +31,7 @@ use axum::{
 };
 use base64::Engine;
 use better_auth::{
-    axum_integration::NativeAuthUser,
-    email_password::Session,
-    session::AuthPrincipal,
+    axum_integration::NativeAuthUser, email_password::Session, session::AuthPrincipal,
 };
 use ed25519_dalek::{
     pkcs8::{DecodePrivateKey, EncodePrivateKey},

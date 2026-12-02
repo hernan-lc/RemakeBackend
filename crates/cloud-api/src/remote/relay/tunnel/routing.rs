@@ -42,20 +42,21 @@ pub(super) async fn prepare(
         return Ok(Delivery::Local(permit, frame.to_string()));
     }
     // Serialize bounded enqueueing per destination, across sessions and nodes.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 724196))")
-        .bind(format!("{}:{target}", kind.as_str()))
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| "temporaryFailure")?;
-    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_relay_frames WHERE target_node=$1 AND resource_kind=$2 AND resource_id=$3")
-        .bind(node).bind(kind.as_str()).bind(target).fetch_one(&mut **tx).await.map_err(|_| "temporaryFailure")?;
-    if pending >= OUTBOX_CAPACITY as i64 {
-        return Err("peerBusy");
-    }
     frame["__targetFencing"] = json!(generation);
-    sqlx::query("INSERT INTO cloud_relay_frames(target_node,resource_kind,resource_id,payload) VALUES($1,$2,$3,$4)")
-        .bind(node).bind(kind.as_str()).bind(target).bind(frame.to_string()).execute(&mut **tx).await.map_err(|_| "temporaryFailure")?;
-    Ok(Delivery::Queued)
+    match cloud_persistence::remote_cluster::enqueue_bounded_frame(
+        tx,
+        kind,
+        target,
+        node,
+        &frame.to_string(),
+        OUTBOX_CAPACITY as i64,
+    )
+    .await
+    .map_err(|_| "temporaryFailure")?
+    {
+        cloud_persistence::remote_cluster::BoundedFrameEnqueue::Busy => Err("peerBusy"),
+        cloud_persistence::remote_cluster::BoundedFrameEnqueue::Queued => Ok(Delivery::Queued),
+    }
 }
 
 pub(in super::super) fn deliver_local(hub: &Hub, kind: cluster::Kind, id: Uuid, frame: &Value) {

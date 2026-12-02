@@ -1,7 +1,7 @@
 //! Read-only readiness checks. They never apply migrations or expose schema details.
 use crate::AppState;
 use axum::{extract::State, http::StatusCode};
-use sqlx::{migrate::Migrator, Row};
+use sqlx::migrate::Migrator;
 use std::time::Duration;
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
@@ -14,11 +14,7 @@ pub async fn ready(State(state): State<AppState>) -> StatusCode {
 }
 
 async fn check(state: &AppState) -> bool {
-    let Ok(rows) =
-        sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&state.pool)
-            .await
-    else {
+    let Ok(rows) = cloud_persistence::applied_migrations(&state.pool).await else {
         return false;
     };
     let expected: Vec<_> = MIGRATOR
@@ -29,14 +25,10 @@ async fn check(state: &AppState) -> bool {
         return false;
     }
     for (row, migration) in rows.iter().zip(expected) {
-        let (Ok(version), Ok(checksum), Ok(success)) = (
-            row.try_get::<i64, _>("version"),
-            row.try_get::<Vec<u8>, _>("checksum"),
-            row.try_get::<bool, _>("success"),
-        ) else {
-            return false;
-        };
-        if version != migration.version || checksum != migration.checksum.as_ref() || !success {
+        if row.version != migration.version
+            || row.checksum != migration.checksum.as_ref()
+            || !row.success
+        {
             return false;
         }
     }
@@ -380,15 +372,7 @@ async fn check(state: &AppState) -> bool {
             columns.push((*field).to_owned());
         }
     }
-    let result: Result<bool, _> = sqlx::query_scalar(r#"
-        SELECT COALESCE(bool_and(a.attnum IS NOT NULL
-            AND has_table_privilege(c.oid, 'SELECT')
-            AND has_table_privilege(c.oid, 'INSERT')
-            AND has_table_privilege(c.oid, 'UPDATE')
-            AND has_table_privilege(c.oid, 'DELETE')), false)
-        FROM unnest($1::text[], $2::text[]) AS expected(table_name, column_name)
-        LEFT JOIN pg_class c ON c.oid = to_regclass(quote_ident(expected.table_name))
-        LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = expected.column_name AND a.attnum > 0 AND NOT a.attisdropped
-    "#).bind(&tables).bind(&columns).fetch_one(&state.pool).await;
+    let result =
+        cloud_persistence::required_columns_accessible(&state.pool, &tables, &columns).await;
     result.unwrap_or(false)
 }

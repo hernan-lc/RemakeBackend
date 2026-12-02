@@ -43,9 +43,9 @@ mod snapshot_worker;
 mod step_up;
 mod sync;
 mod sync_credentials;
-mod user_record;
 mod temporary_log_approval;
 mod uploads;
+mod user_record;
 mod web;
 mod worker;
 mod worker_daemon;
@@ -71,6 +71,20 @@ use better_auth_core::{
     migration::SqlDialect,
     options::{AuthOptions, BaseUrl},
 };
+use cloud_persistence::{
+    AccountRepository, AdminRepository, AssetRepository, BackupRepository, CatalogPageRepository,
+    CatalogRepository, CatalogV3Repository, IntegrationRepository, LegacySyncRepository,
+    LibraryRepository, ModerationRepository, OverlayRepository, PackageRepository, PlanRepository,
+    PublisherKeyRepository, PublisherRepository, RegistryRepository, ReleaseRepository,
+    SqlxAccountRepository, SqlxAdminRepository, SqlxAssetRepository, SqlxBackupRepository,
+    SqlxCatalogPageRepository, SqlxCatalogRepository, SqlxCatalogV3Repository,
+    SqlxIntegrationRepository, SqlxLegacySyncRepository, SqlxLibraryRepository,
+    SqlxModerationRepository, SqlxOverlayRepository, SqlxPackageRepository, SqlxPlanRepository,
+    SqlxPublisherKeyRepository, SqlxPublisherRepository, SqlxRegistryRepository,
+    SqlxReleaseRepository, SqlxStepUpRepository, SqlxTemporaryLogApprovalRepository,
+    SqlxUploadRepository, SqlxWorkspaceRepository, StepUpRepository,
+    TemporaryLogApprovalRepository, UploadRepository, WorkspaceRepository,
+};
 use config::Config;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{error::Error, sync::Arc};
@@ -89,6 +103,28 @@ struct AppState {
     remote: std::sync::Arc<remote::relay::Hub>,
     /// Short-lived, scope-limited native credentials for the sync API.
     sync_credentials: sync_credentials::SyncCredentials,
+    publishers: Arc<dyn PublisherRepository>,
+    plans: Arc<dyn PlanRepository>,
+    integrations: Arc<dyn IntegrationRepository>,
+    admin: Arc<dyn AdminRepository>,
+    uploads: Arc<dyn UploadRepository>,
+    releases: Arc<dyn ReleaseRepository>,
+    publisher_keys: Arc<dyn PublisherKeyRepository>,
+    moderation: Arc<dyn ModerationRepository>,
+    catalog: Arc<dyn CatalogRepository>,
+    step_up_store: Arc<dyn StepUpRepository>,
+    library: Arc<dyn LibraryRepository>,
+    assets: Arc<dyn AssetRepository>,
+    packages: Arc<dyn PackageRepository>,
+    overlays: Arc<dyn OverlayRepository>,
+    workspace_store: Arc<dyn WorkspaceRepository>,
+    legacy_sync_store: Arc<dyn LegacySyncRepository>,
+    backups: Arc<dyn BackupRepository>,
+    catalog_pages: Arc<dyn CatalogPageRepository>,
+    catalog_v3: Arc<dyn CatalogV3Repository>,
+    account_store: Arc<dyn AccountRepository>,
+    registry: Arc<dyn RegistryRepository>,
+    temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
 }
 
 fn proxy_auth_options(enabled: bool) -> better_auth_core::options::AdvancedOptions {
@@ -892,12 +928,36 @@ fn app_inner(
     let app_state = AppState {
         peer: flags.peer,
         auth: context,
-        pool,
+        pool: pool.clone(),
         object_storage,
         step_up_oauth: flags.step_up_oauth,
         temporary_log_approvals: flags.temporary_log_approvals,
         remote: remote_hub,
         sync_credentials,
+        publishers: Arc::new(SqlxPublisherRepository::new(pool.clone())),
+        plans: Arc::new(SqlxPlanRepository::new(pool.clone())),
+        integrations: Arc::new(SqlxIntegrationRepository::new(pool.clone())),
+        admin: Arc::new(SqlxAdminRepository::new(pool.clone())),
+        uploads: Arc::new(SqlxUploadRepository::new(pool.clone())),
+        releases: Arc::new(SqlxReleaseRepository::new(pool.clone())),
+        publisher_keys: Arc::new(SqlxPublisherKeyRepository::new(pool.clone())),
+        moderation: Arc::new(SqlxModerationRepository::new(pool.clone())),
+        catalog: Arc::new(SqlxCatalogRepository::new(pool.clone())),
+        step_up_store: Arc::new(SqlxStepUpRepository::new(pool.clone())),
+        library: Arc::new(SqlxLibraryRepository::new(pool.clone())),
+        assets: Arc::new(SqlxAssetRepository::new(pool.clone())),
+        packages: Arc::new(SqlxPackageRepository::new(pool.clone())),
+        overlays: Arc::new(SqlxOverlayRepository::new(pool.clone())),
+        workspace_store: Arc::new(SqlxWorkspaceRepository::new(pool.clone())),
+        legacy_sync_store: Arc::new(SqlxLegacySyncRepository::new(pool.clone())),
+        backups: Arc::new(SqlxBackupRepository::new(pool.clone())),
+        catalog_pages: Arc::new(SqlxCatalogPageRepository::new(pool.clone())),
+        catalog_v3: Arc::new(SqlxCatalogV3Repository::new(pool.clone())),
+        account_store: Arc::new(SqlxAccountRepository::new(pool.clone())),
+        registry: Arc::new(SqlxRegistryRepository::new(pool.clone())),
+        temporary_log_approval_store: Arc::new(SqlxTemporaryLogApprovalRepository::new(
+            pool.clone(),
+        )),
     };
     let router = Router::new()
         .route(

@@ -1,7 +1,7 @@
 //! Teams (hosts), device identities and proof-of-possession challenges.
 
 use super::{
-    binding_digest, db, decode_public_key, parse_body, parse_uuid, proof_message, throttle,
+    binding_digest, decode_public_key, parse_body, parse_uuid, proof_message, throttle,
     verify_proof, CHALLENGE_TTL, MAX_LIST, PROTOCOL_VERSION,
 };
 use crate::{
@@ -17,7 +17,7 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 const SMALL_BODY: usize = 16 * 1024;
@@ -64,6 +64,26 @@ fn text_field<'a>(binding: &'a Value, key: &str) -> Option<&'a str> {
     binding.get(key).and_then(Value::as_str)
 }
 
+fn store_error(rid: &RequestId, error: cloud_persistence::RemoteStoreError) -> V3Error {
+    tracing::error!(request_id = %rid.0, error = %error, "remote host persistence failed");
+    V3Error::new(rid, Kind::TemporaryFailure)
+}
+
+fn enroll_error(rid: &RequestId, error: cloud_persistence::RemoteEnrollError) -> V3Error {
+    match error {
+        cloud_persistence::RemoteEnrollError::Expired => V3Error::new(rid, Kind::Expired),
+        cloud_persistence::RemoteEnrollError::InvalidRequest => {
+            V3Error::new(rid, Kind::InvalidRequest)
+        }
+        cloud_persistence::RemoteEnrollError::Unauthorized => V3Error::new(rid, Kind::Unauthorized),
+        cloud_persistence::RemoteEnrollError::Conflict => V3Error::new(rid, Kind::Conflict),
+        cloud_persistence::RemoteEnrollError::Database => {
+            tracing::error!(request_id = %rid.0, "remote enrollment persistence failed");
+            V3Error::new(rid, Kind::TemporaryFailure)
+        }
+    }
+}
+
 /// Checks the enrollment binding. Host devices must name a host the caller owns.
 async fn check_enroll_binding(
     pool: &PgPool,
@@ -90,14 +110,9 @@ async fn check_enroll_binding(
             let host = text_field(binding, "hostId")
                 .ok_or(V3Error::new(rid, Kind::InvalidRequest))
                 .and_then(|raw| parse_uuid(rid, raw))?;
-            let found: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM cloud_remote_hosts WHERE id=$1 AND owner_user_id=$2",
-            )
-            .bind(host)
-            .bind(owner)
-            .fetch_optional(pool)
-            .await
-            .map_err(db(rid))?;
+            let found = cloud_persistence::remote_host_status_for_owner(pool, owner, host)
+                .await
+                .map_err(|error| store_error(rid, error))?;
             match found.as_deref() {
                 Some("active") => {}
                 Some(_) => return Err(V3Error::new(rid, Kind::Forbidden)),
@@ -136,18 +151,17 @@ pub async fn create_challenge(
     let id = Uuid::new_v4();
     let expires =
         chrono::Utc::now() + chrono::Duration::from_std(CHALLENGE_TTL).unwrap_or_default();
-    sqlx::query(
-        "INSERT INTO cloud_remote_challenges(id,owner_user_id,purpose,nonce,binding_sha256,expires_at) VALUES($1,$2,$3,$4,$5,$6)",
+    cloud_persistence::create_remote_challenge(
+        &state.pool,
+        id,
+        owner,
+        &request.purpose,
+        nonce.as_slice(),
+        &digest,
+        expires,
     )
-    .bind(id)
-    .bind(owner)
-    .bind(&request.purpose)
-    .bind(nonce.as_slice())
-    .bind(&digest)
-    .bind(expires)
-    .execute(&state.pool)
     .await
-    .map_err(db(&rid))?;
+    .map_err(|error| store_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -173,25 +187,6 @@ pub async fn enroll_device(
     check_enroll_binding(&state.pool, &rid, owner, &request.binding).await?;
     let key_text = text_field(&request.binding, "publicKey").unwrap_or_default();
     let public_key = decode_public_key(key_text).ok_or(V3Error::new(&rid, Kind::InvalidRequest))?;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let challenge = sqlx::query(
-        "SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=$1 AND owner_user_id=$2 AND purpose='enroll' AND consumed_at IS NULL AND expires_at>now() FOR UPDATE",
-    )
-    .bind(request.challenge_id)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db(&rid))?
-    .ok_or(V3Error::new(&rid, Kind::Expired))?;
-    let nonce: Vec<u8> = challenge.get("nonce");
-    let stored_digest: String = challenge.get("binding_sha256");
-    if binding_digest(&request.binding) != stored_digest {
-        return Err(V3Error::new(&rid, Kind::InvalidRequest));
-    }
-    let message = proof_message("enroll", &nonce, &stored_digest);
-    if !verify_proof(&public_key, &message, &request.signature) {
-        return Err(V3Error::new(&rid, Kind::Unauthorized));
-    }
     let label = text_field(&request.binding, "label")
         .unwrap_or_default()
         .trim()
@@ -206,47 +201,27 @@ pub async fn enroll_device(
         )?),
         _ => None,
     };
-    if let Some(host) = host_id {
-        // One active host identity per team; the lock serializes concurrent enrollments.
-        sqlx::query("SELECT id FROM cloud_remote_hosts WHERE id=$1 FOR UPDATE")
-            .bind(host)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db(&rid))?;
-        let existing: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM cloud_remote_devices WHERE host_id=$1 AND kind='host' AND status='active'",
-        )
-        .bind(host)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-        if existing > 0 {
-            return Err(V3Error::new(&rid, Kind::Conflict));
-        }
-    }
     let device_id = Uuid::new_v4();
-    let inserted = sqlx::query(
-        "INSERT INTO cloud_remote_devices(id,owner_user_id,label,kind,host_id,public_key) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (public_key) DO NOTHING",
+    let digest = binding_digest(&request.binding);
+    let signature = request.signature.clone();
+    let proof_key = public_key.clone();
+    cloud_persistence::enroll_remote_device(
+        &state.pool,
+        owner,
+        request.challenge_id,
+        &digest,
+        device_id,
+        &label,
+        &kind,
+        host_id,
+        public_key.as_slice(),
+        move |nonce, stored_digest| {
+            let message = proof_message("enroll", nonce, stored_digest);
+            verify_proof(&proof_key, &message, &signature)
+        },
     )
-    .bind(device_id)
-    .bind(owner)
-    .bind(&label)
-    .bind(&kind)
-    .bind(host_id)
-    .bind(public_key.as_slice())
-    .execute(&mut *tx)
     .await
-    .map_err(db(&rid))?;
-    if inserted.rows_affected() == 0 {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=now() WHERE id=$1")
-        .bind(request.challenge_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    audit(&mut tx, &rid, owner, host_id, "device.enrolled", device_id).await?;
-    tx.commit().await.map_err(db(&rid))?;
+    .map_err(|error| enroll_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(
@@ -260,26 +235,21 @@ pub async fn list_devices(
     Extension(rid): Extension<RequestId>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, V3Error> {
-    let rows = sqlx::query(
-        "SELECT id,label,kind,host_id,status,created_at FROM cloud_remote_devices WHERE owner_user_id=$1 ORDER BY id LIMIT $2",
-    )
-    .bind(&user.user.id)
-    .bind(MAX_LIST * 4)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db(&rid))?;
-    let items: Vec<Value> = rows.iter().map(device_view).collect();
+    let rows = cloud_persistence::list_remote_devices(&state.pool, &user.user.id, MAX_LIST * 4)
+        .await
+        .map_err(|error| store_error(&rid, error))?;
+    let items: Vec<Value> = rows.into_iter().map(device_view).collect();
     Ok(Json(json!({"items": items})))
 }
 
-fn device_view(row: &sqlx::postgres::PgRow) -> Value {
+fn device_view(row: cloud_persistence::RemoteDeviceRecord) -> Value {
     json!({
-        "id": row.get::<Uuid, _>("id"),
-        "label": row.get::<String, _>("label"),
-        "kind": row.get::<String, _>("kind"),
-        "hostId": row.get::<Option<Uuid>, _>("host_id"),
-        "status": row.get::<String, _>("status"),
-        "createdAt": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at").to_rfc3339(),
+        "id": row.id,
+        "label": row.label,
+        "kind": row.kind,
+        "hostId": row.host_id,
+        "status": row.status,
+        "createdAt": row.created_at.to_rfc3339(),
     })
 }
 
@@ -292,42 +262,19 @@ pub async fn revoke_device(
 ) -> Result<Json<Value>, V3Error> {
     let device = parse_uuid(&rid, &device_id)?;
     let owner = &user.user.id;
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let found: Option<(String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT status,host_id FROM cloud_remote_devices WHERE id=$1 AND owner_user_id=$2 FOR UPDATE",
+    let (host_id, affected_hosts) = cloud_persistence::revoke_remote_device(
+        &state.pool,
+        owner,
+        device,
     )
-    .bind(device)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
     .await
-    .map_err(db(&rid))?;
-    let Some((_, host_id)) = found else {
-        return Err(V3Error::new(&rid, Kind::NotFound));
-    };
-    sqlx::query("UPDATE cloud_remote_devices SET status='revoked', revoked_at=COALESCE(revoked_at, now()) WHERE id=$1")
-        .bind(device)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    let affected_hosts: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE cloud_remote_grants SET status='revoked', revision=revision+1, confirmed_revision=NULL, updated_at=now() WHERE device_id=$1 AND status<>'revoked' RETURNING host_id",
-    )
-    .bind(device)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db(&rid))?;
-    sqlx::query("UPDATE cloud_remote_sessions SET status='revoked', closed_at=now() WHERE device_id=$1 AND status='active'")
-        .bind(device)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    sqlx::query("UPDATE cloud_remote_tickets SET consumed_at=now() WHERE device_id=$1 AND consumed_at IS NULL")
-        .bind(device)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    audit(&mut tx, &rid, owner, host_id, "device.revoked", device).await?;
-    tx.commit().await.map_err(db(&rid))?;
+    .map_err(|error| match error {
+        cloud_persistence::RemoteRevokeDeviceError::NotFound => V3Error::new(&rid, Kind::NotFound),
+        cloud_persistence::RemoteRevokeDeviceError::Database => {
+            tracing::error!(request_id = %rid.0, "remote device revocation persistence failed");
+            V3Error::new(&rid, Kind::TemporaryFailure)
+        }
+    })?;
     state
         .remote
         .close_device(&state.pool, device, host_id, "deviceRevoked")
@@ -354,17 +301,15 @@ pub async fn create_host(
     }
     let id = Uuid::new_v4();
     let name = request.name.trim().to_owned();
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    sqlx::query("INSERT INTO cloud_remote_hosts(id,owner_user_id,name,protocol_version) VALUES($1,$2,$3,$4)")
-        .bind(id)
-        .bind(&user.user.id)
-        .bind(&name)
-        .bind(request.protocol_version)
-        .execute(&mut *tx)
-        .await
-        .map_err(db(&rid))?;
-    audit(&mut tx, &rid, &user.user.id, Some(id), "host.created", id).await?;
-    tx.commit().await.map_err(db(&rid))?;
+    cloud_persistence::create_remote_host(
+        &state.pool,
+        &user.user.id,
+        id,
+        &name,
+        request.protocol_version,
+    )
+    .await
+    .map_err(|error| store_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
         Json(
@@ -378,21 +323,18 @@ pub async fn list_hosts(
     Extension(rid): Extension<RequestId>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, V3Error> {
-    let rows = sqlx::query("SELECT id,name,status,protocol_version,revision FROM cloud_remote_hosts WHERE owner_user_id=$1 ORDER BY id LIMIT $2")
-        .bind(&user.user.id)
-        .bind(MAX_LIST)
-        .fetch_all(&state.pool)
+    let rows = cloud_persistence::list_remote_hosts(&state.pool, &user.user.id, MAX_LIST)
         .await
-        .map_err(db(&rid))?;
+        .map_err(|error| store_error(&rid, error))?;
     let mut items: Vec<Value> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let id: Uuid = row.get("id");
+    for row in rows {
+        let id = row.id;
         items.push(json!({
             "id": id,
-            "name": row.get::<String, _>("name"),
-            "status": row.get::<String, _>("status"),
-            "protocolVersion": row.get::<i32, _>("protocol_version"),
-            "revision": row.get::<i64, _>("revision"),
+            "name": row.name,
+            "status": row.status,
+            "protocolVersion": row.protocol_version,
+            "revision": row.revision,
             "online": state.remote.host_online(&state.pool, id).await,
         }));
     }
@@ -406,19 +348,16 @@ pub async fn get_host(
     Path(host_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
-    let row = sqlx::query("SELECT name,status,protocol_version,revision FROM cloud_remote_hosts WHERE id=$1 AND owner_user_id=$2")
-        .bind(host)
-        .bind(&user.user.id)
-        .fetch_optional(&state.pool)
+    let row = cloud_persistence::get_remote_host_for_owner(&state.pool, &user.user.id, host)
         .await
-        .map_err(db(&rid))?
+        .map_err(|error| store_error(&rid, error))?
         .ok_or(V3Error::new(&rid, Kind::NotFound))?;
     Ok(Json(json!({
         "id": host,
-        "name": row.get::<String, _>("name"),
-        "status": row.get::<String, _>("status"),
-        "protocolVersion": row.get::<i32, _>("protocol_version"),
-        "revision": row.get::<i64, _>("revision"),
+        "name": row.name,
+        "status": row.status,
+        "protocolVersion": row.protocol_version,
+        "revision": row.revision,
         "online": state.remote.host_online(&state.pool, host).await,
     })))
 }
@@ -443,90 +382,41 @@ pub async fn update_host(
             return Err(V3Error::new(&rid, Kind::InvalidRequest));
         }
     }
-    let mut tx = state.pool.begin().await.map_err(db(&rid))?;
-    let current = sqlx::query("SELECT revision,status FROM cloud_remote_hosts WHERE id=$1 AND owner_user_id=$2 FOR UPDATE")
-        .bind(host)
-        .bind(&user.user.id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db(&rid))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
-    if current.get::<i64, _>("revision") != request.expected_revision {
-        return Err(V3Error::new(&rid, Kind::Conflict));
-    }
     let name = request.name.as_ref().map(|n| n.trim().to_owned());
-    let revision: i64 = sqlx::query_scalar(
-        "UPDATE cloud_remote_hosts SET name=COALESCE($2,name), status=COALESCE($3,status), revision=revision+1, updated_at=now() WHERE id=$1 RETURNING revision",
-    )
-    .bind(host)
-    .bind(name)
-    .bind(request.status.as_deref())
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db(&rid))?;
-    let disabled = request.status.as_deref() == Some("disabled");
-    if disabled {
-        sqlx::query("UPDATE cloud_remote_sessions SET status='closed', closed_at=now() WHERE host_id=$1 AND status='active'")
-            .bind(host)
-            .execute(&mut *tx)
-            .await
-            .map_err(db(&rid))?;
-        sqlx::query("UPDATE cloud_remote_tickets SET consumed_at=now() WHERE host_id=$1 AND consumed_at IS NULL")
-            .bind(host)
-            .execute(&mut *tx)
-            .await
-            .map_err(db(&rid))?;
-    }
-    audit(
-        &mut tx,
-        &rid,
+    let update = cloud_persistence::update_remote_host(
+        &state.pool,
         &user.user.id,
-        Some(host),
-        "host.updated",
         host,
+        name.as_deref(),
+        request.status.as_deref(),
+        request.expected_revision,
     )
-    .await?;
-    tx.commit().await.map_err(db(&rid))?;
-    if disabled {
+    .await
+    .map_err(|error| match error {
+        cloud_persistence::RemoteUpdateHostError::NotFound => V3Error::new(&rid, Kind::NotFound),
+        cloud_persistence::RemoteUpdateHostError::Conflict => V3Error::new(&rid, Kind::Conflict),
+        cloud_persistence::RemoteUpdateHostError::Database => {
+            tracing::error!(request_id = %rid.0, "remote host update persistence failed");
+            V3Error::new(&rid, Kind::TemporaryFailure)
+        }
+    })?;
+    if update.disabled {
         state
             .remote
             .close_host(&state.pool, host, "hostDisabled")
             .await;
     }
-    let row =
-        sqlx::query("SELECT name,status,protocol_version FROM cloud_remote_hosts WHERE id=$1")
-            .bind(host)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(db(&rid))?;
+    let row = cloud_persistence::remote_host_projection(&state.pool, host)
+        .await
+        .map_err(|error| store_error(&rid, error))?;
     Ok(Json(json!({
         "id": host,
-        "name": row.get::<String, _>("name"),
-        "status": row.get::<String, _>("status"),
-        "protocolVersion": row.get::<i32, _>("protocol_version"),
-        "revision": revision,
+        "name": row.name,
+        "status": row.status,
+        "protocolVersion": row.protocol_version,
+        "revision": update.revision,
         "online": state.remote.host_online(&state.pool, host).await,
     })))
-}
-
-pub(crate) async fn audit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    rid: &RequestId,
-    actor: &str,
-    host: Option<Uuid>,
-    action: &str,
-    subject: Uuid,
-) -> Result<(), V3Error> {
-    sqlx::query("INSERT INTO cloud_remote_audit(id,actor_user_id,host_id,action,subject_id) VALUES($1,$2,$3,$4,$5)")
-        .bind(Uuid::new_v4())
-        .bind(actor)
-        .bind(host)
-        .bind(action)
-        .bind(subject.to_string())
-        .execute(&mut **tx)
-        .await
-        .map_err(db(rid))?;
-    Ok(())
 }
 
 /// Shared helper: fetch a team owned by the caller or fail without revealing others.
@@ -536,14 +426,8 @@ pub(crate) async fn owned_host(
     owner: &str,
     host: Uuid,
 ) -> Result<(i64, String), V3Error> {
-    let row = sqlx::query(
-        "SELECT revision,status FROM cloud_remote_hosts WHERE id=$1 AND owner_user_id=$2",
-    )
-    .bind(host)
-    .bind(owner)
-    .fetch_optional(pool)
-    .await
-    .map_err(db(rid))?
-    .ok_or(V3Error::new(rid, Kind::NotFound))?;
-    Ok((row.get("revision"), row.get("status")))
+    cloud_persistence::owned_remote_host(pool, owner, host)
+        .await
+        .map_err(|error| store_error(rid, error))?
+        .ok_or(V3Error::new(rid, Kind::NotFound))
 }

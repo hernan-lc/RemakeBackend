@@ -13,8 +13,9 @@
 //! promotion for the same candidate resumes the staged generation instead of
 //! duplicating it, and interrupted runs leave enumerable staged rows for GC.
 use crate::{snapshot_export, snapshot_verify, snapshot_worker};
+use cloud_persistence::RegistryRepository;
 use cloud_storage::{ObjectVersion, QuarantineStore};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -49,10 +50,8 @@ fn valid_operator(operator: &str) -> bool {
 }
 
 async fn try_lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(REGISTRY_LOCK)
-        .fetch_one(&mut **tx)
-        .await?;
+    let locked =
+        cloud_persistence::snapshot_publish::try_registry_advisory_lock(tx, REGISTRY_LOCK).await?;
     if locked {
         Ok(())
     } else {
@@ -66,14 +65,9 @@ async fn audit(
     generation: Uuid,
     action: &str,
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action) VALUES($1,$2,$3,$4)",
+    cloud_persistence::snapshot_publish::insert_registry_audit_event(
+        tx, operator, generation, action,
     )
-    .bind(Uuid::new_v4())
-    .bind(format!("operator:{operator}"))
-    .bind(generation)
-    .bind(action)
-    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -116,8 +110,10 @@ async fn record_outcome(
 ) {
     let mut reason = reason.to_owned();
     truncate_reason(&mut reason);
-    let _ = sqlx::query("INSERT INTO cloud_registry_promotions (id, generation, candidate_id, decision, operator, reason) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(Uuid::new_v4()).bind(generation).bind(candidate).bind(decision).bind(operator).bind(&reason).execute(pool).await;
+    let _ = cloud_persistence::snapshot_publish::insert_registry_promotion_outcome_pool(
+        pool, generation, candidate, decision, operator, &reason,
+    )
+    .await;
 }
 
 fn truncate_reason(reason: &mut String) {
@@ -254,78 +250,58 @@ async fn merged_inventory(
     Uuid,
     String,
 )> {
-    let active: Option<(Uuid, i64)> = sqlx::query_as(
-        "SELECT id, generation FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
+    let active = cloud_persistence::snapshot_publish::active_generation_ref(tx).await?;
     let mut base: BTreeMap<(String, String, String), (SnapshotItem, Option<AdvisorySnapshot>)> =
         BTreeMap::new();
     let mut dropped = Vec::new();
-    if let Some((_, generation)) = active {
-        let rows = sqlx::query(
-            "SELECT r.id AS release_id, r.publisher_id, p.namespace, r.plugin_id, r.version, r.target, r.status AS release_status, r.requested_by, u.status AS upload_status, u.expected_sha256, u.expected_size, k.status AS key_status, k.key_id, k.public_key, k.fingerprint, v.status AS verification_status, v.result_class AS verification_result, m.decision AS moderation_decision, (y.release_id IS NOT NULL) AS yanked, a.severity AS advisory_severity, a.message AS advisory_message, a.url AS advisory_url, g.object_key, g.version_id FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id = g.release_id JOIN cloud_publishers p ON p.id = r.publisher_id JOIN cloud_upload_sessions u ON u.id = r.upload_id AND u.publisher_id = r.publisher_id JOIN cloud_publisher_keys k ON k.id = r.publisher_key_id AND k.publisher_id = r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id = u.id AND v.release_id = r.id LEFT JOIN cloud_moderation_events m ON m.release_id = r.id LEFT JOIN cloud_release_yanks y ON y.release_id = r.id LEFT JOIN cloud_release_advisories a ON a.release_id = r.id WHERE g.generation = $1",
+    if let Some(active) = active {
+        let rows = cloud_persistence::snapshot_publish::generation_base_release_rows(
+            tx,
+            active.generation,
         )
-        .bind(generation)
-        .fetch_all(&mut **tx)
         .await?;
         for row in rows {
-            let plugin_id: String = row.get("plugin_id");
-            let version: String = row.get("version");
-            let target: String = row.get("target");
+            let plugin_id = row.plugin_id.clone();
+            let version = row.version.clone();
+            let target = row.target.clone();
             let identity = format!("{plugin_id} {version} {target}");
             let item = SnapshotItem {
-                release_id: row.get("release_id"),
-                publisher: row.get("publisher_id"),
-                namespace: row.get("namespace"),
+                release_id: row.release_id,
+                publisher: row.publisher_id,
+                namespace: row.namespace.clone(),
                 plugin_id: plugin_id.clone(),
                 version: version.clone(),
                 target: target.clone(),
-                sha256: row.get("expected_sha256"),
-                size: row.get("expected_size"),
-                key_id: row.get("key_id"),
-                public_key: row.get("public_key"),
-                object_key: row.get("object_key"),
-                version_id: row.get("version_id"),
+                sha256: row.expected_sha256.clone(),
+                size: row.expected_size,
+                key_id: row.key_id.clone(),
+                public_key: row.public_key.clone(),
+                object_key: row.object_key.clone(),
+                version_id: row.version_id.clone(),
                 job: None,
             };
             // Current state decides: a release that changed since publication
             // is dropped from the new generation, never carried over.
-            let authorized = row.get::<String, _>("release_status") == "review_approved"
-                && row.get::<String, _>("upload_status") == "quarantined"
-                && row
-                    .get::<Option<String>, _>("verification_status")
-                    .as_deref()
-                    == Some("antivirus_passed")
-                && row
-                    .get::<Option<String>, _>("verification_result")
-                    .as_deref()
-                    == Some("antivirus_passed")
-                && row
-                    .get::<Option<String>, _>("moderation_decision")
-                    .as_deref()
-                    == Some("approve")
-                && row.get::<Option<String>, _>("key_status").as_deref() == Some("approved")
-                && !row.get::<bool, _>("yanked")
-                && !row.get::<String, _>("namespace").is_empty();
+            let authorized = row.release_status == "review_approved"
+                && row.upload_status == "quarantined"
+                && row.verification_status.as_deref() == Some("antivirus_passed")
+                && row.verification_result.as_deref() == Some("antivirus_passed")
+                && row.moderation_decision.as_deref() == Some("approve")
+                && row.key_status.as_deref() == Some("approved")
+                && !row.yanked
+                && !row.namespace.is_empty();
             let fingerprint_ok = item
                 .approved()
                 .ok()
                 .and_then(|key| key.key.fingerprint().ok())
-                .is_some_and(|fingerprint| {
-                    fingerprint.as_hex() == row.get::<String, _>("fingerprint")
-                });
-            let publisher_ok: bool = sqlx::query_scalar(
-                "SELECT status = 'approved' FROM cloud_publishers WHERE id = $1",
-            )
-            .bind(item.publisher)
-            .fetch_one(&mut **tx)
-            .await?;
+                .is_some_and(|fingerprint| fingerprint.as_hex() == row.fingerprint);
+            let publisher_ok =
+                cloud_persistence::snapshot_publish::publisher_is_approved_tx(tx, item.publisher)
+                    .await?;
             if !authorized || !fingerprint_ok || !publisher_ok {
-                let reason = if row.get::<bool, _>("yanked") {
+                let reason = if row.yanked {
                     "yanked"
-                } else if row.get::<Option<String>, _>("key_status").as_deref() != Some("approved")
-                {
+                } else if row.key_status.as_deref() != Some("approved") {
                     "key_revoked"
                 } else if !publisher_ok {
                     "publisher_suspended"
@@ -336,11 +312,12 @@ async fn merged_inventory(
                 continue;
             }
             let advisory = row
-                .get::<Option<String>, _>("advisory_severity")
+                .advisory_severity
+                .clone()
                 .map(|severity| AdvisorySnapshot {
                     severity,
-                    message: row.get("advisory_message"),
-                    url: row.get("advisory_url"),
+                    message: row.advisory_message.clone().unwrap_or_default(),
+                    url: row.advisory_url.clone(),
                 });
             if base
                 .insert((plugin_id, version, target), (item, advisory))
@@ -358,18 +335,14 @@ async fn merged_inventory(
     };
     // The candidate pins exactly the prepared set promotion may publish: a
     // stale candidate (new jobs arrived, or jobs changed) fails closed here.
-    let links = sqlx::query(
-        "SELECT publication_job_id, prepared_key, prepared_version_id, sha256 FROM cloud_snapshot_candidate_releases WHERE candidate_id = $1 ORDER BY publication_job_id",
-    )
-    .bind(candidate_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let links =
+        cloud_persistence::snapshot_publish::candidate_release_links(tx, candidate_id).await?;
     if links.len() != prepared.len()
         || links.iter().zip(&prepared).any(|(row, item)| {
-            row.get::<Uuid, _>("publication_job_id") != item.job
-                || row.get::<String, _>("prepared_key") != item.prepared_key
-                || row.get::<String, _>("prepared_version_id") != item.prepared_version
-                || row.get::<String, _>("sha256") != item.sha256
+            row.publication_job_id != item.job
+                || row.prepared_key != item.prepared_key
+                || row.prepared_version_id != item.prepared_version
+                || row.sha256 != item.sha256
         })
     {
         return Err("candidate is stale: prepared inventory changed after verification".into());
@@ -383,11 +356,8 @@ async fn merged_inventory(
             item.target.clone(),
         );
         // Link the prepared job back to its release for the published inventory.
-        let release_id: Uuid =
-            sqlx::query_scalar("SELECT release_id FROM cloud_publication_jobs WHERE id = $1")
-                .bind(item.job)
-                .fetch_one(&mut **tx)
-                .await?;
+        let release_id =
+            cloud_persistence::snapshot_publish::publication_job_release_id(tx, item.job).await?;
         let snapshot = SnapshotItem {
             release_id,
             publisher: item.publisher,
@@ -446,18 +416,14 @@ async fn latest_verified(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     candidate_id: Uuid,
 ) -> Result<Readiness> {
-    let row = sqlx::query(
-        "SELECT id, inventory_sha256, manifest_sha256 FROM cloud_snapshot_promotion_checks WHERE candidate_id = $1 AND decision = 'verified' ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(candidate_id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or("no verified promotion-readiness record for this candidate")?;
+    let row = cloud_persistence::snapshot_publish::latest_verified_readiness(tx, candidate_id)
+        .await?
+        .ok_or("no verified promotion-readiness record for this candidate")?;
     Ok(Readiness {
-        id: row.get("id"),
-        inventory_sha256: row.get("inventory_sha256"),
+        id: row.id,
+        inventory_sha256: row.inventory_sha256,
         manifest_sha256: row
-            .get::<Option<String>, _>("manifest_sha256")
+            .manifest_sha256
             .ok_or("verified readiness record carries no manifest hash")?,
     })
 }
@@ -625,10 +591,8 @@ async fn publish_inner(
     let (inventory, dropped, pre_digest, pre_manifest, readiness_id, active_id) = {
         let mut tx = pool.begin().await?;
         try_lock(&mut tx).await?;
-        let candidate: Option<String> =
-            sqlx::query_scalar("SELECT status FROM cloud_snapshot_candidates WHERE id = $1")
-                .bind(candidate_id)
-                .fetch_optional(&mut *tx)
+        let candidate =
+            cloud_persistence::snapshot_publish::snapshot_candidate_status(&mut tx, candidate_id)
                 .await?;
         if candidate.as_deref() != Some("candidate") {
             return Err("candidate unavailable".into());
@@ -641,31 +605,26 @@ async fn publish_inner(
         {
             return Err("promotion-readiness record does not match the current manifest".into());
         }
-        let active: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let active = cloud_persistence::snapshot_publish::active_generation_id(&mut tx).await?;
         tx.commit().await?;
         (inventory, dropped, digest, manifest, readiness.id, active)
     };
     // Idempotent: the candidate already produced the active generation.
     if let Some(active) = active_id {
-        let row = sqlx::query(
-            "SELECT id, generation, manifest_sha256, release_count, file_count FROM cloud_registry_generations WHERE id = $1 AND status='active' AND candidate_id = $2 AND inventory_sha256 = $3",
+        let row = cloud_persistence::snapshot_publish::matching_active_generation(
+            pool,
+            active,
+            candidate_id,
+            &pre_digest,
         )
-        .bind(active)
-        .bind(candidate_id)
-        .bind(&pre_digest)
-        .fetch_optional(pool)
         .await?;
         if let Some(row) = row {
             return Ok(Published {
-                id: row.get("id"),
-                generation: row.get("generation"),
-                manifest_sha256: row.get("manifest_sha256"),
-                release_count: row.get::<i32, _>("release_count") as usize,
-                file_count: row.get::<i32, _>("file_count") as usize,
+                id: row.id,
+                generation: row.generation,
+                manifest_sha256: row.manifest_sha256,
+                release_count: row.release_count as usize,
+                file_count: row.file_count as usize,
                 dropped,
             });
         }
@@ -675,27 +634,31 @@ async fn publish_inner(
     let generation_id: Uuid = {
         let mut tx = pool.begin().await?;
         try_lock(&mut tx).await?;
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM cloud_registry_generations WHERE status='staged' AND candidate_id=$1 AND inventory_sha256=$2",
+        let existing = cloud_persistence::snapshot_publish::find_staged_generation(
+            &mut tx,
+            candidate_id,
+            &pre_digest,
         )
-        .bind(candidate_id)
-        .bind(&pre_digest)
-        .fetch_optional(&mut *tx)
         .await?;
         let id = match existing {
             Some(id) => id,
             None => {
                 let id = Uuid::new_v4();
-                sqlx::query("INSERT INTO cloud_registry_generations (id, generation, candidate_id, inventory_sha256, manifest_sha256, root_fingerprint, index_key_id, release_count, file_count, status) VALUES ($1, COALESCE((SELECT max(generation) FROM cloud_registry_generations), 0) + 1, $2, $3, '', $4, $5, $6, 0, 'staged')")
-                    .bind(id).bind(candidate_id).bind(&pre_digest).bind(inputs.root.key.fingerprint()?.as_hex()).bind(inputs.index.public_key().key_id.as_str()).bind(inventory.len() as i32).execute(&mut *tx).await?;
+                cloud_persistence::snapshot_publish::insert_staged_generation(
+                    &mut tx,
+                    id,
+                    candidate_id,
+                    &pre_digest,
+                    &inputs.root.key.fingerprint()?.as_hex(),
+                    inputs.index.public_key().key_id.as_str(),
+                    inventory.len() as i32,
+                )
+                .await?;
                 id
             }
         };
-        let number: i64 =
-            sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE id = $1")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let number =
+            cloud_persistence::snapshot_publish::generation_number_by_id_tx(&mut tx, id).await?;
         tx.commit().await?;
         *recorded_gen = Some(number);
         id
@@ -762,23 +725,12 @@ async fn publish_inner(
         .map_err(|e| format!("snapshot changed during verification: {e}"))?;
     // --- Stage immutable files. Already-recorded rows (from an interrupted
     // --- run) are reused after digest comparison, never re-uploaded.
-    let recorded: BTreeMap<String, (String, String)> = sqlx::query(
-        "SELECT path, object_key, version_id FROM cloud_registry_generation_files WHERE generation = (SELECT generation FROM cloud_registry_generations WHERE id = $1)",
-    )
-    .bind(generation_id)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<String, _>("path"),
-            (
-                row.get::<String, _>("object_key"),
-                row.get::<String, _>("version_id"),
-            ),
-        )
-    })
-    .collect();
+    let recorded: BTreeMap<String, (String, String)> =
+        cloud_persistence::snapshot_publish::recorded_generation_files(pool, generation_id)
+            .await?
+            .into_iter()
+            .map(|(path, object_key, version_id)| (path, (object_key, version_id)))
+            .collect();
     let mut staged: Vec<(String, String, i64, String, String)> = Vec::new();
     for (path, digest) in &snapshot.files {
         if let Some((key, version)) = recorded.get(path) {
@@ -804,8 +756,16 @@ async fn publish_inner(
     {
         let mut tx = pool.begin().await?;
         for (path, digest, size, key, version) in &staged {
-            sqlx::query("INSERT INTO cloud_registry_generation_files (generation, path, sha256, size, object_key, version_id) VALUES ((SELECT generation FROM cloud_registry_generations WHERE id = $1), $2, $3, $4, $5, $6) ON CONFLICT (generation, path) DO NOTHING")
-                .bind(generation_id).bind(path).bind(digest).bind(size).bind(key).bind(version).execute(&mut *tx).await?;
+            cloud_persistence::snapshot_publish::insert_generation_file(
+                &mut tx,
+                generation_id,
+                path,
+                digest,
+                *size,
+                key,
+                version,
+            )
+            .await?;
         }
         tx.commit().await?;
     }
@@ -829,22 +789,17 @@ async fn publish_inner(
         if readiness.id != readiness_id {
             return Err("promotion-readiness changed during promotion".into());
         }
-        let still_active: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let still_active =
+            cloud_persistence::snapshot_publish::active_generation_id(&mut tx).await?;
         if still_active != active_id {
             return Err("active generation changed during promotion".into());
         }
-        let row = sqlx::query(
-            "SELECT generation FROM cloud_registry_generations WHERE id = $1 AND status='staged' FOR UPDATE",
+        let generation = cloud_persistence::snapshot_publish::lock_staged_generation_number(
+            &mut tx,
+            generation_id,
         )
-        .bind(generation_id)
-        .fetch_optional(&mut *tx)
         .await?
         .ok_or("staged generation missing")?;
-        let generation: i64 = row.get("generation");
         // Point published releases at the immutable public copies (never at
         // staging originals): future generations rebuild from these pinned
         // versions, and staging originals become bounded-GC orphans.
@@ -861,43 +816,53 @@ async fn publish_inner(
             let (object_key, version_id) = public_by_digest
                 .get(item.sha256.as_str())
                 .ok_or("published artifact missing from snapshot")?;
-            sqlx::query("INSERT INTO cloud_registry_generation_releases (generation, plugin_id, version, target, release_id, sha256, size, object_key, version_id, advisory_severity, advisory_message, advisory_url) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (generation, plugin_id, version, target) DO NOTHING")
-                .bind(generation).bind(&item.plugin_id).bind(&item.version).bind(&item.target).bind(item.release_id).bind(&item.sha256).bind(item.size).bind(object_key).bind(version_id)
-                .bind(advisory.as_ref().map(|a| a.severity.clone())).bind(advisory.as_ref().map(|a| a.message.clone())).bind(advisory.as_ref().and_then(|a| a.url.clone()))
-                .execute(&mut *tx).await?;
+            cloud_persistence::snapshot_publish::insert_generation_release(
+                &mut tx,
+                generation,
+                &item.plugin_id,
+                &item.version,
+                &item.target,
+                item.release_id,
+                &item.sha256,
+                item.size,
+                object_key,
+                version_id,
+                advisory.as_ref().map(|a| a.severity.as_str()),
+                advisory.as_ref().map(|a| a.message.as_str()),
+                advisory.as_ref().and_then(|a| a.url.as_deref()),
+            )
+            .await?;
         }
         // Consume the prepared jobs this generation publishes so future
         // candidates only see new work; the staging pointer stays until GC
         // proves the public copies authoritative.
         let consumed: Vec<Uuid> = inventory.iter().filter_map(|(item, _)| item.job).collect();
         if !consumed.is_empty() {
-            sqlx::query("UPDATE cloud_publication_jobs SET status='published' WHERE id = ANY($1)")
-                .bind(&consumed)
-                .execute(&mut *tx)
-                .await?;
+            cloud_persistence::snapshot_publish::mark_publication_jobs_published(
+                &mut tx, &consumed,
+            )
+            .await?;
         }
-        sqlx::query(
-            "UPDATE cloud_registry_generations SET manifest_sha256=$2, file_count=$3 WHERE id=$1",
+        cloud_persistence::snapshot_publish::update_generation_manifest_counts(
+            &mut tx,
+            generation_id,
+            &manifest_sha,
+            snapshot.files.len() as i32,
         )
-        .bind(generation_id)
-        .bind(&manifest_sha)
-        .bind(snapshot.files.len() as i32)
-        .execute(&mut *tx)
         .await?;
         if let Some(previous) = still_active {
-            sqlx::query("UPDATE cloud_registry_generations SET status='superseded', superseded_by=$2 WHERE id=$1")
-                .bind(previous).bind(generation).execute(&mut *tx).await?;
+            cloud_persistence::snapshot_publish::supersede_generation(
+                &mut tx, previous, generation,
+            )
+            .await?;
         }
-        sqlx::query("UPDATE cloud_registry_generations SET status='active', activated_at=now(), activated_by=$2, superseded_by=NULL WHERE id=$1")
-            .bind(generation_id).bind(operator).execute(&mut *tx).await?;
+        cloud_persistence::snapshot_publish::activate_generation(&mut tx, generation_id, operator)
+            .await?;
         let mut reason = match still_active {
             Some(previous) => {
-                let previous_generation: i64 = sqlx::query_scalar(
-                    "SELECT generation FROM cloud_registry_generations WHERE id = $1",
-                )
-                .bind(previous)
-                .fetch_one(&mut *tx)
-                .await?;
+                let previous_generation =
+                    cloud_persistence::snapshot_publish::generation_number_by_id_tx(&mut tx, previous)
+                        .await?;
                 format!(
                     "promoted candidate {candidate_id} to generation {generation} (supersedes {previous_generation}; {} releases, {} files)",
                     inventory.len(),
@@ -915,8 +880,15 @@ async fn publish_inner(
             reason.push_str(&dropped.join(", "));
         }
         truncate_reason(&mut reason);
-        sqlx::query("INSERT INTO cloud_registry_promotions (id, generation, candidate_id, decision, operator, reason) VALUES ($1,$2,$3,'promoted',$4,$5)")
-            .bind(Uuid::new_v4()).bind(generation).bind(candidate_id).bind(operator).bind(&reason).execute(&mut *tx).await?;
+        cloud_persistence::snapshot_publish::insert_registry_promotion_outcome_tx(
+            &mut tx,
+            generation,
+            Some(candidate_id),
+            "promoted",
+            operator,
+            &reason,
+        )
+        .await?;
         audit(&mut tx, operator, generation_id, "registry.promoted").await?;
         tx.commit().await?;
         generation
@@ -969,11 +941,9 @@ pub async fn rollback(
     if let Err(error) = &result {
         let message = error.to_string();
         if message != "another registry promotion is running" {
-            let candidate: Option<Uuid> = sqlx::query_scalar(
-                "SELECT candidate_id FROM cloud_registry_generations WHERE generation = $1",
+            let candidate = cloud_persistence::snapshot_publish::generation_candidate_by_number(
+                pool, generation,
             )
-            .bind(generation)
-            .fetch_optional(pool)
             .await
             .unwrap_or(None);
             record_outcome(
@@ -1009,19 +979,16 @@ async fn rollback_inner(
     let (target_id, candidate_id, files, items, approved) = {
         let mut tx = pool.begin().await?;
         try_lock(&mut tx).await?;
-        let row = sqlx::query(
-            "SELECT id, candidate_id, status FROM cloud_registry_generations WHERE generation = $1",
-        )
-        .bind(generation)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or("unknown generation")?;
-        let status: String = row.get("status");
+        let row =
+            cloud_persistence::snapshot_publish::generation_target_by_number(&mut tx, generation)
+                .await?
+                .ok_or("unknown generation")?;
+        let status: String = row.status.clone();
         if status == "active" {
             tx.commit().await?;
             let previous: i64 = generation;
             return Ok(RolledBack {
-                id: row.get("id"),
+                id: row.id,
                 generation,
                 previous,
             });
@@ -1029,32 +996,28 @@ async fn rollback_inner(
         if status != "superseded" && status != "rolled_back" {
             return Err("only a previously live generation can be restored".into());
         }
-        let target_id: Uuid = row.get("id");
-        let candidate_id: Uuid = row.get("candidate_id");
-        let release_rows = sqlx::query(
-            "SELECT r.id AS release_id, r.publisher_id, p.namespace, r.plugin_id, r.version, r.target, r.status AS release_status, u.status AS upload_status, k.status AS key_status, k.key_id, k.public_key, k.fingerprint, v.status AS verification_status, v.result_class AS verification_result, m.decision AS moderation_decision, (y.release_id IS NOT NULL) AS yanked, a.severity AS advisory_severity, a.message AS advisory_message, a.url AS advisory_url, g.advisory_severity AS stored_severity, g.advisory_message AS stored_message, g.advisory_url AS stored_url, g.sha256, g.size FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id = g.release_id JOIN cloud_publishers p ON p.id = r.publisher_id JOIN cloud_upload_sessions u ON u.id = r.upload_id AND u.publisher_id = r.publisher_id JOIN cloud_publisher_keys k ON k.id = r.publisher_key_id AND k.publisher_id = r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id = u.id AND v.release_id = r.id LEFT JOIN cloud_moderation_events m ON m.release_id = r.id LEFT JOIN cloud_release_yanks y ON y.release_id = r.id LEFT JOIN cloud_release_advisories a ON a.release_id = r.id WHERE g.generation = $1",
-        )
-        .bind(generation)
-        .fetch_all(&mut *tx)
-        .await?;
+        let target_id: Uuid = row.id;
+        let candidate_id: Uuid = row.candidate_id;
+        let release_rows =
+            cloud_persistence::snapshot_publish::rollback_release_rows(&mut tx, generation).await?;
         if release_rows.is_empty() {
             return Err("generation has no releases".into());
         }
         let mut items = Vec::with_capacity(release_rows.len());
         let mut approved_keys = Vec::with_capacity(release_rows.len());
         for row in release_rows {
-            let namespace: String = row.get("namespace");
+            let namespace: String = row.namespace.clone();
             let snapshot = SnapshotItem {
-                release_id: row.get("release_id"),
-                publisher: row.get("publisher_id"),
+                release_id: row.release_id,
+                publisher: row.publisher_id,
                 namespace: namespace.clone(),
-                plugin_id: row.get("plugin_id"),
-                version: row.get("version"),
-                target: row.get("target"),
-                sha256: row.get("sha256"),
-                size: row.get("size"),
-                key_id: row.get("key_id"),
-                public_key: row.get("public_key"),
+                plugin_id: row.plugin_id.clone(),
+                version: row.version.clone(),
+                target: row.target.clone(),
+                sha256: row.sha256.clone(),
+                size: row.size,
+                key_id: row.key_id.clone(),
+                public_key: row.public_key.clone(),
                 object_key: String::new(),
                 version_id: String::new(),
                 job: None,
@@ -1067,56 +1030,38 @@ async fn rollback_inner(
                 .fingerprint()
                 .map_err(|_| "stored key fingerprint invalid")?
                 .as_hex()
-                != row.get::<String, _>("fingerprint")
+                != row.fingerprint
             {
                 return Err("stored publisher key fingerprint mismatch".into());
             }
             // Current state must still authorize every release, and the
             // current advisory must equal the published one.
             let current = AdvisorySnapshot {
-                severity: row
-                    .get::<Option<String>, _>("advisory_severity")
-                    .unwrap_or_default(),
-                message: row
-                    .get::<Option<String>, _>("advisory_message")
-                    .unwrap_or_default(),
-                url: row.get("advisory_url"),
+                severity: row.advisory_severity.clone().unwrap_or_default(),
+                message: row.advisory_message.clone().unwrap_or_default(),
+                url: row.advisory_url.clone(),
             };
             let stored = AdvisorySnapshot {
-                severity: row
-                    .get::<Option<String>, _>("stored_severity")
-                    .unwrap_or_default(),
-                message: row
-                    .get::<Option<String>, _>("stored_message")
-                    .unwrap_or_default(),
-                url: row.get("stored_url"),
+                severity: row.stored_severity.clone().unwrap_or_default(),
+                message: row.stored_message.clone().unwrap_or_default(),
+                url: row.stored_url.clone(),
             };
-            let current_set = row.get::<Option<String>, _>("advisory_severity").is_some();
-            let stored_set = row.get::<Option<String>, _>("stored_severity").is_some();
+            let current_set = row.advisory_severity.is_some();
+            let stored_set = row.stored_severity.is_some();
             if current_set != stored_set || (current_set && current != stored) {
                 return Err("current advisory state differs from the published generation".into());
             }
-            let authorized = row.get::<String, _>("release_status") == "review_approved"
-                && row.get::<String, _>("upload_status") == "quarantined"
-                && row
-                    .get::<Option<String>, _>("verification_status")
-                    .as_deref()
-                    == Some("antivirus_passed")
-                && row
-                    .get::<Option<String>, _>("verification_result")
-                    .as_deref()
-                    == Some("antivirus_passed")
-                && row
-                    .get::<Option<String>, _>("moderation_decision")
-                    .as_deref()
-                    == Some("approve")
-                && row.get::<Option<String>, _>("key_status").as_deref() == Some("approved")
-                && !row.get::<bool, _>("yanked");
-            let publisher_ok: bool = sqlx::query_scalar(
-                "SELECT status = 'approved' FROM cloud_publishers WHERE id = $1",
+            let authorized = row.release_status == "review_approved"
+                && row.upload_status == "quarantined"
+                && row.verification_status.as_deref() == Some("antivirus_passed")
+                && row.verification_result.as_deref() == Some("antivirus_passed")
+                && row.moderation_decision.as_deref() == Some("approve")
+                && row.key_status.as_deref() == Some("approved")
+                && !row.yanked;
+            let publisher_ok = cloud_persistence::snapshot_publish::publisher_is_approved_tx(
+                &mut tx,
+                snapshot.publisher,
             )
-            .bind(snapshot.publisher)
-            .fetch_one(&mut *tx)
             .await?;
             if !authorized || !publisher_ok {
                 return Err("a published release is no longer authorized".into());
@@ -1125,27 +1070,12 @@ async fn rollback_inner(
             approved_keys.push(trusted);
             items.push((snapshot, advisory));
         }
-        let file_rows = sqlx::query(
-            "SELECT path, sha256, size, object_key, version_id FROM cloud_registry_generation_files WHERE generation = $1",
-        )
-        .bind(generation)
-        .fetch_all(&mut *tx)
-        .await?;
-        if file_rows.is_empty() {
+        let files =
+            cloud_persistence::snapshot_publish::generation_file_entries(&mut tx, generation)
+                .await?;
+        if files.is_empty() {
             return Err("generation has no files".into());
         }
-        let files: Vec<(String, String, i64, String, String)> = file_rows
-            .into_iter()
-            .map(|row| {
-                (
-                    row.get("path"),
-                    row.get("sha256"),
-                    row.get("size"),
-                    row.get("object_key"),
-                    row.get("version_id"),
-                )
-            })
-            .collect();
         tx.commit().await?;
         (target_id, candidate_id, files, items, approved_keys)
     };
@@ -1241,15 +1171,11 @@ async fn rollback_inner(
     let previous = {
         let mut tx = pool.begin().await?;
         try_lock(&mut tx).await?;
-        let current: Option<(Uuid, i64)> = sqlx::query_as(
-            "SELECT id, generation FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((current_id, current_generation)) = current else {
+        let current = cloud_persistence::snapshot_publish::active_generation_ref(&mut tx).await?;
+        let Some(current) = current else {
             return Err("no active generation".into());
         };
-        if current_generation == generation {
+        if current.generation == generation {
             tx.commit().await?;
             return Ok(RolledBack {
                 id: target_id,
@@ -1257,25 +1183,30 @@ async fn rollback_inner(
                 previous: generation,
             });
         }
-        sqlx::query("SELECT id FROM cloud_registry_generations WHERE id=$1 AND status IN ('superseded','rolled_back') FOR UPDATE")
-            .bind(target_id).fetch_optional(&mut *tx).await?.ok_or("rollback target changed")?;
-        sqlx::query(
-            "UPDATE cloud_registry_generations SET status='superseded', superseded_by=$2 WHERE id=$1",
-        )
-        .bind(current_id)
-        .bind(generation)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("UPDATE cloud_registry_generations SET status='active', activated_at=now(), activated_by=$2, superseded_by=NULL WHERE id=$1")
-            .bind(target_id).bind(operator).execute(&mut *tx).await?;
-        let mut reason =
-            format!("rolled back from generation {current_generation} to generation {generation}");
+        if !cloud_persistence::snapshot_publish::lock_rollback_target(&mut tx, target_id).await? {
+            return Err("rollback target changed".into());
+        }
+        cloud_persistence::snapshot_publish::supersede_generation(&mut tx, current.id, generation)
+            .await?;
+        cloud_persistence::snapshot_publish::activate_generation(&mut tx, target_id, operator)
+            .await?;
+        let mut reason = format!(
+            "rolled back from generation {} to generation {generation}",
+            current.generation
+        );
         truncate_reason(&mut reason);
-        sqlx::query("INSERT INTO cloud_registry_promotions (id, generation, candidate_id, decision, operator, reason) VALUES ($1,$2,$3,'rolled_back',$4,$5)")
-            .bind(Uuid::new_v4()).bind(generation).bind(candidate_id).bind(operator).bind(&reason).execute(&mut *tx).await?;
+        cloud_persistence::snapshot_publish::insert_registry_promotion_outcome_tx(
+            &mut tx,
+            generation,
+            Some(candidate_id),
+            "rolled_back",
+            operator,
+            &reason,
+        )
+        .await?;
         audit(&mut tx, operator, target_id, "registry.rolled_back").await?;
         tx.commit().await?;
-        current_generation
+        current.generation
     };
     Ok(RolledBack {
         id: target_id,
@@ -1316,26 +1247,22 @@ pub async fn gc(
     // Crash leftovers first: staged generations older than one hour. An
     // in-progress promotion holds no lock across its network phase, so a
     // staged row younger than that may still resume.
-    let staged: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT id, generation FROM cloud_registry_generations WHERE status='staged' AND created_at < now() - make_interval(secs => $1) ORDER BY created_at LIMIT 100",
-    )
-    .bind(STALE_STAGED_SECS)
-    .fetch_all(&mut *tx)
-    .await?;
+    let staged =
+        cloud_persistence::snapshot_publish::stale_staged_generations(&mut tx, STALE_STAGED_SECS)
+            .await?;
     let mut staged_files: Vec<(String, String, Uuid)> = Vec::new();
-    for (id, generation) in &staged {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT object_key, version_id FROM cloud_registry_generation_files WHERE generation = $1",
+    for generation in &staged {
+        let rows = cloud_persistence::snapshot_publish::generation_file_object_versions(
+            &mut tx,
+            generation.generation,
         )
-        .bind(generation)
-        .fetch_all(&mut *tx)
         .await?;
         for (key, version) in rows {
             if remaining <= 0 {
                 break;
             }
             remaining -= 1;
-            staged_files.push((key, version, *id));
+            staged_files.push((key, version, generation.id));
         }
     }
     tx.commit().await?;
@@ -1344,49 +1271,33 @@ pub async fn gc(
             Ok(()) => report.deleted_files += 1,
             Err(_) => continue,
         }
-        sqlx::query(
-            "DELETE FROM cloud_registry_generation_files WHERE object_key = $1 AND version_id = $2",
-        )
-        .bind(&key)
-        .bind(&version)
-        .execute(pool)
-        .await?;
+        cloud_persistence::snapshot_publish::delete_generation_file_version(pool, &key, &version)
+            .await?;
         let _ = id;
     }
     // Drop staged generations whose files are all gone.
     let mut tx = pool.begin().await?;
     try_lock(&mut tx).await?;
-    let orphans: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT g.id FROM cloud_registry_generations g LEFT JOIN cloud_registry_generation_files f ON f.generation = g.generation WHERE g.status='staged' AND g.created_at < now() - make_interval(secs => $1) AND f.generation IS NULL",
+    let orphans = cloud_persistence::snapshot_publish::empty_staged_generation_ids(
+        &mut tx,
+        STALE_STAGED_SECS,
     )
-    .bind(STALE_STAGED_SECS)
-    .fetch_all(&mut *tx)
     .await?;
     for id in orphans {
-        sqlx::query("DELETE FROM cloud_registry_generations WHERE id = $1 AND status='staged'")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        cloud_persistence::snapshot_publish::delete_staged_generation(&mut tx, id).await?;
         report.deleted_generations += 1;
     }
     // Candidate staging files are redundant once their candidate produced an
     // active generation: the immutable published copies are authoritative.
-    let published: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT p.candidate_id FROM cloud_registry_promotions p JOIN cloud_registry_generations g ON g.generation = p.generation WHERE p.decision='promoted' AND p.candidate_id IS NOT NULL AND g.status IN ('active','superseded','rolled_back')",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let published = cloud_persistence::snapshot_publish::promoted_candidate_ids(&mut tx).await?;
     let mut candidate_files: Vec<(String, String)> = Vec::new();
     for candidate in published {
         if remaining <= 0 {
             break;
         }
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT object_key, version_id FROM cloud_snapshot_candidate_files WHERE candidate_id = $1 LIMIT $2",
+        let rows = cloud_persistence::snapshot_publish::candidate_file_object_versions(
+            &mut tx, candidate, remaining,
         )
-        .bind(candidate)
-        .bind(remaining)
-        .fetch_all(&mut *tx)
         .await?;
         remaining -= rows.len() as i64;
         candidate_files.extend(rows);
@@ -1397,24 +1308,18 @@ pub async fn gc(
             Ok(()) => report.deleted_candidate_files += 1,
             Err(_) => continue,
         }
-        sqlx::query(
-            "DELETE FROM cloud_snapshot_candidate_files WHERE object_key = $1 AND version_id = $2",
-        )
-        .bind(&key)
-        .bind(&version)
-        .execute(pool)
-        .await?;
+        cloud_persistence::snapshot_publish::delete_candidate_file_version(pool, &key, &version)
+            .await?;
     }
     // Prepared staging originals of consumed jobs: orphaned once their bytes
     // are published, since generations rebuild from the public copies.
     let mut tx = pool.begin().await?;
     try_lock(&mut tx).await?;
-    let staged_jobs: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-        "SELECT id, prepared_key, prepared_version_id FROM cloud_publication_jobs WHERE status='published' AND prepared_key IS NOT NULL AND created_at < now() - make_interval(secs => $1) LIMIT $2",
+    let staged_jobs = cloud_persistence::snapshot_publish::published_staged_jobs(
+        &mut tx,
+        STALE_STAGED_SECS,
+        remaining.max(0),
     )
-    .bind(STALE_STAGED_SECS)
-    .bind(remaining.max(0))
-    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
     for (id, key, version) in staged_jobs {
@@ -1422,8 +1327,7 @@ pub async fn gc(
             Ok(()) => report.deleted_prepared += 1,
             Err(_) => continue,
         }
-        sqlx::query("UPDATE cloud_publication_jobs SET prepared_key=NULL, prepared_version_id=NULL WHERE id=$1 AND status='published'")
-            .bind(id).execute(pool).await?;
+        cloud_persistence::snapshot_publish::clear_published_job_staging_pointer(pool, id).await?;
     }
     let mut tx = pool.begin().await?;
     let mut reason = format!(
@@ -1434,12 +1338,12 @@ pub async fn gc(
         report.deleted_prepared
     );
     truncate_reason(&mut reason);
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,action) VALUES($1,$2,$3)")
-        .bind(Uuid::new_v4())
-        .bind(format!("operator:{operator}"))
-        .bind(format!("registry.gc: {reason}"))
-        .execute(&mut *tx)
-        .await?;
+    cloud_persistence::snapshot_publish::insert_registry_audit_message(
+        &mut tx,
+        operator,
+        &format!("registry.gc: {reason}"),
+    )
+    .await?;
     tx.commit().await?;
     Ok(report)
 }
@@ -1465,33 +1369,31 @@ pub struct GenerationView {
 
 /// Newest generation first. Evidence for operators, not authorization.
 pub async fn list(pool: &PgPool) -> Result<Vec<GenerationView>> {
-    let rows = sqlx::query(
-        "SELECT id, generation, candidate_id, inventory_sha256, manifest_sha256, root_fingerprint, index_key_id, release_count, file_count, status, to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created_at, to_char(activated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS activated_at, activated_by, superseded_by FROM cloud_registry_generations ORDER BY generation DESC LIMIT 100",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows = cloud_persistence::SqlxRegistryRepository::new(pool.clone())
+        .list_generations()
+        .await?;
     Ok(rows
         .into_iter()
         .map(|row| GenerationView {
-            id: row.get("id"),
-            generation: row.get("generation"),
-            candidate_id: row.get("candidate_id"),
-            inventory_sha256: row.get("inventory_sha256"),
-            manifest_sha256: row.get("manifest_sha256"),
-            root_fingerprint: row.get("root_fingerprint"),
-            index_key_id: row.get("index_key_id"),
-            release_count: row.get("release_count"),
-            file_count: row.get("file_count"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            activated_at: row.get("activated_at"),
-            activated_by: row.get("activated_by"),
-            superseded_by: row.get("superseded_by"),
+            id: row.id,
+            generation: row.generation,
+            candidate_id: row.candidate_id,
+            inventory_sha256: row.inventory_sha256,
+            manifest_sha256: row.manifest_sha256,
+            root_fingerprint: row.root_fingerprint,
+            index_key_id: row.index_key_id,
+            release_count: row.release_count,
+            file_count: row.file_count,
+            status: row.status,
+            created_at: row.created_at,
+            activated_at: row.activated_at,
+            activated_by: row.activated_by,
+            superseded_by: row.superseded_by,
         })
         .collect())
 }
 
-fn public_db(_: sqlx::Error) -> StatusCode {
+fn public_db(_: cloud_persistence::RegistryStoreError) -> StatusCode {
     tracing::error!("registry serving database operation failed");
     StatusCode::INTERNAL_SERVER_ERROR
 }
@@ -1501,22 +1403,21 @@ fn public_db(_: sqlx::Error) -> StatusCode {
 pub async fn current(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
 ) -> std::result::Result<axum::Json<serde_json::Value>, axum::http::StatusCode> {
-    let row = sqlx::query(
-        "SELECT generation, inventory_sha256, manifest_sha256, root_fingerprint, index_key_id, release_count, file_count, activated_at FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
-    )
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(public_db)?
-    .ok_or(StatusCode::NOT_FOUND)?;
+    let row = state
+        .registry
+        .current_generation()
+        .await
+        .map_err(public_db)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(serde_json::json!({
-        "generation": row.get::<i64, _>("generation"),
-        "inventorySha256": row.get::<String, _>("inventory_sha256"),
-        "manifestSha256": row.get::<String, _>("manifest_sha256"),
-        "rootFingerprint": row.get::<String, _>("root_fingerprint"),
-        "indexKeyId": row.get::<String, _>("index_key_id"),
-        "releaseCount": row.get::<i32, _>("release_count"),
-        "fileCount": row.get::<i32, _>("file_count"),
-        "activatedAt": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("activated_at"),
+        "generation": row.generation,
+        "inventorySha256": row.inventory_sha256,
+        "manifestSha256": row.manifest_sha256,
+        "rootFingerprint": row.root_fingerprint,
+        "indexKeyId": row.index_key_id,
+        "releaseCount": row.release_count,
+        "fileCount": row.file_count,
+        "activatedAt": row.activated_at,
     })))
 }
 
@@ -1540,26 +1441,23 @@ pub async fn file(
         .object_storage
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let row = sqlx::query(
-        "SELECT object_key, version_id, sha256, size FROM cloud_registry_generation_files WHERE generation = $1 AND path = $2",
-    )
-    .bind(generation)
-    .bind(&path)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(public_db)?
-    .ok_or(StatusCode::NOT_FOUND)?;
-    let size: i64 = row.get("size");
+    let row = state
+        .registry
+        .generation_file(generation, &path)
+        .await
+        .map_err(public_db)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let size = row.size;
     if !(1..=cloud_storage::MAX_ARTIFACT_SIZE).contains(&size) {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    let digest: String = row.get("sha256");
+    let digest = row.sha256;
     let mut body: Vec<u8> = Vec::new();
     store
         .download_version(
-            &row.get::<String, _>("object_key"),
+            &row.object_key,
             &ObjectVersion {
-                version_id: row.get("version_id"),
+                version_id: row.version_id,
                 size,
             },
             &digest,

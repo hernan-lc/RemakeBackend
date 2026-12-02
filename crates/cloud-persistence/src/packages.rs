@@ -1,0 +1,257 @@
+//! Package-document persistence and read-only pin evaluation.
+//!
+//! Package creation shares the owner lock used by asset and overlay deletion:
+//! a referenced overlay cannot disappear between the creation-time pin checks
+//! and the package insert inside that lock boundary.
+use async_trait::async_trait;
+use serde_json::Value;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackageRecord {
+    pub revision: i64,
+    pub document: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageItemStatus {
+    Ready,
+    Missing,
+    NoActiveGeneration,
+    NotInstallable,
+    RevisionChanged,
+}
+
+impl PackageItemStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Missing => "missing",
+            Self::NoActiveGeneration => "noActiveGeneration",
+            Self::NotInstallable => "notInstallable",
+            Self::RevisionChanged => "revisionChanged",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PackageStoreError {
+    #[error("package or pinned item was not found")]
+    NotFound,
+    #[error("database operation failed")]
+    Database(#[source] sqlx::Error),
+}
+
+fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, PackageStoreError> {
+    result.map_err(PackageStoreError::Database)
+}
+
+#[async_trait]
+pub trait PackageRepository: Send + Sync {
+    async fn create(
+        &self,
+        owner: &str,
+        id: Uuid,
+        title: &str,
+        document: &Value,
+        digest: &str,
+        pinned_overlay_ids: Vec<Uuid>,
+    ) -> Result<(), PackageStoreError>;
+
+    async fn read(&self, owner: &str, id: Uuid) -> Result<PackageRecord, PackageStoreError>;
+
+    async fn delete(&self, owner: &str, id: Uuid) -> Result<(), PackageStoreError>;
+
+    async fn evaluate_plugin(
+        &self,
+        plugin_id: &str,
+        version: &str,
+    ) -> Result<PackageItemStatus, PackageStoreError>;
+
+    async fn evaluate_public_document(
+        &self,
+        id: Uuid,
+        kind: &str,
+        revision: Option<i64>,
+    ) -> Result<PackageItemStatus, PackageStoreError>;
+
+    async fn evaluate_private_document(
+        &self,
+        owner: &str,
+        id: Uuid,
+        kind: &str,
+        revision: Option<i64>,
+    ) -> Result<PackageItemStatus, PackageStoreError>;
+}
+
+#[derive(Clone)]
+pub struct SqlxPackageRepository {
+    pool: PgPool,
+}
+
+impl SqlxPackageRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl PackageRepository for SqlxPackageRepository {
+    async fn create(
+        &self,
+        owner: &str,
+        id: Uuid,
+        title: &str,
+        document: &Value,
+        digest: &str,
+        pinned_overlay_ids: Vec<Uuid>,
+    ) -> Result<(), PackageStoreError> {
+        let mut tx = db(self.pool.begin().await)?;
+        crate::assets::lock_owner(&mut tx, owner)
+            .await
+            .map_err(PackageStoreError::Database)?;
+        if !pinned_overlay_ids.is_empty() {
+            let found: i64 = db(
+                sqlx::query_scalar("SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=$1 AND kind='overlay' AND id = ANY($2)")
+                    .bind(owner)
+                    .bind(&pinned_overlay_ids)
+                    .fetch_one(&mut *tx)
+                    .await,
+            )?;
+            if found as usize != pinned_overlay_ids.len() {
+                return Err(PackageStoreError::NotFound);
+            }
+        }
+        db(
+            sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug) VALUES($1,$2,'package',$3)")
+                .bind(id)
+                .bind(owner)
+                .bind(format!("pkg-{}", id.simple()))
+                .execute(&mut *tx)
+                .await,
+        )?;
+        db(
+            sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status) VALUES($1,1,$2,$3,$4,'draft')")
+                .bind(id)
+                .bind(title)
+                .bind(document)
+                .bind(digest)
+                .execute(&mut *tx)
+                .await,
+        )?;
+        db(tx.commit().await)
+    }
+
+    async fn read(&self, owner: &str, id: Uuid) -> Result<PackageRecord, PackageStoreError> {
+        let row = db(
+            sqlx::query("SELECT d.revision,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=$1 AND d.owner_user_id=$2 AND d.kind='package'")
+                .bind(id)
+                .bind(owner)
+                .fetch_optional(&self.pool)
+                .await,
+        )?
+        .ok_or(PackageStoreError::NotFound)?;
+        Ok(PackageRecord {
+            revision: row.get("revision"),
+            document: row.get("document"),
+        })
+    }
+
+    async fn delete(&self, owner: &str, id: Uuid) -> Result<(), PackageStoreError> {
+        let mut tx = db(self.pool.begin().await)?;
+        crate::assets::lock_owner(&mut tx, owner)
+            .await
+            .map_err(PackageStoreError::Database)?;
+        let deleted = db(
+            sqlx::query("DELETE FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind='package'")
+                .bind(id)
+                .bind(owner)
+                .execute(&mut *tx)
+                .await,
+        )?;
+        if deleted.rows_affected() == 0 {
+            return Err(PackageStoreError::NotFound);
+        }
+        db(tx.commit().await)
+    }
+
+    async fn evaluate_plugin(
+        &self,
+        plugin_id: &str,
+        version: &str,
+    ) -> Result<PackageItemStatus, PackageStoreError> {
+        let generation: Option<i64> = db(sqlx::query_scalar(
+            "SELECT generation FROM cloud_registry_generations WHERE status='active'",
+        )
+        .fetch_optional(&self.pool)
+        .await)?;
+        let Some(generation) = generation else {
+            return Ok(PackageItemStatus::NoActiveGeneration);
+        };
+        let row = db(
+            sqlx::query("SELECT (y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id WHERE g.generation=$1 AND g.plugin_id=$2 AND g.version=$3 LIMIT 1")
+                .bind(generation)
+                .bind(plugin_id)
+                .bind(version)
+                .fetch_optional(&self.pool)
+                .await,
+        )?;
+        Ok(match row {
+            None => PackageItemStatus::Missing,
+            Some(row) => {
+                let installable = !row.get::<bool, _>("yanked")
+                    && row.get::<String, _>("key_status") == "approved"
+                    && row.get::<String, _>("publisher_status") == "approved";
+                if installable {
+                    PackageItemStatus::Ready
+                } else {
+                    PackageItemStatus::NotInstallable
+                }
+            }
+        })
+    }
+
+    async fn evaluate_public_document(
+        &self,
+        id: Uuid,
+        kind: &str,
+        revision: Option<i64>,
+    ) -> Result<PackageItemStatus, PackageStoreError> {
+        let published: Option<i64> = db(
+            sqlx::query_scalar("SELECT d.published_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=$1 AND d.kind=$2 AND v.status='published'")
+                .bind(id)
+                .bind(kind)
+                .fetch_optional(&self.pool)
+                .await,
+        )?
+        .flatten();
+        Ok(match published {
+            None => PackageItemStatus::Missing,
+            Some(current) if Some(current) == revision => PackageItemStatus::Ready,
+            Some(_) => PackageItemStatus::RevisionChanged,
+        })
+    }
+
+    async fn evaluate_private_document(
+        &self,
+        owner: &str,
+        id: Uuid,
+        kind: &str,
+        revision: Option<i64>,
+    ) -> Result<PackageItemStatus, PackageStoreError> {
+        let current: Option<i64> = db(
+            sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind=$3")
+                .bind(id)
+                .bind(owner)
+                .bind(kind)
+                .fetch_optional(&self.pool)
+                .await,
+        )?;
+        Ok(match current {
+            None => PackageItemStatus::Missing,
+            Some(current) if Some(current) == revision => PackageItemStatus::Ready,
+            Some(_) => PackageItemStatus::RevisionChanged,
+        })
+    }
+}

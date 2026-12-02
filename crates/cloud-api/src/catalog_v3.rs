@@ -13,9 +13,9 @@ use axum::{
     Extension, Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cloud_persistence::{CatalogV3DocumentRow, CatalogV3PluginRow, CatalogV3StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -150,11 +150,10 @@ fn kind_of(rank: u8) -> &'static str {
     }
 }
 
-async fn active_generation(pool: &PgPool, rid: &RequestId) -> Result<Option<i64>, V3Error> {
-    sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE status='active'")
-        .fetch_optional(pool)
-        .await
-        .map_err(db(rid))
+fn store_error(rid: &RequestId, error: CatalogV3StoreError) -> V3Error {
+    match error {
+        CatalogV3StoreError::Database(error) => db(rid)(error),
+    }
 }
 
 fn localized_text(value: &Value, max: usize) -> Option<String> {
@@ -177,39 +176,37 @@ fn semver_stable(version: &str) -> Option<semver::Version> {
         .filter(|v| v.pre.is_empty())
 }
 
-fn installable(r: &sqlx::postgres::PgRow) -> bool {
-    !r.get::<bool, _>("yanked")
-        && r.get::<String, _>("key_status") == "approved"
-        && r.get::<String, _>("publisher_status") == "approved"
+fn installable(row: &CatalogV3PluginRow) -> bool {
+    !row.yanked && row.key_status == "approved" && row.publisher_status == "approved"
 }
 
 /// One plugin, projected from the rows of its generation. The representative
 /// release is the newest installable stable version, else the newest installable
 /// version; a plugin with none is listed but not offered for installation.
-fn plugin_item(plugin_id: &str, generation: i64, rows: &[&sqlx::postgres::PgRow]) -> Value {
-    let mut versions: Vec<&sqlx::postgres::PgRow> = rows.to_vec();
+fn plugin_item(plugin_id: &str, generation: i64, rows: &[&CatalogV3PluginRow]) -> Value {
+    let mut versions: Vec<&CatalogV3PluginRow> = rows.to_vec();
     versions.sort_by(|a, b| {
-        let av = semver::Version::parse(&a.get::<String, _>("version")).ok();
-        let bv = semver::Version::parse(&b.get::<String, _>("version")).ok();
+        let av = semver::Version::parse(&a.version).ok();
+        let bv = semver::Version::parse(&b.version).ok();
         bv.cmp(&av)
     });
     let representative = versions
         .iter()
         .copied()
-        .find(|r| installable(r) && semver_stable(&r.get::<String, _>("version")).is_some())
-        .or_else(|| versions.iter().copied().find(|r| installable(r)));
-    let targets: BTreeSet<String> = rows.iter().map(|r| r.get::<String, _>("target")).collect();
+        .find(|row| installable(row) && semver_stable(&row.version).is_some())
+        .or_else(|| versions.iter().copied().find(|row| installable(row)));
+    let targets: BTreeSet<String> = rows.iter().map(|row| row.target.clone()).collect();
     let (title, summary, publisher, authors, categories, engine, homepage, dependencies) =
         match representative {
-            Some(r) => (
-                r.get::<Option<String>, _>("display_name"),
-                r.get::<Option<String>, _>("summary"),
-                Some(r.get::<String, _>("namespace")),
-                r.get::<Vec<String>, _>("authors"),
-                r.get::<Vec<String>, _>("categories"),
-                r.get::<Option<String>, _>("engine"),
-                r.get::<Option<String>, _>("homepage"),
-                r.get::<Value, _>("dependencies"),
+            Some(row) => (
+                row.display_name.clone(),
+                row.summary.clone(),
+                Some(row.namespace.clone()),
+                row.authors.clone(),
+                row.categories.clone(),
+                row.engine.clone(),
+                row.homepage.clone(),
+                row.dependencies.clone(),
             ),
             None => (
                 None,
@@ -223,23 +220,23 @@ fn plugin_item(plugin_id: &str, generation: i64, rows: &[&sqlx::postgres::PgRow]
             ),
         };
     let publishable = representative;
-    let advisory = representative.and_then(|r| {
-        r.get::<Option<String>, _>("severity").map(|severity| {
+    let advisory = representative.and_then(|row| {
+        row.severity.clone().map(|severity| {
             json!({
                 "severity": severity,
-                "message": r.get::<Option<String>, _>("message"),
-                "url": r.get::<Option<String>, _>("url"),
+                "message": row.message,
+                "url": row.url,
             })
         })
     });
-    let release_ref = publishable.map(|r| {
+    let release_ref = publishable.map(|row| {
         json!({
             "type": "pluginRelease",
             "generation": generation,
-            "version": r.get::<String, _>("version"),
-            "target": r.get::<String, _>("target"),
-            "sha256": r.get::<String, _>("sha256"),
-            "size": r.get::<i64, _>("size"),
+            "version": row.version,
+            "target": row.target,
+            "sha256": row.sha256,
+            "size": row.size,
         })
     });
     json!({
@@ -257,19 +254,17 @@ fn plugin_item(plugin_id: &str, generation: i64, rows: &[&sqlx::postgres::PgRow]
         "releaseRef": release_ref,
         "publication": {
             "status": if publishable.is_some() { "published" } else { "notInstallable" },
-            "yanked": representative.map(|r| r.get::<bool, _>("yanked")).unwrap_or(false),
-            "keyRevoked": representative.map(|r| r.get::<String, _>("key_status") != "approved").unwrap_or(false),
-            "publisherApproved": representative.map(|r| r.get::<String, _>("publisher_status") == "approved").unwrap_or(false),
+            "yanked": representative.map(|row| row.yanked).unwrap_or(false),
+            "keyRevoked": representative.map(|row| row.key_status != "approved").unwrap_or(false),
+            "publisherApproved": representative.map(|row| row.publisher_status == "approved").unwrap_or(false),
             "advisory": advisory,
         },
         "requirements": {"dependencies": dependencies},
     })
 }
 
-const PLUGIN_ROWS: &str = "SELECT g.plugin_id,g.version,g.target,g.sha256,g.size,(y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status,p.namespace,r.display_name,r.summary,r.categories,r.authors,r.engine,r.homepage,r.dependencies,a.severity,a.message,a.url FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id";
-
 async fn plugin_page(
-    pool: &PgPool,
+    state: &AppState,
     rid: &RequestId,
     generation: i64,
     after: Option<&str>,
@@ -277,41 +272,30 @@ async fn plugin_page(
     target: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Value>, V3Error> {
-    let ids: Vec<String> = sqlx::query_scalar(r#"SELECT DISTINCT g.plugin_id COLLATE "C" AS plugin_id FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id WHERE g.generation=$1 AND ($2::text IS NULL OR g.plugin_id COLLATE "C" > $2) AND ($3::text IS NULL OR strpos(lower(g.plugin_id),lower($3))>0 OR strpos(lower(coalesce(r.display_name,'')),lower($3))>0 OR strpos(lower(coalesce(r.summary,'')),lower($3))>0 OR strpos(lower(p.namespace),lower($3))>0 OR EXISTS (SELECT 1 FROM unnest(r.categories) c WHERE strpos(c,lower($3))>0)) AND ($4::text IS NULL OR g.target=$4 OR g.target='any') ORDER BY g.plugin_id COLLATE "C" LIMIT $5"#)
-        .bind(generation)
-        .bind(after)
-        .bind(q)
-        .bind(target)
-        .bind(limit)
-        .fetch_all(pool)
+    let ids = state
+        .catalog_v3
+        .plugin_ids(generation, after, q, target, limit)
         .await
-        .map_err(db(rid))?;
-    plugin_items_for(pool, rid, generation, &ids, target).await
+        .map_err(|error| store_error(rid, error))?;
+    plugin_items_for(state, rid, generation, &ids, target).await
 }
 
 async fn plugin_items_for(
-    pool: &PgPool,
+    state: &AppState,
     rid: &RequestId,
     generation: i64,
     ids: &[String],
     target: Option<&str>,
 ) -> Result<Vec<Value>, V3Error> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{PLUGIN_ROWS} WHERE g.generation=$1 AND g.plugin_id = ANY($2) AND ($3::text IS NULL OR g.target=$3 OR g.target='any') ORDER BY g.plugin_id COLLATE \"C\", g.version, g.target")))
-        .bind(generation)
-        .bind(ids)
-        .bind(target)
-        .fetch_all(pool)
+    let rows = state
+        .catalog_v3
+        .plugin_rows(generation, ids, target)
         .await
-        .map_err(db(rid))?;
+        .map_err(|error| store_error(rid, error))?;
     let mut items = Vec::new();
     for id in ids {
-        let mine: Vec<&sqlx::postgres::PgRow> = rows
-            .iter()
-            .filter(|r| r.get::<String, _>("plugin_id") == *id)
-            .collect();
+        let mine: Vec<&CatalogV3PluginRow> =
+            rows.iter().filter(|row| row.plugin_id == *id).collect();
         if !mine.is_empty() {
             items.push(plugin_item(id, generation, &mine));
         }
@@ -319,14 +303,12 @@ async fn plugin_items_for(
     Ok(items)
 }
 
-fn document_item(row: &sqlx::postgres::PgRow) -> Value {
-    let document: Value = row.get("document");
-    let title: String = row.get("title");
+fn document_item(row: &CatalogV3DocumentRow) -> Value {
     json!({
-        "identity": {"kind": row.get::<String, _>("kind"), "id": row.get::<Uuid, _>("id").to_string()},
+        "identity": {"kind": row.kind, "id": row.id.to_string()},
         "presentation": {
-            "title": title,
-            "summary": document.get("description").and_then(|d| localized_text(d, 500)),
+            "title": row.title,
+            "summary": row.document.get("description").and_then(|d| localized_text(d, 500)),
             "publisher": null,
             "authors": [],
             "categories": [],
@@ -336,33 +318,30 @@ fn document_item(row: &sqlx::postgres::PgRow) -> Value {
         "compatibility": {"targets": [], "engine": null, "homepage": null},
         "releaseRef": {
             "type": "documentRevision",
-            "revision": row.get::<i64, _>("revision"),
-            "sha256": row.get::<String, _>("sha256"),
+            "revision": row.revision,
+            "sha256": row.sha256,
         },
-        "publication": {"status": row.get::<String, _>("status")},
+        "publication": {"status": row.status},
         "requirements": {"dependencies": {}},
     })
 }
 
 async fn document_page(
-    pool: &PgPool,
+    state: &AppState,
     rid: &RequestId,
     kind: &str,
     after: Option<Uuid>,
     q: Option<&str>,
     limit: i64,
 ) -> Result<Vec<(Uuid, Value)>, V3Error> {
-    let rows = sqlx::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE v.status='published' AND d.kind=$1 AND ($2::uuid IS NULL OR d.id>$2) AND ($3::text IS NULL OR strpos(lower(v.title),lower($3))>0 OR strpos(lower(coalesce(v.document->>'description','')),lower($3))>0) ORDER BY d.id LIMIT $4")
-        .bind(kind)
-        .bind(after)
-        .bind(q)
-        .bind(limit)
-        .fetch_all(pool)
+    let rows = state
+        .catalog_v3
+        .published_document_page(kind, after, q, limit)
         .await
-        .map_err(db(rid))?;
+        .map_err(|error| store_error(rid, error))?;
     Ok(rows
         .iter()
-        .map(|r| (r.get::<Uuid, _>("id"), document_item(r)))
+        .map(|row| (row.id, document_item(row)))
         .collect())
 }
 
@@ -388,7 +367,11 @@ async fn list_items(
             return Err(V3Error::new(&rid, Kind::InvalidRequest));
         }
     }
-    let generation = active_generation(&state.pool, &rid).await?;
+    let generation = state
+        .catalog_v3
+        .active_generation()
+        .await
+        .map_err(|error| store_error(&rid, error))?;
     let mut start_rank = 0u8;
     let mut after_id: Option<String> = None;
     if let Some(raw_cursor) = params.get("cursor") {
@@ -418,7 +401,7 @@ async fn list_items(
         if rank == RANK_PLUGIN {
             let Some(gen) = generation else { continue };
             for item in plugin_page(
-                &state.pool,
+                &state,
                 &rid,
                 gen,
                 after.as_deref(),
@@ -442,7 +425,7 @@ async fn list_items(
                 None => None,
             };
             for (id, item) in document_page(
-                &state.pool,
+                &state,
                 &rid,
                 kind_of(rank),
                 after_uuid,
@@ -491,11 +474,16 @@ async fn item_for(
 ) -> Result<Option<Value>, V3Error> {
     match kind {
         "plugin" => {
-            let Some(generation) = active_generation(&state.pool, rid).await? else {
+            let Some(generation) = state
+                .catalog_v3
+                .active_generation()
+                .await
+                .map_err(|error| store_error(rid, error))?
+            else {
                 return Ok(None);
             };
             Ok(
-                plugin_items_for(&state.pool, rid, generation, &[id.to_owned()], target)
+                plugin_items_for(state, rid, generation, &[id.to_owned()], target)
                     .await?
                     .into_iter()
                     .next(),
@@ -503,12 +491,11 @@ async fn item_for(
         }
         "template" | "profile" => {
             let uuid = Uuid::parse_str(id).map_err(|_| V3Error::new(rid, Kind::InvalidRequest))?;
-            let row = sqlx::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=$1 AND d.kind=$2 AND v.status='published'")
-                .bind(uuid)
-                .bind(kind)
-                .fetch_optional(&state.pool)
+            let row = state
+                .catalog_v3
+                .published_document(uuid, kind)
                 .await
-                .map_err(db(rid))?;
+                .map_err(|error| store_error(rid, error))?;
             Ok(row.as_ref().map(document_item))
         }
         _ => Err(V3Error::new(rid, Kind::InvalidRequest)),
@@ -590,15 +577,11 @@ async fn list_library(
         }
         None => None,
     };
-    let rows = sqlx::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.owner_user_id=$1 AND ($2::uuid IS NULL OR d.id>$2) AND ($3::text IS NULL OR d.kind=$3) AND ($4::text IS NULL OR strpos(lower(v.title),lower($4))>0) ORDER BY d.id LIMIT $5")
-        .bind(&user.user.id)
-        .bind(after)
-        .bind(kind)
-        .bind(q)
-        .bind(limit + 1)
-        .fetch_all(&state.pool)
+    let rows = state
+        .catalog_v3
+        .owner_document_page(&user.user.id, after, kind, q.as_deref(), limit + 1)
         .await
-        .map_err(db(&rid))?;
+        .map_err(|error| store_error(&rid, error))?;
     let more = rows.len() as i64 > limit;
     let items: Vec<Value> = rows
         .iter()
@@ -624,12 +607,11 @@ async fn get_library_item(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let uuid = Uuid::parse_str(&id).map_err(|_| V3Error::new(&rid, Kind::InvalidRequest))?;
-    let row = sqlx::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=$1 AND d.owner_user_id=$2")
-        .bind(uuid)
-        .bind(&user.user.id)
-        .fetch_optional(&state.pool)
+    let row = state
+        .catalog_v3
+        .owner_document(&user.user.id, uuid)
         .await
-        .map_err(db(&rid))?
+        .map_err(|error| store_error(&rid, error))?
         .ok_or(V3Error::new(&rid, Kind::NotFound))?;
     Ok(Json(json!({"apiVersion": 3, "item": document_item(&row)})))
 }

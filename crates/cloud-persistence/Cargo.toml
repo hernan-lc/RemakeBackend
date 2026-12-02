@@ -1,0 +1,31 @@
+[package]
+name = "cloud-persistence"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+
+[dependencies]
+cloud-contracts = { path = "../cloud-contracts" }
+async-trait = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+sea-orm = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+futures-util = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "uuid", "chrono", "json"] }
+thiserror = { workspace = true }
+tiktools-plugin-api = { workspace = true }
+tiktools-plugin-package = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
+turso = { version = "=0.8.4", optional = true, default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[features]
+turso = ["dep:turso"]

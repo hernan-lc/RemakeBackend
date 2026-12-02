@@ -443,3 +443,24 @@ digest-mismatch rejection). `cargo fmt`, `cargo clippy -D warnings`,
 database tests on a disposable local pgrust passed; web code is untouched by
 this branch. Real S3/ClamAV, Cloud authentication for operator commands, and
 production trust/deployment remain unverified. See REGISTRY-OPERATIONS.md.
+## SQLite-local portability slice
+
+`docs/SQLITE-LOCAL.md` now records the PostgreSQL/SQLite compatibility matrix
+and the bounded contexts implemented behind repositories. The local runner
+versions schema slices in `cloud_sqlite_migrations`; workspace, legacy sync,
+assets, overlays, packages, backups, library, plans, registry/catalog reads,
+publishers, step-up, publisher keys, temporary approvals, account state and
+Better Auth user projections have focused SQLite tests. Distributed worker
+queues, registry promotion and remote-control leases remain PostgreSQL-only.
+An experimental feature-gated Turso plan repository is the first driver spike,
+not yet a full local-store replacement.
+## Operational procedure consolidation
+
+`docs/OPERATIONAL-PROCEDURES.md` now consolidates migration, backup,
+verification, restore, database rollback and registry-generation rollback
+procedures, including the operator drill script and SQLite-local stop-the-world
+posture. The drill script was syntax/CLI verified with Node 26
+(`node scripts/db-backup-restore-drill.ts --help`). No live PostgreSQL restore
+was run in this environment because PostgreSQL is unavailable here; existing
+PostgreSQL evidence remains the database-only drill documented in
+DATABASE-RECOVERY.md.

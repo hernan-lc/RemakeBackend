@@ -16,8 +16,6 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "https://cloud.example.test";
 
-
-
 fn app_router(ctx: AuthContext, pool: PgPool) -> Router {
     let auth = AuthRouter::new(ctx.clone()).unwrap();
     app(ctx, pool, auth)

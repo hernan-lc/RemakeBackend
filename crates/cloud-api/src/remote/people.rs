@@ -1,5 +1,5 @@
 //! Bounded nickname discovery for targeted invitations. Emails are never returned.
-use super::{db, throttle};
+use super::{persistence_db, throttle};
 use crate::{
     api_error::{Kind, RemoteUser, RequestId, V3Error},
     AppState,
@@ -10,7 +10,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,8 +36,12 @@ pub async fn search(
             .replace('%', "\\%")
             .replace('_', "\\_")
     );
-    let rows = sqlx::query("SELECT * FROM (SELECT id,left(split_part(email,'@',1),128) AS nickname, count(*) OVER (PARTITION BY lower(split_part(email,'@',1))) > 1 AS ambiguous FROM \"user\" WHERE lower(split_part(email,'@',1)) LIKE $1) candidates WHERE id<>$2 ORDER BY lower(nickname),id LIMIT 10")
-        .bind(pattern).bind(&user.user.id).fetch_all(&state.pool).await.map_err(db(&rid))?;
-    let items: Vec<Value> = rows.into_iter().map(|row| json!({"id":row.get::<String,_>("id"),"nickname":row.get::<String,_>("nickname"),"ambiguous":row.get::<bool,_>("ambiguous")})).collect();
+    let rows = cloud_persistence::search_remote_people(&state.pool, &pattern, &user.user.id)
+        .await
+        .map_err(persistence_db(&rid))?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| json!({"id":row.id,"nickname":row.nickname,"ambiguous":row.ambiguous}))
+        .collect();
     Ok(Json(json!({"items":items})))
 }
