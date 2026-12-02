@@ -9,9 +9,10 @@ use serde_json::Value;
 use sqlx::{Row, SqlitePool};
 
 use crate::legacy_sync::{
-    allowed_collection, complete_feed_page, valid_collection_key, valid_record,
-    LegacyObservedRecord, LegacySyncChangesPage, LegacySyncMutation, LegacySyncPrecondition,
-    LegacySyncRepository, LegacySyncSnapshot, LegacySyncStoreError, MAX_CHANGES, MAX_RECORDS,
+    allowed_collection, automation_library_downgrade, complete_feed_page, valid_collection_key,
+    valid_record, LegacyObservedRecord, LegacySyncChangesPage, LegacySyncMutation,
+    LegacySyncPrecondition, LegacySyncRepository, LegacySyncSnapshot, LegacySyncStoreError,
+    MAX_CHANGES, MAX_RECORDS,
 };
 
 fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, LegacySyncStoreError> {
@@ -247,6 +248,9 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
                     .is_some_and(|record| record.revision == revision) => {}
             _ => return Err(LegacySyncStoreError::Conflict),
         }
+        if automation_library_downgrade(&collection, &key, existing.as_ref(), value.as_ref()) {
+            return Err(LegacySyncStoreError::Conflict);
+        }
         if existing.is_none() {
             let count: i64 = db(sqlx::query_scalar(
                 "SELECT count(*) FROM cloud_sync_records WHERE user_id=?",
@@ -352,6 +356,66 @@ mod tests {
         let snapshot = repo.export_snapshot("user").await.unwrap();
         assert_eq!(snapshot.cursor, 1);
         assert_eq!(snapshot.records.len(), 1);
+    }
+
+    fn library_v2() -> Value {
+        json!({
+            "schemaVersion": 2,
+            "origin": "ui",
+            "revision": "1",
+            "snapshot": {
+                "format": "automation-library-sync/v2",
+                "hostId": "host",
+                "hostInstanceId": "instance",
+                "revision": "1",
+                "manifest": {"activeProfile":"default","profiles":[],"templates":[]},
+                "profiles": {"default":{"actions":[],"events":[]}},
+                "templates": []
+            }
+        })
+    }
+
+    fn library_v1() -> Value {
+        json!({
+            "schemaVersion": 1,
+            "origin": "agent",
+            "revision": "1",
+            "snapshot": {"catalog":{"packs":[],"activeId":"default","templates":[]},"definitions":{"actions":[],"events":[]}}
+        })
+    }
+
+    #[tokio::test]
+    async fn sqlite_legacy_sync_rejects_v1_overwrite_of_v2_library() {
+        let repo = repository().await;
+        repo.mutate(
+            "user",
+            "automation-profiles".into(),
+            "library".into(),
+            Some(library_v2()),
+            LegacySyncPrecondition::Create,
+        )
+        .await
+        .unwrap();
+        let downgrade = repo
+            .mutate(
+                "user",
+                "automation-profiles".into(),
+                "library".into(),
+                Some(library_v1()),
+                LegacySyncPrecondition::Revision(1),
+            )
+            .await;
+        assert!(matches!(downgrade, Err(LegacySyncStoreError::Conflict)));
+        let update = repo
+            .mutate(
+                "user",
+                "automation-profiles".into(),
+                "library".into(),
+                Some(library_v2()),
+                LegacySyncPrecondition::Revision(1),
+            )
+            .await;
+        assert!(matches!(update, Ok(LegacySyncMutation::Updated(_))));
     }
 
     #[tokio::test]

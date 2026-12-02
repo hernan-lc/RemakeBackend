@@ -8,6 +8,7 @@ use cloud_contracts::WorkspaceRecord as Record;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 pub const PLUGIN_SELECTIONS: &str = "plugin-selections";
@@ -64,6 +65,227 @@ fn serialized_len(value: &Value) -> usize {
     serde_json::to_string(value).map_or(usize::MAX, |s| s.len())
 }
 
+fn object_has_only_keys(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
+}
+
+fn required_text<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+    max_chars: usize,
+) -> Option<&'a str> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.chars().count() <= max_chars)
+}
+
+fn valid_automation_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 64
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
+}
+
+fn valid_v2_migration(value: Option<&Value>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    if !object_has_only_keys(
+        value,
+        &[
+            "fromSchemaVersion",
+            "sourceRevision",
+            "sourceToken",
+            "migratedByHostId",
+        ],
+    ) {
+        return false;
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("fromSchemaVersion").and_then(Value::as_u64) == Some(1)
+        && ["sourceRevision", "sourceToken", "migratedByHostId"]
+            .iter()
+            .all(|key| object.get(*key).is_some_and(Value::is_string))
+}
+
+/// Structural validation for the profile-scoped v2 automation-library snapshot.
+/// The backend does not interpret automation actions, but it does enforce the
+/// ownership invariant that makes the format safe to replicate: a record id may
+/// appear in exactly one profile section, sections and manifest metadata must
+/// correspond exactly, and template ids in the manifest must match the template
+/// documents.
+fn valid_automation_library_v2_snapshot(snapshot: &Value) -> bool {
+    if !object_has_only_keys(
+        snapshot,
+        &[
+            "format",
+            "hostId",
+            "hostInstanceId",
+            "revision",
+            "manifest",
+            "profiles",
+            "templates",
+            "migration",
+        ],
+    ) {
+        return false;
+    }
+    let Some(root) = snapshot.as_object() else {
+        return false;
+    };
+    if root.get("format").and_then(Value::as_str) != Some("automation-library-sync/v2") {
+        return false;
+    }
+    for key in ["hostId", "hostInstanceId", "revision"] {
+        if required_text(root, key, 128).is_none() {
+            return false;
+        }
+    }
+    if !valid_v2_migration(root.get("migration")) {
+        return false;
+    }
+    let Some(manifest_value) = root.get("manifest") else {
+        return false;
+    };
+    if !object_has_only_keys(manifest_value, &["activeProfile", "profiles", "templates"]) {
+        return false;
+    }
+    let Some(manifest) = manifest_value.as_object() else {
+        return false;
+    };
+    let Some(active) = required_text(manifest, "activeProfile", 64) else {
+        return false;
+    };
+    if !valid_automation_profile_id(active) {
+        return false;
+    }
+    let Some(metadata) = manifest.get("profiles").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(manifest_templates) = manifest.get("templates").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(sections) = root.get("profiles").and_then(Value::as_object) else {
+        return false;
+    };
+    if !sections.contains_key("default") {
+        return false;
+    }
+
+    let mut metadata_ids = BTreeSet::new();
+    for item in metadata {
+        if !object_has_only_keys(item, &["id", "name", "description"]) {
+            return false;
+        }
+        let Some(item) = item.as_object() else {
+            return false;
+        };
+        let Some(id) = required_text(item, "id", 64) else {
+            return false;
+        };
+        if id == "default"
+            || !valid_automation_profile_id(id)
+            || !metadata_ids.insert(id.to_owned())
+        {
+            return false;
+        }
+        if required_text(item, "name", 256).is_none()
+            || !item.get("description").is_some_and(Value::is_string)
+        {
+            return false;
+        }
+    }
+    if sections.keys().any(|id| {
+        !valid_automation_profile_id(id) || (id != "default" && !metadata_ids.contains(id))
+    }) || metadata_ids.iter().any(|id| !sections.contains_key(id))
+    {
+        return false;
+    }
+    if active != "default" && !metadata_ids.contains(active) {
+        return false;
+    }
+
+    let mut seen_records = BTreeSet::new();
+    for (profile_id, section_value) in sections {
+        let _ = profile_id;
+        if !object_has_only_keys(section_value, &["actions", "events"]) {
+            return false;
+        }
+        let Some(section) = section_value.as_object() else {
+            return false;
+        };
+        for (list, prefix) in [("actions", "action"), ("events", "event")] {
+            let Some(records) = section.get(list).and_then(Value::as_array) else {
+                return false;
+            };
+            for record in records {
+                let Some(id) = record.get("id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if id.is_empty()
+                    || id.chars().count() > 128
+                    || id.trim() != id
+                    || id.contains('*')
+                    || id.chars().any(char::is_control)
+                    || !seen_records.insert(format!("{prefix}:{id}"))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let Some(templates) = root.get("templates").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut template_ids = BTreeSet::new();
+    for template in templates {
+        let Some(id) = template.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        if id.is_empty() || !template_ids.insert(id.to_owned()) {
+            return false;
+        }
+    }
+    let mut manifest_template_ids = BTreeSet::new();
+    for id in manifest_templates {
+        let Some(id) = id.as_str() else {
+            return false;
+        };
+        if !manifest_template_ids.insert(id.to_owned()) {
+            return false;
+        }
+    }
+    template_ids == manifest_template_ids
+}
+
+/// An existing schema-v2 library must not be overwritten by the legacy global
+/// v1 shape. Old clients may still read and reject v2, but they cannot silently
+/// destroy explicit profile ownership with a stale compare-and-set write.
+pub(crate) fn automation_library_downgrade(
+    collection: &str,
+    key: &str,
+    existing: Option<&Record>,
+    value: Option<&Value>,
+) -> bool {
+    collection == AUTOMATION_PROFILES
+        && key == "library"
+        && existing
+            .and_then(|record| record.value.as_ref())
+            .and_then(|value| value.get("schemaVersion"))
+            .and_then(Value::as_u64)
+            == Some(2)
+        && value
+            .and_then(|value| value.get("schemaVersion"))
+            .and_then(Value::as_u64)
+            == Some(1)
+}
+
 fn valid_automation_profiles_value(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
@@ -74,7 +296,8 @@ fn valid_automation_profiles_value(value: &Value) -> bool {
     {
         return false;
     }
-    if !matches!(object.get("schemaVersion"), Some(Value::Number(n)) if n.as_u64() == Some(1)) {
+    let schema_version = object.get("schemaVersion").and_then(Value::as_u64);
+    if !matches!(schema_version, Some(1 | 2)) {
         return false;
     }
     if !object
@@ -91,7 +314,16 @@ fn valid_automation_profiles_value(value: &Value) -> bool {
     {
         return false;
     }
-    if !object.get("snapshot").is_some_and(Value::is_object) {
+    let Some(snapshot) = object
+        .get("snapshot")
+        .filter(|snapshot| snapshot.is_object())
+    else {
+        return false;
+    };
+    if schema_version == Some(1) && snapshot.get("format").is_some() {
+        return false;
+    }
+    if schema_version == Some(2) && !valid_automation_library_v2_snapshot(snapshot) {
         return false;
     }
     if object
@@ -439,6 +671,9 @@ impl LegacySyncRepository for SqlxLegacySyncRepository {
                     .as_ref()
                     .is_some_and(|record| record.revision == revision) => {}
             _ => return Err(LegacySyncStoreError::Conflict),
+        }
+        if automation_library_downgrade(&collection, &key, existing.as_ref(), value.as_ref()) {
+            return Err(LegacySyncStoreError::Conflict);
         }
         if existing.is_none() {
             let count: i64 = db(sqlx::query_scalar(

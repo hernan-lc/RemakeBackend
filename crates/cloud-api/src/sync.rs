@@ -449,6 +449,30 @@ mod tests {
         })
     }
 
+    fn library_v2_value() -> Value {
+        serde_json::json!({
+            "schemaVersion": 2,
+            "origin": "ui",
+            "revision": "rev-2",
+            "snapshot": {
+                "format": "automation-library-sync/v2",
+                "hostId": "host",
+                "hostInstanceId": "instance",
+                "revision": "2",
+                "manifest": {
+                    "activeProfile": "stage",
+                    "profiles": [{"id":"stage","name":"Stage","description":""}],
+                    "templates": []
+                },
+                "profiles": {
+                    "default": {"actions": [], "events": []},
+                    "stage": {"actions": [], "events": [{"id":"event-a","name":"A"}]}
+                },
+                "templates": []
+            }
+        })
+    }
+
     #[test]
     fn rejects_credentials_and_unreviewed_fields() {
         let good = plugin_value();
@@ -480,6 +504,34 @@ mod tests {
         let mut no_updated = value.clone();
         no_updated.as_object_mut().unwrap().remove("updatedAt");
         assert!(validate(AUTOMATION_PROFILES, "library", &no_updated));
+    }
+
+    #[test]
+    fn automation_profiles_accepts_valid_v2_library_record() {
+        assert!(validate(
+            AUTOMATION_PROFILES,
+            "library",
+            &library_v2_value()
+        ));
+    }
+
+    #[test]
+    fn automation_profiles_rejects_v2_duplicate_record_ownership() {
+        let mut value = library_v2_value();
+        value["snapshot"]["profiles"]["default"]["events"] =
+            serde_json::json!([{"id":"event-a","name":"copy"}]);
+        assert!(!validate(AUTOMATION_PROFILES, "library", &value));
+    }
+
+    #[test]
+    fn automation_profiles_rejects_mismatched_schema_and_snapshot_format() {
+        let mut v1_with_v2 = library_v2_value();
+        v1_with_v2["schemaVersion"] = serde_json::json!(1);
+        assert!(!validate(AUTOMATION_PROFILES, "library", &v1_with_v2));
+
+        let mut v2_with_v1 = library_value();
+        v2_with_v1["schemaVersion"] = serde_json::json!(2);
+        assert!(!validate(AUTOMATION_PROFILES, "library", &v2_with_v1));
     }
 
     #[test]
