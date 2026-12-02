@@ -32,6 +32,19 @@ pub async fn roles(pool: &PgPool, user: &str) -> Result<Vec<String>, StatusCode>
         .map_err(admin_store_status)
 }
 
+pub async fn roles_state(state: &AppState, user: &str) -> Result<Vec<String>, StatusCode> {
+    if let Some(pool) = &state.sqlite_pool {
+        return sqlx::query_scalar(
+            "SELECT role FROM cloud_account_roles WHERE user_id=? ORDER BY role",
+        )
+        .bind(user)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    roles(&state.pool, user).await
+}
+
 pub async fn approve(
     AuthUser(principal): AuthUser,
     State(state): State<AppState>,
@@ -46,14 +59,14 @@ pub async fn approve(
 }
 
 /// Explicit operator command. The operator label is recorded as a claim, not an authenticated identity.
-pub async fn change_role(
-    pool: &PgPool,
+pub async fn change_role_with_repository(
+    repository: &dyn AdminRepository,
     grant: bool,
     user: &str,
     role: &str,
     operator: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    SqlxAdminRepository::new(pool.clone())
+    repository
         .change_role(grant, user, role, operator)
         .await
         .map_err(|error| -> Box<dyn std::error::Error> {
@@ -64,6 +77,23 @@ pub async fn change_role(
                 other => other.to_string().into(),
             }
         })
+}
+
+pub async fn change_role(
+    pool: &PgPool,
+    grant: bool,
+    user: &str,
+    role: &str,
+    operator: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    change_role_with_repository(
+        &SqlxAdminRepository::new(pool.clone()),
+        grant,
+        user,
+        role,
+        operator,
+    )
+    .await
 }
 
 /// Contract version for the read-only admin DTOs below. Bump when a response

@@ -136,26 +136,28 @@ async fn forward(
     )
     .await
     .map_err(|_| "rateLimited")?;
-    let mut tx = state.pool.begin().await.map_err(|_| "temporaryFailure")?;
+    let mut tx = RelayTx::begin(state)
+        .await
+        .map_err(|_| "temporaryFailure")?;
     // Lock the session while counting offers. Permission writers are ordered
     // against this check; a cached socket ticket alone is insufficient.
     let (resource_kind, resource) = match actor.role {
         Role::Host => ("host", actor.host),
         Role::Controller => ("session", input.session_id),
     };
-    let row = cloud_persistence::remote_rtc::rtc_signal_context(
-        &mut tx,
-        input.session_id,
-        actor.host,
-        input.host_device_id,
-        resource_kind,
-        resource,
-        state.remote.node(),
-        fencing,
-    )
-    .await
-    .map_err(|_| "temporaryFailure")?
-    .ok_or("revoked")?;
+    let row = tx
+        .rtc_signal_context(
+            input.session_id,
+            actor.host,
+            input.host_device_id,
+            resource_kind,
+            resource,
+            state.remote.node(),
+            fencing,
+        )
+        .await
+        .map_err(|_| "temporaryFailure")?
+        .ok_or("revoked")?;
     let device: Uuid = row.device_id;
     let revision: i64 = row.revision;
     if matches!(actor.role, Role::Controller)
@@ -163,13 +165,10 @@ async fn forward(
     {
         return Err("revoked");
     }
-    let online = cloud_persistence::remote_rtc::rtc_host_lease_online(
-        &mut tx,
-        actor.host,
-        input.host_device_id,
-    )
-    .await
-    .map_err(|_| "temporaryFailure")?;
+    let online = tx
+        .rtc_host_lease_online(actor.host, input.host_device_id)
+        .await
+        .map_err(|_| "temporaryFailure")?;
     if !online {
         return Err("peerOffline");
     }
@@ -193,18 +192,18 @@ async fn forward(
     }
 
     let expires_at = if offer {
-        match cloud_persistence::remote_rtc::insert_rtc_offer(
-            &mut tx,
-            input.negotiation_id,
-            input.session_id,
-            input.host_device_id,
-            &controller_endpoint,
-            &host_endpoint,
-            revision,
-            4,
-        )
-        .await
-        .map_err(|_| "temporaryFailure")?
+        match tx
+            .insert_rtc_offer(
+                input.negotiation_id,
+                input.session_id,
+                input.host_device_id,
+                &controller_endpoint,
+                &host_endpoint,
+                revision,
+                4,
+            )
+            .await
+            .map_err(|_| "temporaryFailure")?
         {
             cloud_persistence::remote_rtc::RtcOfferInsert::Inserted(expires) => expires,
             cloud_persistence::remote_rtc::RtcOfferInsert::Busy => return Err("busy"),
@@ -216,8 +215,7 @@ async fn forward(
             Role::Host if answer => cloud_persistence::remote_rtc::RtcSignalActor::HostAnswer,
             Role::Host => cloud_persistence::remote_rtc::RtcSignalActor::HostContinuation,
         };
-        cloud_persistence::remote_rtc::advance_rtc_negotiation(
-            &mut tx,
+        tx.advance_rtc_negotiation(
             persistence_actor,
             input.negotiation_id,
             input.session_id,

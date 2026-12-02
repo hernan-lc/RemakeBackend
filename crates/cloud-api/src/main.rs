@@ -62,7 +62,7 @@ use axum::{
 use better_auth::{
     axum_integration::{auth_routes, AuthUser, NativeAuthUser},
     context::AuthContext,
-    database::{SqlxDbAdapter, SqlxSecondaryStorage},
+    database::{SqliteDbAdapter, SqliteSecondaryStorage, SqlxDbAdapter, SqlxSecondaryStorage},
     http_oauth::HttpOAuthProvider,
     router::AuthRouter,
     JwksRefreshPolicy,
@@ -85,8 +85,8 @@ use cloud_persistence::{
     SqlxUploadRepository, SqlxWorkspaceRepository, StepUpRepository,
     TemporaryLogApprovalRepository, UploadRepository, WorkspaceRepository,
 };
-use config::Config;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use config::{Config, DatabaseBackend};
+use sqlx::{postgres::PgPoolOptions, sqlite::SqlitePool, PgPool};
 use std::{error::Error, sync::Arc};
 
 #[derive(Clone)]
@@ -94,6 +94,7 @@ struct AppState {
     peer: remote::peers::PeerConfig,
     auth: AuthContext,
     pool: PgPool,
+    sqlite_pool: Option<SqlitePool>,
     object_storage: Option<cloud_storage::QuarantineStore>,
     /// OAuth material for the step-up flow. `None` when Google sign-in is not
     /// configured; password step-up still works, Google step-up answers 503.
@@ -125,6 +126,93 @@ struct AppState {
     account_store: Arc<dyn AccountRepository>,
     registry: Arc<dyn RegistryRepository>,
     temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
+}
+
+struct BackendRepositories {
+    publishers: Arc<dyn PublisherRepository>,
+    plans: Arc<dyn PlanRepository>,
+    integrations: Arc<dyn IntegrationRepository>,
+    admin: Arc<dyn AdminRepository>,
+    uploads: Arc<dyn UploadRepository>,
+    releases: Arc<dyn ReleaseRepository>,
+    publisher_keys: Arc<dyn PublisherKeyRepository>,
+    moderation: Arc<dyn ModerationRepository>,
+    catalog: Arc<dyn CatalogRepository>,
+    step_up_store: Arc<dyn StepUpRepository>,
+    library: Arc<dyn LibraryRepository>,
+    assets: Arc<dyn AssetRepository>,
+    packages: Arc<dyn PackageRepository>,
+    overlays: Arc<dyn OverlayRepository>,
+    workspace_store: Arc<dyn WorkspaceRepository>,
+    legacy_sync_store: Arc<dyn LegacySyncRepository>,
+    backups: Arc<dyn BackupRepository>,
+    catalog_pages: Arc<dyn CatalogPageRepository>,
+    catalog_v3: Arc<dyn CatalogV3Repository>,
+    account_store: Arc<dyn AccountRepository>,
+    registry: Arc<dyn RegistryRepository>,
+    temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
+}
+
+fn postgres_repositories(pool: &PgPool) -> BackendRepositories {
+    BackendRepositories {
+        publishers: Arc::new(SqlxPublisherRepository::new(pool.clone())),
+        plans: Arc::new(SqlxPlanRepository::new(pool.clone())),
+        integrations: Arc::new(SqlxIntegrationRepository::new(pool.clone())),
+        admin: Arc::new(SqlxAdminRepository::new(pool.clone())),
+        uploads: Arc::new(SqlxUploadRepository::new(pool.clone())),
+        releases: Arc::new(SqlxReleaseRepository::new(pool.clone())),
+        publisher_keys: Arc::new(SqlxPublisherKeyRepository::new(pool.clone())),
+        moderation: Arc::new(SqlxModerationRepository::new(pool.clone())),
+        catalog: Arc::new(SqlxCatalogRepository::new(pool.clone())),
+        step_up_store: Arc::new(SqlxStepUpRepository::new(pool.clone())),
+        library: Arc::new(SqlxLibraryRepository::new(pool.clone())),
+        assets: Arc::new(SqlxAssetRepository::new(pool.clone())),
+        packages: Arc::new(SqlxPackageRepository::new(pool.clone())),
+        overlays: Arc::new(SqlxOverlayRepository::new(pool.clone())),
+        workspace_store: Arc::new(SqlxWorkspaceRepository::new(pool.clone())),
+        legacy_sync_store: Arc::new(SqlxLegacySyncRepository::new(pool.clone())),
+        backups: Arc::new(SqlxBackupRepository::new(pool.clone())),
+        catalog_pages: Arc::new(SqlxCatalogPageRepository::new(pool.clone())),
+        catalog_v3: Arc::new(SqlxCatalogV3Repository::new(pool.clone())),
+        account_store: Arc::new(SqlxAccountRepository::new(pool.clone())),
+        registry: Arc::new(SqlxRegistryRepository::new(pool.clone())),
+        temporary_log_approval_store: Arc::new(SqlxTemporaryLogApprovalRepository::new(
+            pool.clone(),
+        )),
+    }
+}
+
+/// Uses the implemented SQLite bounded contexts. The lazy PostgreSQL pool exists
+/// only to satisfy shared state construction; backend-aware routes must never
+/// reach it in SQLite mode.
+fn sqlite_repositories(
+    store: &cloud_persistence::SqliteLocalStore,
+    _unavailable_pool: &PgPool,
+) -> BackendRepositories {
+    BackendRepositories {
+        publishers: Arc::new(store.publishers()),
+        plans: Arc::new(store.plans()),
+        integrations: Arc::new(store.integrations()),
+        admin: Arc::new(store.admin()),
+        uploads: Arc::new(store.uploads()),
+        releases: Arc::new(store.releases()),
+        publisher_keys: Arc::new(store.publisher_keys()),
+        moderation: Arc::new(store.moderation()),
+        catalog: Arc::new(store.catalog()),
+        step_up_store: Arc::new(store.step_up()),
+        library: Arc::new(store.library()),
+        assets: Arc::new(store.assets()),
+        packages: Arc::new(store.packages()),
+        overlays: Arc::new(store.overlays()),
+        workspace_store: Arc::new(store.workspace()),
+        legacy_sync_store: Arc::new(store.legacy_sync()),
+        backups: Arc::new(store.backups()),
+        catalog_pages: Arc::new(store.catalog_pages()),
+        catalog_v3: Arc::new(store.catalog_v3()),
+        account_store: Arc::new(store.account()),
+        registry: Arc::new(store.registry()),
+        temporary_log_approval_store: Arc::new(store.temporary_log_approvals()),
+    }
 }
 
 fn proxy_auth_options(enabled: bool) -> better_auth_core::options::AdvancedOptions {
@@ -164,7 +252,7 @@ async fn me(
     AuthUser(principal): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let roles = admin::roles(&state.pool, &principal.user.id).await?;
+    let roles = admin::roles_state(&state, &principal.user.id).await?;
     Ok(Json(
         serde_json::json!({ "id": principal.user.id, "email": principal.user.email, "name": principal.user.name, "roles": roles }),
     ))
@@ -275,6 +363,33 @@ fn startup_mode(args: &[String]) -> &'static str {
     }
 }
 
+enum AuthDatabase {
+    Postgres {
+        adapter: Arc<SqlxDbAdapter>,
+        storage: Arc<SqlxSecondaryStorage>,
+    },
+    Sqlite {
+        adapter: Arc<SqliteDbAdapter>,
+        storage: Arc<SqliteSecondaryStorage>,
+    },
+}
+
+impl AuthDatabase {
+    fn adapter(&self) -> Arc<dyn better_auth_core::adapter::DbAdapter> {
+        match self {
+            Self::Postgres { adapter, .. } => adapter.clone(),
+            Self::Sqlite { adapter, .. } => adapter.clone(),
+        }
+    }
+
+    fn storage(&self) -> Arc<dyn better_auth_core::adapter::SecondaryStorage> {
+        match self {
+            Self::Postgres { storage, .. } => storage.clone(),
+            Self::Sqlite { storage, .. } => storage.clone(),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
@@ -334,9 +449,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => None,
     };
-    let adapter = Arc::new(SqlxDbAdapter::postgres(&config.database_url).await?);
-    let storage = Arc::new(SqlxSecondaryStorage::postgres(&config.database_url).await?);
-    tracing::info!("database connection established");
+    let auth_database = match config.database_backend {
+        DatabaseBackend::Postgres => AuthDatabase::Postgres {
+            adapter: Arc::new(SqlxDbAdapter::postgres(&config.database_url).await?),
+            storage: Arc::new(SqlxSecondaryStorage::postgres(&config.database_url).await?),
+        },
+        DatabaseBackend::Sqlite => {
+            let path = config::sqlite_database_path(&config.database_url)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            let adapter = Arc::new(SqliteDbAdapter::open(&path)?);
+            adapter.enable_wal()?;
+            let storage = Arc::new(SqliteSecondaryStorage::open(&path)?);
+            storage.enable_wal()?;
+            AuthDatabase::Sqlite { adapter, storage }
+        }
+    };
+    tracing::info!(backend = ?config.database_backend, "database connection established");
     let context = AuthContext::new(
         AuthOptions {
             secret: config.auth_secret,
@@ -346,23 +474,45 @@ async fn main() -> Result<(), Box<dyn Error>> {
             advanced: proxy_auth_options(true),
             ..AuthOptions::default()
         },
-        adapter.clone(),
-        Some(storage.clone()),
+        auth_database.adapter(),
+        Some(auth_database.storage()),
         // Username sign-in: set a username after email sign-up, then sign in
         // with it. Google OAuth stays last and remains unconfigured here.
         vec![Arc::new(better_auth::UsernamePlugin)],
     )?;
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // SQLite is embedded and single-writer, so the server owns its local schema
+    // and applies it at startup. PostgreSQL remains explicitly migrated through
+    // the `migrate` command because it can be shared by several writers.
+    let sqlite_store = if config.database_backend == DatabaseBackend::Sqlite {
+        let AuthDatabase::Sqlite { adapter, storage } = &auth_database else {
+            unreachable!("backend and auth adapter construction are matched")
+        };
+        adapter.apply_migrations(&context.migration_plan()).await?;
+        storage.migrate()?;
+        Some(cloud_persistence::connect_local(&config.database_url).await?)
+    } else {
+        None
+    };
     if args == ["migrate"] {
-        adapter
-            .apply_migrations(&context.migration_plan(), SqlDialect::Postgres)
-            .await?;
-        storage.migrate().await?;
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&config.database_url)
-            .await?;
-        readiness::MIGRATOR.run(&pool).await?;
+        match (&auth_database, config.database_backend) {
+            (AuthDatabase::Postgres { adapter, storage }, DatabaseBackend::Postgres) => {
+                adapter
+                    .apply_migrations(&context.migration_plan(), SqlDialect::Postgres)
+                    .await?;
+                storage.migrate().await?;
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&config.database_url)
+                    .await?;
+                readiness::MIGRATOR.run(&pool).await?;
+            }
+            (AuthDatabase::Sqlite { .. }, DatabaseBackend::Sqlite) => {
+                // Already applied above; connect_local also ran the versioned
+                // bounded-context migration ledger.
+            }
+            _ => unreachable!("backend and auth adapter construction are matched"),
+        }
         // One-shot completion: the process exits 0 here and never binds the HTTP listener.
         tracing::info!("migrations applied; exiting without starting the HTTP server");
         return Ok(());
@@ -377,29 +527,58 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }),
             _ => None,
         };
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&config.database_url)
-            .await?;
-        let page = library_digest_repair::audit(&pool, after, 100).await?;
+        let page = if config.database_backend == DatabaseBackend::Sqlite {
+            library_digest_repair::audit_sqlite(
+                sqlite_store
+                    .as_ref()
+                    .expect("sqlite startup migrations create the local store")
+                    .pool(),
+                after,
+                100,
+            )
+            .await?
+        } else {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&config.database_url)
+                .await?;
+            library_digest_repair::audit(&pool, after, 100).await?
+        };
         println!("{}", serde_json::to_string_pretty(&page)?);
         return Ok(());
     }
     if let [command, document, revision, old, normalized, operator] = args.as_slice() {
         if command == "repair-library-digest" {
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(&config.database_url)
-                .await?;
-            let receipt = library_digest_repair::repair(
-                &pool,
-                uuid::Uuid::parse_str(document)?,
-                revision.parse()?,
-                old,
-                normalized,
-                operator,
-            )
-            .await?;
+            let document_id = uuid::Uuid::parse_str(document)?;
+            let revision = revision.parse()?;
+            let receipt = if config.database_backend == DatabaseBackend::Sqlite {
+                library_digest_repair::repair_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    document_id,
+                    revision,
+                    old,
+                    normalized,
+                    operator,
+                )
+                .await?
+            } else {
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&config.database_url)
+                    .await?;
+                library_digest_repair::repair(
+                    &pool,
+                    document_id,
+                    revision,
+                    old,
+                    normalized,
+                    operator,
+                )
+                .await?
+            };
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             return Ok(());
         }
@@ -411,10 +590,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .object_storage
                 .ok_or("object storage must be configured")?
                 .build()?;
-            let pool = PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&config.database_url)
-                .await?;
+            let pool = if config.database_backend == DatabaseBackend::Postgres {
+                Some(
+                    PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect(&config.database_url)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let root: tiktools_plugin_package::TrustedKey =
                 serde_json::from_slice(&snapshot_worker::read_file(
                     std::path::Path::new(&std::env::var("SNAPSHOT_ROOT_PIN_FILE")?),
@@ -435,17 +620,53 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let seed = std::path::PathBuf::from(std::env::var("SNAPSHOT_SEED_DIR")?);
             snapshot_trust::require_trust(&root, index.key_id.as_str())
                 .map_err(|refused| format!("snapshot trust refused: {refused}"))?;
-            snapshot_verify::verify(&pool, &store, &scanner, &seed, id, &root, &index).await?;
+            if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_verify::verify_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    &store,
+                    &scanner,
+                    &seed,
+                    id,
+                    &root,
+                    &index,
+                )
+                .await?;
+            } else {
+                snapshot_verify::verify(
+                    pool.as_ref().expect("postgres snapshot pool"),
+                    &store,
+                    &scanner,
+                    &seed,
+                    id,
+                    &root,
+                    &index,
+                )
+                .await?;
+            }
             tracing::info!(candidate_id=%id, "private candidate checks passed; not approved for deployment");
             return Ok(());
         }
         if command == "list-promotion-checks" {
             let id = uuid::Uuid::parse_str(candidate)?;
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(&config.database_url)
-                .await?;
-            let checks = snapshot_promotion::list_checks(&pool, id).await?;
+            let checks = if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_promotion::list_checks_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    id,
+                )
+                .await?
+            } else {
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&config.database_url)
+                    .await?;
+                snapshot_promotion::list_checks(&pool, id).await?
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&checks).map_err(|e| e.to_string())?
@@ -460,10 +681,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .object_storage
                 .ok_or("object storage must be configured")?
                 .build()?;
-            let pool = PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&config.database_url)
-                .await?;
+            let pool = if config.database_backend == DatabaseBackend::Postgres {
+                Some(
+                    PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect(&config.database_url)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let root: tiktools_plugin_package::TrustedKey =
                 serde_json::from_slice(&snapshot_worker::read_file(
                     std::path::Path::new(&std::env::var("SNAPSHOT_ROOT_PIN_FILE")?),
@@ -484,8 +711,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let seed = std::path::PathBuf::from(std::env::var("SNAPSHOT_SEED_DIR")?);
             snapshot_trust::require_trust(&root, index.key_id.as_str())
                 .map_err(|refused| format!("snapshot trust refused: {refused}"))?;
-            let outcome =
-                snapshot_verify::verify(&pool, &store, &scanner, &seed, id, &root, &index).await;
+            let sqlite_pool = sqlite_store.as_ref().map(|store| store.pool().clone());
+            let outcome = if let Some(sqlite_pool) = &sqlite_pool {
+                snapshot_verify::verify_sqlite(
+                    sqlite_pool,
+                    &store,
+                    &scanner,
+                    &seed,
+                    id,
+                    &root,
+                    &index,
+                )
+                .await
+            } else {
+                snapshot_verify::verify(
+                    pool.as_ref().expect("postgres snapshot pool"),
+                    &store,
+                    &scanner,
+                    &seed,
+                    id,
+                    &root,
+                    &index,
+                )
+                .await
+            };
             let (decision, reason) = match &outcome {
                 Ok(_) => (
                     "verified",
@@ -499,12 +748,46 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             let check = match &outcome {
                 Ok(inventory) => {
-                    snapshot_promotion::record_verified(&pool, id, inventory, operator, &reason)
+                    if let Some(sqlite_pool) = &sqlite_pool {
+                        snapshot_promotion::record_verified_sqlite(
+                            sqlite_pool,
+                            id,
+                            inventory,
+                            operator,
+                            &reason,
+                        )
                         .await?
+                    } else {
+                        snapshot_promotion::record_verified(
+                            pool.as_ref().expect("postgres snapshot pool"),
+                            id,
+                            inventory,
+                            operator,
+                            &reason,
+                        )
+                        .await?
+                    }
                 }
                 Err(_) => {
-                    snapshot_promotion::record_decision(&pool, id, decision, operator, &reason)
+                    if let Some(sqlite_pool) = &sqlite_pool {
+                        snapshot_promotion::record_decision_sqlite(
+                            sqlite_pool,
+                            id,
+                            decision,
+                            operator,
+                            &reason,
+                        )
                         .await?
+                    } else {
+                        snapshot_promotion::record_decision(
+                            pool.as_ref().expect("postgres snapshot pool"),
+                            id,
+                            decision,
+                            operator,
+                            &reason,
+                        )
+                        .await?
+                    }
                 }
             };
             tracing::info!(candidate_id=%id, check_id=%check, decision, "promotion readiness recorded; not deployed");
@@ -521,12 +804,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             _ => None,
         };
         if let Some(kind) = kind {
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(&config.database_url)
-                .await?;
-            let changed =
-                recovery::retry(&pool, kind, uuid::Uuid::parse_str(job)?, operator).await?;
+            let changed = if config.database_backend == DatabaseBackend::Sqlite {
+                let store = sqlite_store
+                    .as_ref()
+                    .expect("sqlite startup migrations create the local store");
+                recovery::retry_with_repository(
+                    &store.workers(),
+                    kind,
+                    uuid::Uuid::parse_str(job)?,
+                    operator,
+                )
+                .await?
+            } else {
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&config.database_url)
+                    .await?;
+                recovery::retry(&pool, kind, uuid::Uuid::parse_str(job)?, operator).await?
+            };
             if !changed {
                 return Err("job is not an eligible transient failure".into());
             }
@@ -535,11 +830,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     if args == ["list-generations"] {
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&config.database_url)
-            .await?;
-        let generations = snapshot_publish::list(&pool).await?;
+        let generations = if config.database_backend == DatabaseBackend::Sqlite {
+            snapshot_publish::list_sqlite(
+                sqlite_store
+                    .as_ref()
+                    .expect("sqlite startup migrations create the local store")
+                    .pool(),
+            )
+            .await?
+        } else {
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&config.database_url)
+                .await?;
+            snapshot_publish::list(&pool).await?
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&generations).map_err(|e| e.to_string())?
@@ -553,18 +858,46 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .object_storage
                 .ok_or("object storage must be configured")?;
             let store = storage_config.build()?;
-            let pool = PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&config.database_url)
-                .await?;
+            let pool = if config.database_backend == DatabaseBackend::Postgres {
+                Some(
+                    PgPoolOptions::new()
+                        .max_connections(5)
+                        .connect(&config.database_url)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let scanner = scanner::ClamAv::new(
                 config
                     .clamav_addr
                     .ok_or("CLAMAV_ADDR must be configured for publication")?,
             );
             let inputs = snapshot_worker::inputs_from_env()?;
-            let published =
-                snapshot_publish::publish(&pool, &store, &scanner, &inputs, id, operator).await?;
+            let published = if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_publish::publish_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    &store,
+                    &scanner,
+                    &inputs,
+                    id,
+                    operator,
+                )
+                .await?
+            } else {
+                snapshot_publish::publish(
+                    pool.as_ref().expect("postgres snapshot pool"),
+                    &store,
+                    &scanner,
+                    &inputs,
+                    id,
+                    operator,
+                )
+                .await?
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -584,10 +917,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let generation: i64 = candidate
                 .parse()
                 .map_err(|_| "generation must be a positive integer")?;
-            let pool = PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&config.database_url)
-                .await?;
+            let pool = if config.database_backend == DatabaseBackend::Postgres {
+                Some(
+                    PgPoolOptions::new()
+                        .max_connections(5)
+                        .connect(&config.database_url)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let storage_config = config
                 .object_storage
                 .ok_or("object storage must be configured")?;
@@ -601,10 +940,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let index_pub = inputs.index.public_key();
             let seed = inputs.seed.clone();
             let root = inputs.root.clone();
-            let rolled = snapshot_publish::rollback(
-                &pool, &store, &scanner, &seed, &root, &index_pub, generation, operator,
-            )
-            .await?;
+            let rolled = if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_publish::rollback_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    &store,
+                    &scanner,
+                    &seed,
+                    &root,
+                    &index_pub,
+                    generation,
+                    operator,
+                )
+                .await?
+            } else {
+                snapshot_publish::rollback(
+                    pool.as_ref().expect("postgres snapshot pool"),
+                    &store,
+                    &scanner,
+                    &seed,
+                    &root,
+                    &index_pub,
+                    generation,
+                    operator,
+                )
+                .await?
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -627,15 +990,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let limit: i64 = limit
                 .parse()
                 .map_err(|_| "gc limit must be an integer between 1 and 1000")?;
-            let pool = PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&config.database_url)
-                .await?;
+            let pool = if config.database_backend == DatabaseBackend::Postgres {
+                Some(
+                    PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect(&config.database_url)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let storage_config = config
                 .object_storage
                 .ok_or("object storage must be configured")?;
             let store = storage_config.build()?;
-            let report = snapshot_publish::gc(&pool, &store, limit, operator).await?;
+            let report = if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_publish::gc_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    &store,
+                    limit,
+                    operator,
+                )
+                .await?
+            } else {
+                snapshot_publish::gc(
+                    pool.as_ref().expect("postgres snapshot pool"),
+                    &store,
+                    limit,
+                    operator,
+                )
+                .await?
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -657,23 +1045,50 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .object_storage
                 .ok_or("object storage must be configured")?;
             let store = storage_config.build()?;
-            let pool = PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&config.database_url)
+            if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_export::export_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    &store,
+                    id,
+                    std::path::Path::new(destination),
+                )
                 .await?;
-            snapshot_export::export(&pool, &store, id, std::path::Path::new(destination)).await?;
+            } else {
+                let pool = PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&config.database_url)
+                    .await?;
+                snapshot_export::export(&pool, &store, id, std::path::Path::new(destination))
+                    .await?;
+            }
             tracing::info!(candidate_id=%id,"private snapshot candidate exported");
             return Ok(());
         }
     }
     if let [command, user, role, operator] = args.as_slice() {
         if command == "grant-role" || command == "revoke-role" {
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect(&config.database_url)
-                .await?;
-            let changed =
-                admin::change_role(&pool, command == "grant-role", user, role, operator).await?;
+            let changed = if config.database_backend == DatabaseBackend::Sqlite {
+                let store = sqlite_store
+                    .as_ref()
+                    .expect("sqlite startup migrations create the local store");
+                admin::change_role_with_repository(
+                    &store.admin(),
+                    command == "grant-role",
+                    user,
+                    role,
+                    operator,
+                )
+                .await?
+            } else {
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&config.database_url)
+                    .await?;
+                admin::change_role(&pool, command == "grant-role", user, role, operator).await?
+            };
             tracing::info!(changed, "role command completed");
             return Ok(());
         }
@@ -687,10 +1102,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .object_storage
             .ok_or("object storage must be configured")?;
         let store = storage_config.build()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&config.database_url)
-            .await?;
+        let pool = if config.database_backend == DatabaseBackend::Postgres {
+            Some(
+                PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&config.database_url)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let worker_repository: Arc<dyn cloud_persistence::WorkerRepository> =
+            if config.database_backend == DatabaseBackend::Sqlite {
+                Arc::new(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .workers(),
+                )
+            } else {
+                Arc::new(cloud_persistence::SqlxWorkerRepository::new(
+                    pool.as_ref().expect("postgres worker pool").clone(),
+                ))
+            };
         let scanner = scanner::ClamAv::new(
             config
                 .clamav_addr
@@ -698,15 +1132,35 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
         if args == ["run-workers"] {
             tracing::info!("processing verification and publication preparation queues");
-            return worker_daemon::run(&pool, &store, &scanner).await;
+            return worker_daemon::run(worker_repository.as_ref(), &store, &scanner).await;
         }
         let worked = if args == ["verify-once"] {
-            worker::once(&pool, &store, &scanner).await?
+            worker::once_with_repository(worker_repository.as_ref(), &store, &scanner).await?
         } else if args == ["prepare-publication-once"] {
-            publication_worker::once(&pool, &store, &scanner).await?
+            publication_worker::once_with_repository(worker_repository.as_ref(), &store, &scanner)
+                .await?
         } else {
             let inputs = snapshot_worker::inputs_from_env()?;
-            let candidate = snapshot_worker::build(&pool, &store, &scanner, inputs).await?;
+            let candidate = if config.database_backend == DatabaseBackend::Sqlite {
+                snapshot_worker::build_sqlite(
+                    sqlite_store
+                        .as_ref()
+                        .expect("sqlite startup migrations create the local store")
+                        .pool(),
+                    &store,
+                    &scanner,
+                    inputs,
+                )
+                .await?
+            } else {
+                snapshot_worker::build(
+                    pool.as_ref().expect("postgres snapshot pool"),
+                    &store,
+                    &scanner,
+                    inputs,
+                )
+                .await?
+            };
             if let Some(id) = candidate {
                 tracing::info!(candidate_id=%id,"private snapshot candidate staged");
             }
@@ -741,16 +1195,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotConnected, e))?,
         );
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&config.database_url)
-        .await?;
+    let (pool, sqlite_pool, repositories) = match config.database_backend {
+        DatabaseBackend::Postgres => {
+            let pool = PgPoolOptions::new()
+                .max_connections(5)
+                .connect(&config.database_url)
+                .await?;
+            let repositories = postgres_repositories(&pool);
+            (pool, None, repositories)
+        }
+        DatabaseBackend::Sqlite => {
+            let store = sqlite_store.expect("sqlite startup migrations create the local store");
+            // The lazy PostgreSQL pool only satisfies the shared state type.
+            // SQLite repositories own every reachable bounded context and it
+            // never opens a connection.
+            let unavailable_pool =
+                PgPool::connect_lazy("postgres://127.0.0.1/remake_sqlite_mode_unavailable")?;
+            let repositories = sqlite_repositories(&store, &unavailable_pool);
+            (unavailable_pool, Some(store.pool().clone()), repositories)
+        }
+    };
     let object_storage = config
         .object_storage
         .map(config::StorageConfig::build)
         .transpose()?;
     let hsts = config.origin.starts_with("https://");
-    let mut app = app_inner(
+    let mut app = app_inner_with_backend(
         context,
         pool,
         auth,
@@ -763,6 +1233,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             temporary_log_approvals: config.temporary_log_approvals,
             social_limit_enabled: true,
         },
+        config.database_backend,
+        sqlite_pool,
+        repositories,
     );
     if let Some(dist) = config.admin_dist_dir {
         app = admin_static::mount(app, &dist, hsts)?;
@@ -907,6 +1380,7 @@ fn v3_routes() -> Router<AppState> {
         .layer(axum::middleware::from_fn(api_error::request_id))
 }
 
+#[cfg(test)]
 fn app_inner(
     context: AuthContext,
     pool: PgPool,
@@ -914,9 +1388,44 @@ fn app_inner(
     object_storage: Option<cloud_storage::QuarantineStore>,
     flags: RouterFlags,
 ) -> Router {
+    let repositories = postgres_repositories(&pool);
+    app_inner_with_backend(
+        context,
+        pool,
+        auth,
+        object_storage,
+        flags,
+        DatabaseBackend::Postgres,
+        None,
+        repositories,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn app_inner_with_backend(
+    context: AuthContext,
+    pool: PgPool,
+    auth: AuthRouter,
+    object_storage: Option<cloud_storage::QuarantineStore>,
+    flags: RouterFlags,
+    database_backend: DatabaseBackend,
+    sqlite_pool: Option<SqlitePool>,
+    repositories: BackendRepositories,
+) -> Router {
     // One hub per app instance; the sweeper and the relay share it so expiries reach live controllers.
-    let remote_hub = std::sync::Arc::new(remote::relay::Hub::new(relay_node_id()));
-    remote::relay::spawn_background(pool.clone(), remote_hub.clone());
+    let remote_hub = std::sync::Arc::new(if database_backend == DatabaseBackend::Sqlite {
+        remote::relay::Hub::new_local(
+            relay_node_id(),
+            sqlite_pool.clone().expect("sqlite pool present"),
+        )
+    } else {
+        remote::relay::Hub::new(relay_node_id())
+    });
+    if let Some(sqlite_pool) = &sqlite_pool {
+        remote::relay::spawn_background_sqlite(sqlite_pool.clone(), remote_hub.clone());
+    } else {
+        remote::relay::spawn_background(pool.clone(), remote_hub.clone());
+    }
     let sync_credentials =
         sync_credentials::SyncCredentials::from_environment(|key| std::env::var(key).ok()).expect(
             "configure REMAKE_SYNC_SIGNING_KEY_FILE with a valid owner-only PKCS#8 DER key",
@@ -929,35 +1438,34 @@ fn app_inner(
         peer: flags.peer,
         auth: context,
         pool: pool.clone(),
+        sqlite_pool,
         object_storage,
         step_up_oauth: flags.step_up_oauth,
         temporary_log_approvals: flags.temporary_log_approvals,
         remote: remote_hub,
         sync_credentials,
-        publishers: Arc::new(SqlxPublisherRepository::new(pool.clone())),
-        plans: Arc::new(SqlxPlanRepository::new(pool.clone())),
-        integrations: Arc::new(SqlxIntegrationRepository::new(pool.clone())),
-        admin: Arc::new(SqlxAdminRepository::new(pool.clone())),
-        uploads: Arc::new(SqlxUploadRepository::new(pool.clone())),
-        releases: Arc::new(SqlxReleaseRepository::new(pool.clone())),
-        publisher_keys: Arc::new(SqlxPublisherKeyRepository::new(pool.clone())),
-        moderation: Arc::new(SqlxModerationRepository::new(pool.clone())),
-        catalog: Arc::new(SqlxCatalogRepository::new(pool.clone())),
-        step_up_store: Arc::new(SqlxStepUpRepository::new(pool.clone())),
-        library: Arc::new(SqlxLibraryRepository::new(pool.clone())),
-        assets: Arc::new(SqlxAssetRepository::new(pool.clone())),
-        packages: Arc::new(SqlxPackageRepository::new(pool.clone())),
-        overlays: Arc::new(SqlxOverlayRepository::new(pool.clone())),
-        workspace_store: Arc::new(SqlxWorkspaceRepository::new(pool.clone())),
-        legacy_sync_store: Arc::new(SqlxLegacySyncRepository::new(pool.clone())),
-        backups: Arc::new(SqlxBackupRepository::new(pool.clone())),
-        catalog_pages: Arc::new(SqlxCatalogPageRepository::new(pool.clone())),
-        catalog_v3: Arc::new(SqlxCatalogV3Repository::new(pool.clone())),
-        account_store: Arc::new(SqlxAccountRepository::new(pool.clone())),
-        registry: Arc::new(SqlxRegistryRepository::new(pool.clone())),
-        temporary_log_approval_store: Arc::new(SqlxTemporaryLogApprovalRepository::new(
-            pool.clone(),
-        )),
+        publishers: repositories.publishers,
+        plans: repositories.plans,
+        integrations: repositories.integrations,
+        admin: repositories.admin,
+        uploads: repositories.uploads,
+        releases: repositories.releases,
+        publisher_keys: repositories.publisher_keys,
+        moderation: repositories.moderation,
+        catalog: repositories.catalog,
+        step_up_store: repositories.step_up_store,
+        library: repositories.library,
+        assets: repositories.assets,
+        packages: repositories.packages,
+        overlays: repositories.overlays,
+        workspace_store: repositories.workspace_store,
+        legacy_sync_store: repositories.legacy_sync_store,
+        backups: repositories.backups,
+        catalog_pages: repositories.catalog_pages,
+        catalog_v3: repositories.catalog_v3,
+        account_store: repositories.account_store,
+        registry: repositories.registry,
+        temporary_log_approval_store: repositories.temporary_log_approval_store,
     };
     let router = Router::new()
         .route(
@@ -1459,6 +1967,8 @@ mod portal_tests;
 mod registry_tests;
 #[cfg(test)]
 mod schema_v2_recovery_tests;
+#[cfg(test)]
+mod sqlite_mode_tests;
 #[cfg(test)]
 mod step_up_tests;
 #[cfg(test)]

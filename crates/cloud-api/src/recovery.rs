@@ -11,7 +11,12 @@ pub enum Kind {
     Publication,
 }
 
-pub async fn retry(pool: &PgPool, kind: Kind, id: Uuid, operator: &str) -> Result<bool> {
+pub async fn retry_with_repository(
+    repository: &dyn WorkerRepository,
+    kind: Kind,
+    id: Uuid,
+    operator: &str,
+) -> Result<bool> {
     if operator.is_empty()
         || operator.len() > 80
         || !operator
@@ -20,9 +25,15 @@ pub async fn retry(pool: &PgPool, kind: Kind, id: Uuid, operator: &str) -> Resul
     {
         return Err("invalid operator label".into());
     }
-    let repository = SqlxWorkerRepository::new(pool.clone());
     Ok(match kind {
         Kind::Verification => repository.retry_verification(id, operator).await?,
         Kind::Publication => repository.retry_publication(id, operator).await?,
     })
+}
+
+/// PostgreSQL compatibility wrapper used by existing tests and operator commands.
+#[allow(dead_code)]
+pub async fn retry(pool: &PgPool, kind: Kind, id: Uuid, operator: &str) -> Result<bool> {
+    let repository = SqlxWorkerRepository::new(pool.clone());
+    retry_with_repository(&repository, kind, id, operator).await
 }

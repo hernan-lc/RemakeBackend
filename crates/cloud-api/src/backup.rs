@@ -88,8 +88,8 @@ async fn build_manifest(state: &AppState, owner: &str) -> Result<Value, StatusCo
     // These two bounded contexts keep their own consistent snapshot semantics.
     // The rest of the manifest parts above are read in one repeatable-read
     // transaction, preserving the pre-migration composition.
-    let workspace = workspace::snapshot(&state.pool, owner).await?;
-    let library = library::export(&state.pool, owner).await?;
+    let workspace = workspace::snapshot_state(&state, owner).await?;
+    let library = library::export_state(&state, owner).await?;
 
     let media: Vec<Value> = parts
         .media_rows
@@ -339,7 +339,7 @@ async fn apply_restore(
     {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let limits = crate::plans::limits_for(&state.pool, owner).await;
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), owner).await;
     if assets.len() as i64 > limits.max_assets
         || workspace_records.len() as i64 > limits.max_records
     {
@@ -497,7 +497,7 @@ pub async fn backup_create_named(
     if name.is_empty() || name.chars().count() > 120 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let limits = crate::plans::limits_for(&state.pool, &user.user.id).await;
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), &user.user.id).await;
     let manifest = match input.manifest.as_ref() {
         Some(uploaded) => {
             apply_restore(&state, &user.user.id, uploaded, RestoreMode::Replace, true).await?;

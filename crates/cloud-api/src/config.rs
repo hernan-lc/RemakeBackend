@@ -11,6 +11,12 @@ const RAILWAY_MARKERS: [&str; 3] = [
     "RAILWAY_SERVICE_ID",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseBackend {
+    Postgres,
+    Sqlite,
+}
+
 // Deliberately no Debug: this type contains credentials.
 pub struct Config {
     pub bind: SocketAddr,
@@ -19,6 +25,7 @@ pub struct Config {
     pub railway: bool,
     pub trusted_proxy_cidrs: Vec<IpNet>,
     pub database_url: String,
+    pub database_backend: DatabaseBackend,
     pub auth_secret: String,
     pub origin: String,
     pub google: Option<(String, String)>,
@@ -49,6 +56,28 @@ impl StorageConfig {
             } => cloud_storage::QuarantineStore::local(&root, &origin, secret.as_bytes()),
         }
     }
+}
+
+/// Filesystem path shared by the rusqlite auth adapter and the sqlx-backed
+/// local repositories. SQLx accepts SQLite URLs; rusqlite accepts plain paths.
+pub fn sqlite_database_path(database_url: &str) -> Result<String, String> {
+    if database_url == "sqlite::memory:" {
+        return Ok(":memory:".into());
+    }
+    let rest = database_url
+        .strip_prefix("sqlite://")
+        .or_else(|| database_url.strip_prefix("sqlite:"))
+        .ok_or_else(|| "invalid sqlite DATABASE_URL".to_owned())?;
+    if rest.trim().is_empty() || rest.contains('?') {
+        return Err(
+            "sqlite DATABASE_URL must be sqlite:/path/to/cloud.db or sqlite:///absolute/cloud.db"
+                .into(),
+        );
+    }
+    Ok(percent_encoding::percent_decode_str(rest)
+        .decode_utf8()
+        .map_err(|_| "sqlite DATABASE_URL path must be valid UTF-8".to_owned())?
+        .into_owned())
 }
 
 impl Config {
@@ -126,10 +155,22 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
         let database_url = required("DATABASE_URL")?;
-        let db = Url::parse(&database_url).map_err(|_| "invalid DATABASE_URL")?;
-        if !matches!(db.scheme(), "postgres" | "postgresql") || db.host().is_none() {
-            return Err("DATABASE_URL must be a PostgreSQL URL".into());
-        }
+        let database_backend = if database_url.starts_with("sqlite:") {
+            if database_url == "sqlite::memory:" {
+                return Err(
+                    "sqlite::memory: cannot be shared between the auth adapter and repositories; use a sqlite file URL"
+                        .into(),
+                );
+            }
+            sqlite_database_path(&database_url)?;
+            DatabaseBackend::Sqlite
+        } else {
+            let db = Url::parse(&database_url).map_err(|_| "invalid DATABASE_URL")?;
+            if !matches!(db.scheme(), "postgres" | "postgresql") || db.host().is_none() {
+                return Err("DATABASE_URL must be a PostgreSQL URL or a sqlite file URL".into());
+            }
+            DatabaseBackend::Postgres
+        };
         let auth_secret = required("AUTH_SECRET")?;
         if auth_secret.len() < 32 {
             return Err("AUTH_SECRET must be at least 32 bytes".into());
@@ -246,6 +287,7 @@ impl Config {
             railway,
             trusted_proxy_cidrs,
             database_url,
+            database_backend,
             auth_secret,
             origin: url.origin().ascii_serialization(),
             google,
@@ -337,6 +379,27 @@ mod tests {
         assert!(config(&[("TRUSTED_PROXY_CIDRS", "127.0.0.1/32,10.0.0.0/8")]).is_ok());
         assert!(config(&[("TRUSTED_PROXY_CIDRS", "not-a-cidr")]).is_err());
         assert!(config(&[("TRUSTED_PROXY_CIDRS", "0.0.0.0/0")]).is_err());
+    }
+
+    #[test]
+    fn sqlite_urls_select_the_embedded_backend() {
+        assert_eq!(
+            config(&[]).unwrap().database_backend,
+            DatabaseBackend::Postgres
+        );
+        let relative = config(&[("DATABASE_URL", "sqlite:cloud.db")]).unwrap();
+        assert_eq!(relative.database_backend, DatabaseBackend::Sqlite);
+        assert_eq!(
+            sqlite_database_path(&relative.database_url).unwrap(),
+            "cloud.db"
+        );
+        let absolute = config(&[("DATABASE_URL", "sqlite:///tmp/cloud.db")]).unwrap();
+        assert_eq!(
+            sqlite_database_path(&absolute.database_url).unwrap(),
+            "/tmp/cloud.db"
+        );
+        assert!(config(&[("DATABASE_URL", "sqlite::memory:")]).is_err());
+        assert!(config(&[("DATABASE_URL", "sqlite:cloud.db?mode=rwc")]).is_err());
     }
 
     #[test]

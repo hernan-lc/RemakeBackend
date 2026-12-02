@@ -1,10 +1,10 @@
 //! Supervised queue processing. Signing/promotion remains an explicit operator action.
 use crate::{publication_worker, scanner::ClamAv, worker};
+use cloud_persistence::WorkerRepository;
 use cloud_storage::QuarantineStore;
-use sqlx::PgPool;
 
 pub async fn run(
-    pool: &PgPool,
+    repository: &dyn WorkerRepository,
     store: &QuarantineStore,
     scanner: &ClamAv,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -14,8 +14,9 @@ pub async fn run(
         // Existing workers use fenced, expiring leases. If interrupted, a
         // subsequent worker safely reclaims the job after the lease expires.
         let cycle = async {
-            let verified = worker::once(pool, store, scanner).await?;
-            let prepared = publication_worker::once(pool, store, scanner).await?;
+            let verified = worker::once_with_repository(repository, store, scanner).await?;
+            let prepared =
+                publication_worker::once_with_repository(repository, store, scanner).await?;
             Ok::<bool, Box<dyn std::error::Error>>(verified || prepared)
         };
         let worked = tokio::select! {

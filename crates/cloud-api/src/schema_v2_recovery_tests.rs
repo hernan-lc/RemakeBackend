@@ -192,6 +192,7 @@ fn service_state(auth: &AuthContext, pool: &PgPool) -> AppState {
         peer: remote::peers::PeerConfig::default(),
         auth: auth.clone(),
         pool: pool.clone(),
+        sqlite_pool: None,
         object_storage: None,
         step_up_oauth: None,
         temporary_log_approvals: false,

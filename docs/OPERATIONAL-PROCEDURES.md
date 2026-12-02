@@ -15,10 +15,14 @@ evidence remains in [DATABASE-RECOVERY.md](DATABASE-RECOVERY.md),
 2. Stop the API, workers and direct writers before backup or restore. For the
    local object volume, the implemented commands enforce this with the volume
    lock, but operators must still stop direct database/filesystem writers.
-3. Never expose database credentials in command arguments. The implemented
-   backup/restore commands pass libpq settings through the process environment.
+3. Never expose database credentials in command arguments. PostgreSQL
+   backup/restore commands pass libpq settings through the process environment;
+   SQLite backup/restore uses local file connections and spawns no database
+   client helper.
 4. Restore only into an empty target database. `restore-local` checks whether
-   user schemas, tables, routines or non-default extensions already exist.
+   user schemas, tables, routines or non-default extensions already exist. For
+   SQLite it also requires the target to have no WAL/shared-memory sidecars and
+   verifies `PRAGMA integrity_check` after copying the exact checked bytes.
 5. Verify the backup before relying on it and verify application readiness
    after restore. A successful file copy or `pg_restore` exit code alone is not
    proof of a working service.
@@ -36,9 +40,13 @@ cargo run --locked -p cloud-api -- verify-local-backup /secure/backup-pre-migrat
 ```
 
 The backup destination must be a new directory outside `STORAGE_LOCAL_DIR`.
-`backup-local` coordinates a repeatable-read PostgreSQL snapshot with the
-`pg_dump` snapshot export and inventories referenced object versions. It is
-limited to local object storage and refuses non-local artifact references.
+For PostgreSQL, `backup-local` coordinates a repeatable-read snapshot with the
+`pg_dump` snapshot export. For SQLite, it exports consistent database bytes with
+`VACUUM INTO`; the consistent contents of a WAL database are written to that
+export rather than copying the live database/`-wal` file pair. Both backends
+inventory referenced object versions and copy
+the local object volume. The command is limited to local object storage and
+refuses non-local artifact references.
 
 Apply migrations explicitly:
 
@@ -115,10 +123,39 @@ still required periodically.
 6. Start the version matching the restored migration lineage, check readiness,
    and run smoke tests before reopening traffic.
 
-Restore uses `pg_restore --single-transaction --exit-on-error`; failure leaves
-no half-restored logical database transaction, but filesystem object copies may
-need operator cleanup. The command intentionally does not restore secrets,
-process state, live advisory locks or unrelated unreferenced objects.
+PostgreSQL restore uses `pg_restore --single-transaction --exit-on-error`;
+failure leaves no half-restored logical database transaction, but filesystem
+object copies may need operator cleanup. SQLite restore copies the exact verified
+database export into an empty target and runs `PRAGMA integrity_check`; failure
+can likewise leave copied filesystem objects that require operator cleanup. The
+command intentionally does not restore secrets, process state, live advisory
+locks or unrelated unreferenced objects.
+
+Backup manifests now record `databaseKind` (`postgresql` or `sqlite`) and a
+restore refuses a mismatched `DATABASE_URL`. Older format-1 archives without
+that field are interpreted as PostgreSQL archives because SQLite backup support
+did not exist when they were written.
+
+## SQLite backup and restore procedure
+
+The same three commands are used with a SQLite `DATABASE_URL`:
+
+```sh
+cargo run --locked -p cloud-api -- backup-local /secure/backup-pre-migration
+cargo run --locked -p cloud-api -- verify-local-backup /secure/backup-pre-migration
+cargo run --locked -p cloud-api -- restore-local /secure/backup-pre-migration
+```
+
+Operational requirements are stricter than the mechanism alone because object
+bytes and database bytes must describe one point in time:
+
+1. stop the API, workers and every direct writer before backup or restore;
+2. keep backup and restore volumes separate and start restore with an empty
+   volume;
+3. do not manually copy or delete a live SQLite `-wal`/`-shm` file as a backup
+   procedure;
+4. after restore, check `/health/ready`, inspect `cloud_sqlite_migrations`, and
+   run workspace/sync/library smoke operations before reopening traffic.
 
 ## Database rollback decision matrix
 
@@ -163,29 +200,18 @@ rollback mechanism.
 
 ## SQLite-local operational posture
 
-The SQLite-local store is validated for local-first bounded contexts, but it
-is not yet the production Cloud backend. Until an automated SQLite volume tool
-exists, use a stop-the-world filesystem backup:
+SQLite mode is the embedded single-node backend. Its volume backup/restore
+commands are implemented as described above, but they remain stop-the-world
+operational procedures. Do not copy a live SQLite database file without
+coordination, even though `backup-local` uses SQLite online backup semantics for
+the database bytes: object-volume consistency still requires writers to stop.
+Do not use the per-user backup/export API as a whole-database disaster-recovery
+mechanism: it is a user data export/restore feature, not a replacement for
+volume backup.
 
-1. stop the application process so no writer can open the database;
-2. copy the database file plus any existing `-wal` and `-shm` companions as one
-   set, or first checkpoint through a trusted SQLite shell/operator tool and
-   then copy the main file;
-3. record the schema ledger with:
-
-   ```sql
-   SELECT name, applied_at FROM cloud_sqlite_migrations ORDER BY name;
-   ```
-
-4. restore by stopping the application, replacing the same file set atomically
-   in the deployment directory, and starting the same or a schema-compatible
-   newer binary;
-5. verify `cloud_sqlite_migrations`, then exercise workspace/sync/library
-   smoke operations before opening user traffic.
-
-Do not copy a live SQLite database file without coordination. Do not use the
-per-user backup/export API as a whole-database disaster-recovery mechanism: it
-is a user data export/restore feature, not a replacement for volume backup.
+SQLite does not provide multi-node failover or cross-node remote routing. A
+deployment that needs multiple API replicas must use PostgreSQL rather than
+placing the same SQLite file on shared storage.
 
 ## Turso operational posture
 

@@ -10,14 +10,17 @@ use std::str::FromStr;
 
 use crate::{
     migrate_account_support, migrate_assets, migrate_auth_users, migrate_backups,
-    migrate_legacy_sync, migrate_library_documents, migrate_library_support,
-    migrate_package_support, migrate_plans, migrate_publishers, migrate_temporary_log_approvals,
-    migrate_workspace, SqliteAccountRepository, SqliteAssetRepository, SqliteBackupRepository,
-    SqliteCatalogPageRepository, SqliteCatalogRepository, SqliteCatalogV3Repository,
-    SqliteLegacySyncRepository, SqliteLibraryRepository, SqliteOverlayRepository,
+    migrate_integrations, migrate_legacy_sync, migrate_library_documents, migrate_library_support,
+    migrate_package_support, migrate_plans, migrate_publication_pipeline, migrate_publishers,
+    migrate_remote_control, migrate_snapshot_pipeline, migrate_temporary_log_approvals,
+    migrate_workspace, SqliteAccountRepository, SqliteAdminRepository, SqliteAssetRepository,
+    SqliteBackupRepository, SqliteCatalogPageRepository, SqliteCatalogRepository,
+    SqliteCatalogV3Repository, SqliteIntegrationRepository, SqliteLegacySyncRepository,
+    SqliteLibraryRepository, SqliteModerationRepository, SqliteOverlayRepository,
     SqlitePackageRepository, SqlitePlanRepository, SqlitePublisherKeyRepository,
-    SqlitePublisherRepository, SqliteRegistryRepository, SqliteStepUpRepository,
-    SqliteTemporaryLogApprovalRepository, SqliteWorkspaceRepository,
+    SqlitePublisherRepository, SqliteRegistryRepository, SqliteReleaseRepository,
+    SqliteStepUpRepository, SqliteTemporaryLogApprovalRepository, SqliteUploadRepository,
+    SqliteWorkerRepository, SqliteWorkspaceRepository,
 };
 
 #[derive(Clone)]
@@ -40,6 +43,12 @@ pub struct SqliteLocalStore {
     publishers: SqlitePublisherRepository,
     publisher_keys: SqlitePublisherKeyRepository,
     step_up: SqliteStepUpRepository,
+    integrations: SqliteIntegrationRepository,
+    admin: SqliteAdminRepository,
+    uploads: SqliteUploadRepository,
+    releases: SqliteReleaseRepository,
+    moderation: SqliteModerationRepository,
+    workers: SqliteWorkerRepository,
 }
 
 impl SqliteLocalStore {
@@ -62,6 +71,12 @@ impl SqliteLocalStore {
             publishers: SqlitePublisherRepository::new(pool.clone()),
             publisher_keys: SqlitePublisherKeyRepository::new(pool.clone()),
             step_up: SqliteStepUpRepository::new(pool.clone()),
+            integrations: SqliteIntegrationRepository::new(pool.clone()),
+            admin: SqliteAdminRepository::new(pool.clone()),
+            uploads: SqliteUploadRepository::new(pool.clone()),
+            releases: SqliteReleaseRepository::new(pool.clone()),
+            moderation: SqliteModerationRepository::new(pool.clone()),
+            workers: SqliteWorkerRepository::new(pool.clone()),
             pool,
         }
     }
@@ -136,6 +151,30 @@ impl SqliteLocalStore {
 
     pub fn step_up(&self) -> SqliteStepUpRepository {
         self.step_up.clone()
+    }
+
+    pub fn integrations(&self) -> SqliteIntegrationRepository {
+        self.integrations.clone()
+    }
+
+    pub fn admin(&self) -> SqliteAdminRepository {
+        self.admin.clone()
+    }
+
+    pub fn uploads(&self) -> SqliteUploadRepository {
+        self.uploads.clone()
+    }
+
+    pub fn releases(&self) -> SqliteReleaseRepository {
+        self.releases.clone()
+    }
+
+    pub fn moderation(&self) -> SqliteModerationRepository {
+        self.moderation.clone()
+    }
+
+    pub fn workers(&self) -> SqliteWorkerRepository {
+        self.workers.clone()
     }
 }
 
@@ -218,6 +257,55 @@ pub async fn migrate_local(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         migrate_auth_users(pool).await?;
         mark_applied(pool, "0012_auth_users").await?;
     }
+    if !applied(pool, "0013_auth_user_role_projection").await? {
+        // Better Auth owns an optional role column. Early local-only databases
+        // could have the minimal projection before the runtime backend existed;
+        // the additive migration converges them without rewriting user rows.
+        migrate_auth_users(pool).await?;
+        mark_applied(pool, "0013_auth_user_role_projection").await?;
+    }
+    if !applied(pool, "0014_integrations").await? {
+        migrate_integrations(pool).await?;
+        mark_applied(pool, "0014_integrations").await?;
+    }
+    if !applied(pool, "0015_publication_pipeline").await? {
+        migrate_publication_pipeline(pool).await?;
+        mark_applied(pool, "0015_publication_pipeline").await?;
+    }
+    if !applied(pool, "0016_snapshot_pipeline").await? {
+        migrate_snapshot_pipeline(pool).await?;
+        mark_applied(pool, "0016_snapshot_pipeline").await?;
+    }
+    if !applied(pool, "0017_registry_release_identity").await? {
+        // Converge databases that applied the first snapshot migration before
+        // operator publication added the canonical release-identity index.
+        migrate_snapshot_pipeline(pool).await?;
+        mark_applied(pool, "0017_registry_release_identity").await?;
+    }
+    if !applied(pool, "0018_remote_control").await? {
+        migrate_remote_control(pool).await?;
+        mark_applied(pool, "0018_remote_control").await?;
+    }
+    if !applied(pool, "0019_remote_rtc_created_at").await? {
+        use sqlx::Row;
+        let rows = sqlx::query("PRAGMA table_info(cloud_remote_rtc_negotiations)")
+            .fetch_all(pool)
+            .await?;
+        let columns: Vec<String> = rows
+            .iter()
+            .map(|row| row.get::<String, _>("name"))
+            .collect();
+        if !columns.iter().any(|column| column == "created_at") {
+            sqlx::query("ALTER TABLE cloud_remote_rtc_negotiations ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+                .execute(pool)
+                .await?;
+        }
+        mark_applied(pool, "0019_remote_rtc_created_at").await?;
+    }
+    if !applied(pool, "0020_library_digest_repairs").await? {
+        crate::library_digest::migrate_sqlite_library_digest_repairs(pool).await?;
+        mark_applied(pool, "0020_library_digest_repairs").await?;
+    }
     Ok(())
 }
 
@@ -248,5 +336,166 @@ mod tests {
         migrate_local(store.pool()).await.unwrap();
         assert_eq!(store.legacy_sync().head("missing").await.unwrap(), 0);
         assert_eq!(store.workspace().head("missing").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_local_connects_file_urls() {
+        let path = std::env::temp_dir().join(format!(
+            "cloud-persistence-file-url-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite:{}", path.display());
+        let store = connect_local(&url).await.unwrap();
+        assert_eq!(store.workspace().head("file-user").await.unwrap(), 0);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_publication_pipeline_repositories_enforce_the_release_state_machine() {
+        use crate::{
+            ModerationRepository, PublicationOutcome, ReleaseRepository, ReleaseSubmissionInput,
+            ReleaseSubmissionOutcome, UploadRepository, VerificationOutcome, WorkerRepository,
+        };
+
+        let store = connect_local("sqlite::memory:").await.unwrap();
+        let pool = store.pool();
+        let publisher = uuid::Uuid::new_v4();
+        let key = uuid::Uuid::new_v4();
+        let owner = "owner-user";
+        let moderator = "moderator-user";
+        let now = "2026-01-01T00:00:00.000000Z";
+        sqlx::query("INSERT INTO cloud_publishers(id,namespace,status,created_at) VALUES(?,?, 'approved', ?)")
+            .bind(publisher.to_string())
+            .bind("example")
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,'owner')")
+            .bind(publisher.to_string())
+            .bind(owner)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'approved',?,?)")
+            .bind(key.to_string())
+            .bind(publisher.to_string())
+            .bind("ed25519:test")
+            .bind("public-key")
+            .bind("fingerprint")
+            .bind("key-requester")
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'moderator')")
+            .bind(moderator)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let uploads = store.uploads();
+        let reservation = uploads
+            .reserve_upload(owner, publisher, "upload-1", 12, &"a".repeat(64))
+            .await
+            .unwrap();
+        assert_eq!(
+            uploads
+                .reserve_upload(owner, publisher, "upload-1", 12, &"a".repeat(64))
+                .await
+                .unwrap()
+                .id,
+            reservation.id
+        );
+        assert!(matches!(
+            uploads
+                .prepare_completion(owner, reservation.id)
+                .await
+                .unwrap(),
+            crate::UploadCompletionPreparation::Capture(_)
+        ));
+        uploads
+            .finish_completion(owner, publisher, reservation.id, "version-1")
+            .await
+            .unwrap();
+
+        let input = ReleaseSubmissionInput {
+            upload_id: reservation.id,
+            publisher_key_id: key,
+            plugin_id: "example-plugin".into(),
+            version: "1.0.0".into(),
+            target: "any".into(),
+        };
+        let release = match store
+            .releases()
+            .submit_release(owner, input.clone(), |_, _| true)
+            .await
+            .unwrap()
+        {
+            ReleaseSubmissionOutcome::Created(record) => record,
+            ReleaseSubmissionOutcome::Existing(_) => panic!("first submission must create"),
+        };
+        assert!(matches!(
+            store
+                .releases()
+                .submit_release(owner, input, |_, _| true)
+                .await
+                .unwrap(),
+            ReleaseSubmissionOutcome::Existing(_)
+        ));
+
+        let workers = store.workers();
+        let job = workers.claim_verification().await.unwrap().unwrap();
+        assert_eq!(job.release, release.id);
+        workers
+            .finish_verification(&job, VerificationOutcome::Passed, None)
+            .await
+            .unwrap();
+
+        let moderation = store.moderation();
+        let queue = moderation.queue(moderator, None).await.unwrap();
+        assert!(queue.items.iter().any(|item| item.id == release.id));
+        moderation
+            .decide(moderator, release.id, "approve", "clean", true)
+            .await
+            .unwrap();
+        let publication = moderation
+            .request_publication(moderator, release.id)
+            .await
+            .unwrap();
+        assert!(workers
+            .publication_eligible(publication.job_id, moderator)
+            .await
+            .unwrap());
+        let claim = workers.claim_publication().await.unwrap().unwrap();
+        assert_eq!(claim.id, publication.job_id);
+        workers
+            .finish_publication(
+                &claim,
+                PublicationOutcome::Stored {
+                    key: "prepared/key".into(),
+                    version_id: "prepared-version".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let page = store
+            .releases()
+            .publisher_release_page(owner, publisher, None, 10)
+            .await
+            .unwrap();
+        let item = page
+            .items
+            .iter()
+            .find(|item| item.id == release.id)
+            .unwrap();
+        assert_eq!(item.status, "review_approved");
+        assert_eq!(
+            item.verification.as_ref().unwrap().status,
+            "antivirus_passed"
+        );
+        assert_eq!(item.moderation.as_ref().unwrap().decision, "approve");
     }
 }

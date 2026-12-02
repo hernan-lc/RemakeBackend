@@ -18,11 +18,14 @@ pub async fn snapshot(
     Path(host): Path<Uuid>,
 ) -> Result<Json<Value>, V3Error> {
     throttle(&state, &rid, &user.user.id, "peer-authorizations", 60).await?;
-    let Some((host_status, rows)) =
-        cloud_persistence::peer_authorizations_snapshot(&state.pool, &user.user.id, host)
+    let snapshot = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::peer_authorizations_snapshot(pool, &user.user.id, host)
             .await
-            .map_err(persistence_db(&rid))?
-    else {
+    } else {
+        cloud_persistence::peer_authorizations_snapshot(&state.pool, &user.user.id, host).await
+    }
+    .map_err(persistence_db(&rid))?;
+    let Some((host_status, rows)) = snapshot else {
         return Err(V3Error::new(&rid, Kind::NotFound));
     };
     // A truncated snapshot must never be mistaken for a revocation list.

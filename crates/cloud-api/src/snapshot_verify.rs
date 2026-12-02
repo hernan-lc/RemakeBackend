@@ -4,7 +4,7 @@ use crate::{
     snapshot_export, snapshot_worker,
 };
 use cloud_storage::QuarantineStore;
-use sqlx::PgPool;
+use sqlx::{PgPool, SqlitePool};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -366,5 +366,93 @@ pub(crate) async fn verify(
         return Err("candidate changed during verification".into());
     }
     // Authorization may change immediately after this point; promotion requires a fence.
+    Ok(manifest)
+}
+
+async fn inventory_sqlite(pool: &SqlitePool, id: Uuid) -> Result<Vec<snapshot_worker::Item>> {
+    let mut tx = cloud_persistence::sqlite_snapshots::sqlite_begin_snapshot_tx(pool, false).await?;
+    let items = snapshot_worker::capture_sqlite(&mut tx).await?;
+    let candidate =
+        cloud_persistence::sqlite_snapshots::sqlite_snapshot_verification_row(&mut tx, id)
+            .await?
+            .ok_or("candidate unavailable")?;
+    let digest = Sha256Digest::of_bytes(&serde_json::to_vec(&items)?).to_string();
+    if items.is_empty()
+        || candidate.inventory_sha256 != digest
+        || candidate.release_count as usize != items.len()
+    {
+        return Err("candidate inventory is stale".into());
+    }
+    let links =
+        cloud_persistence::sqlite_snapshots::sqlite_snapshot_candidate_release_links(&mut tx, id)
+            .await?;
+    if links.len() != items.len()
+        || links.iter().zip(&items).any(|(link, item)| {
+            link.publication_job_id != item.job
+                || link.prepared_key != item.prepared_key
+                || link.prepared_version_id != item.prepared_version
+                || link.sha256 != item.sha256
+        })
+    {
+        return Err("candidate release links do not match inventory".into());
+    }
+    tx.commit().await?;
+    Ok(items)
+}
+
+/// SQLite candidate verification. All package, trust, policy, and scanner
+/// checks are shared with PostgreSQL; only inventory/manifest persistence use
+/// the local backend.
+pub(crate) async fn verify_sqlite(
+    pool: &SqlitePool,
+    store: &QuarantineStore,
+    scanner: &ClamAv,
+    seed: &Path,
+    id: Uuid,
+    root: &TrustedKey,
+    index: &PublicKey,
+) -> Result<snapshot_export::Manifest> {
+    let baseline = policy(seed, root, index)?;
+    let initial = inventory_sqlite(pool, id).await?;
+    let manifest = snapshot_export::current_sqlite(pool, id).await?;
+    if manifest.root != root.key.fingerprint()?.to_string()
+        || manifest.inventory != Sha256Digest::of_bytes(&serde_json::to_vec(&initial)?).to_string()
+    {
+        return Err("candidate trust or inventory mismatch".into());
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("cloud-candidate-check-")
+        .tempdir()?;
+    let path = temp.path().join("candidate");
+    snapshot_export::export_sqlite(pool, store, id, &path).await?;
+    let files: BTreeMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.digest.clone()))
+        .collect();
+    let approved = initial
+        .iter()
+        .map(snapshot_worker::Item::approved)
+        .collect::<Result<Vec<_>>>()?;
+    let refs: Vec<_> = approved
+        .iter()
+        .zip(&initial)
+        .map(|(key, item)| (key, item.plugin_id.as_str()))
+        .collect();
+    cloud_snapshot::revalidate_tree(&path, &files, root, index, &refs)?;
+    check_policy(&path, &baseline, &initial)?;
+    let scan_files = check_contents(&path, &files, &initial, &approved)?;
+    for (name, size, digest) in scan_files {
+        if scanner.scan(&path.join(name), size, &digest).await != Scan::Clean {
+            return Err("candidate antivirus scan did not pass".into());
+        }
+    }
+    cloud_snapshot::revalidate_tree(&path, &files, root, index, &refs)?;
+    if policy(seed, root, index)? != baseline
+        || inventory_sqlite(pool, id).await? != initial
+        || snapshot_export::current_sqlite(pool, id).await? != manifest
+    {
+        return Err("candidate changed during verification".into());
+    }
     Ok(manifest)
 }

@@ -244,10 +244,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
             LegacySyncPrecondition::Revision(revision)
                 if existing
                     .as_ref()
-                    .is_some_and(|record| record.revision == revision) =>
-            {
-                ()
-            }
+                    .is_some_and(|record| record.revision == revision) => {}
             _ => return Err(LegacySyncStoreError::Conflict),
         }
         if existing.is_none() {

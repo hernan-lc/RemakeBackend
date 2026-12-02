@@ -110,12 +110,11 @@ pub(crate) async fn verify_artifact(
     }
 }
 
-pub async fn once(
-    pool: &PgPool,
+pub async fn once_with_repository(
+    repository: &dyn WorkerRepository,
     store: &QuarantineStore,
     scanner: &crate::scanner::ClamAv,
 ) -> Result<bool> {
-    let repository = SqlxWorkerRepository::new(pool.clone());
     let Some(job) = repository.claim_verification().await? else {
         return Ok(false);
     };
@@ -139,4 +138,16 @@ pub async fn once(
         .finish_verification(&job, outcome, presentation_record.as_ref())
         .await?;
     Ok(true)
+}
+
+/// PostgreSQL compatibility wrapper used by the existing integration tests and
+/// operator deployments. New backend-neutral callers use `once_with_repository`.
+#[allow(dead_code)]
+pub async fn once(
+    pool: &PgPool,
+    store: &QuarantineStore,
+    scanner: &crate::scanner::ClamAv,
+) -> Result<bool> {
+    let repository = SqlxWorkerRepository::new(pool.clone());
+    once_with_repository(&repository, store, scanner).await
 }

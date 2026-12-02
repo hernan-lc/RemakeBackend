@@ -202,7 +202,7 @@ pub async fn create_invitation(
     if !(60..=INVITATION_MAX_TTL_SECONDS).contains(&ttl) {
         return Err(V3Error::new(&rid, Kind::InvalidRequest));
     }
-    let (_, status) = owned_host(&state.pool, &rid, &user.user.id, host).await?;
+    let (_, status) = owned_host(&state, &rid, &user.user.id, host).await?;
     if status != "active" {
         return Err(V3Error::new(&rid, Kind::Conflict));
     }
@@ -211,26 +211,43 @@ pub async fn create_invitation(
         if recipient == &user.user.id || recipient.len() > 256 {
             return Err(V3Error::new(&rid, Kind::InvalidRequest));
         }
-        let exists = cloud_persistence::remote_user_exists(&state.pool, recipient)
-            .await
-            .map_err(|error| store_error(&rid, error))?;
+        let exists = if let Some(pool) = &state.sqlite_pool {
+            cloud_persistence::sqlite_remote_access::remote_user_exists(pool, recipient).await
+        } else {
+            cloud_persistence::remote_user_exists(&state.pool, recipient).await
+        }
+        .map_err(|error| store_error(&rid, error))?;
         if !exists {
             return Err(V3Error::new(&rid, Kind::NotFound));
         }
     }
     let id = Uuid::new_v4();
     let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl);
-    cloud_persistence::create_remote_invitation(
-        &state.pool,
-        id,
-        host,
-        &user.user.id,
-        &secret_hash(&token),
-        &request.requested_role,
-        expires,
-        request.recipient_id.as_deref(),
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::create_remote_invitation(
+            pool,
+            id,
+            host,
+            &user.user.id,
+            &secret_hash(&token),
+            &request.requested_role,
+            expires,
+            request.recipient_id.as_deref(),
+        )
+        .await
+    } else {
+        cloud_persistence::create_remote_invitation(
+            &state.pool,
+            id,
+            host,
+            &user.user.id,
+            &secret_hash(&token),
+            &request.requested_role,
+            expires,
+            request.recipient_id.as_deref(),
+        )
+        .await
+    }
     .map_err(|error| store_error(&rid, error))?;
     // The token is returned exactly once; only its hash is stored.
     Ok((
@@ -252,10 +269,13 @@ pub async fn list_invitations(
     Path(host_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
-    owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = cloud_persistence::list_remote_invitations(&state.pool, host, MAX_LIST)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    owned_host(&state, &rid, &user.user.id, host).await?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::list_remote_invitations(pool, host, MAX_LIST).await
+    } else {
+        cloud_persistence::list_remote_invitations(&state.pool, host, MAX_LIST).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -279,10 +299,14 @@ pub async fn revoke_invitation(
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
     let invitation = parse_uuid(&rid, &invitation_id)?;
-    owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let updated = cloud_persistence::revoke_remote_invitation(&state.pool, host, invitation)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    owned_host(&state, &rid, &user.user.id, host).await?;
+    let updated = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::revoke_remote_invitation(pool, host, invitation)
+            .await
+    } else {
+        cloud_persistence::revoke_remote_invitation(&state.pool, host, invitation).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     if !updated {
         return Err(V3Error::new(&rid, Kind::Conflict));
     }
@@ -301,14 +325,25 @@ pub async fn redeem_invitation(
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "remote-redeem", 30).await?;
     let request_id = Uuid::new_v4();
-    let redeemed = cloud_persistence::redeem_remote_invitation(
-        &state.pool,
-        owner,
-        request.device_id,
-        &secret_hash(&request.token),
-        request_id,
-    )
-    .await
+    let redeemed = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::redeem_remote_invitation(
+            pool,
+            owner,
+            request.device_id,
+            &secret_hash(&request.token),
+            request_id,
+        )
+        .await
+    } else {
+        cloud_persistence::redeem_remote_invitation(
+            &state.pool,
+            owner,
+            request.device_id,
+            &secret_hash(&request.token),
+            request_id,
+        )
+        .await
+    }
     .map_err(|error| redeem_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
@@ -325,10 +360,13 @@ pub async fn list_requests(
     Path(host_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
-    owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = cloud_persistence::list_remote_requests(&state.pool, host, MAX_LIST)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    owned_host(&state, &rid, &user.user.id, host).await?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::list_remote_requests(pool, host, MAX_LIST).await
+    } else {
+        cloud_persistence::list_remote_requests(&state.pool, host, MAX_LIST).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -358,17 +396,31 @@ pub async fn decide_request(
     let decision: Decision = parse_body(&rid, &body, SMALL_BODY)?;
     let owner = &user.user.id;
     let grant = Uuid::new_v4();
-    let decided = cloud_persistence::decide_remote_request(
-        &state.pool,
-        owner,
-        host,
-        request,
-        &decision.decision,
-        decision.role,
-        grant,
-        |role| PRESET_ROLES.contains(&role),
-    )
-    .await
+    let decided = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::decide_remote_request(
+            pool,
+            owner,
+            host,
+            request,
+            &decision.decision,
+            decision.role,
+            grant,
+            |role| PRESET_ROLES.contains(&role),
+        )
+        .await
+    } else {
+        cloud_persistence::decide_remote_request(
+            &state.pool,
+            owner,
+            host,
+            request,
+            &decision.decision,
+            decision.role,
+            grant,
+            |role| PRESET_ROLES.contains(&role),
+        )
+        .await
+    }
     .map_err(|error| decision_error(&rid, error))?;
     match decided {
         cloud_persistence::RemoteRequestDecision::Denied => {
@@ -392,10 +444,13 @@ pub async fn list_grants(
     Path(host_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
-    owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = cloud_persistence::list_remote_grants(&state.pool, host, MAX_LIST * 4)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    owned_host(&state, &rid, &user.user.id, host).await?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::list_remote_grants(pool, host, MAX_LIST * 4).await
+    } else {
+        cloud_persistence::list_remote_grants(&state.pool, host, MAX_LIST * 4).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows.into_iter().map(grant_view).collect();
     Ok(Json(json!({"items": items})))
 }
@@ -426,18 +481,32 @@ pub async fn update_grant(
     let grant = parse_uuid(&rid, &grant_id)?;
     let request: UpdateGrant = parse_body(&rid, &body, POLICY_BODY)?;
     let owner = &user.user.id;
-    owned_host(&state.pool, &rid, owner, host).await?;
-    let update = cloud_persistence::update_remote_grant(
-        &state.pool,
-        owner,
-        host,
-        grant,
-        request.expected_revision,
-        request.role,
-        request.policy,
-        |role, policy| valid_policy(&rid, role, policy).is_ok(),
-    )
-    .await
+    owned_host(&state, &rid, owner, host).await?;
+    let update = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::update_remote_grant(
+            pool,
+            owner,
+            host,
+            grant,
+            request.expected_revision,
+            request.role,
+            request.policy,
+            |role, policy| valid_policy(&rid, role, policy).is_ok(),
+        )
+        .await
+    } else {
+        cloud_persistence::update_remote_grant(
+            &state.pool,
+            owner,
+            host,
+            grant,
+            request.expected_revision,
+            request.role,
+            request.policy,
+            |role, policy| valid_policy(&rid, role, policy).is_ok(),
+        )
+        .await
+    }
     .map_err(|error| grant_update_error(&rid, error))?;
     for session in &update.closed_sessions {
         state
@@ -462,15 +531,26 @@ pub async fn revoke_grant(
     let grant = parse_uuid(&rid, &grant_id)?;
     let request: ExpectRevision = parse_body(&rid, &body, SMALL_BODY)?;
     let owner = &user.user.id;
-    owned_host(&state.pool, &rid, owner, host).await?;
-    let revocation = cloud_persistence::revoke_remote_grant(
-        &state.pool,
-        owner,
-        host,
-        grant,
-        request.expected_revision,
-    )
-    .await
+    owned_host(&state, &rid, owner, host).await?;
+    let revocation = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::revoke_remote_grant(
+            pool,
+            owner,
+            host,
+            grant,
+            request.expected_revision,
+        )
+        .await
+    } else {
+        cloud_persistence::revoke_remote_grant(
+            &state.pool,
+            owner,
+            host,
+            grant,
+            request.expected_revision,
+        )
+        .await
+    }
     .map_err(|error| grant_revoke_error(&rid, error))?;
     if revocation.already_revoked {
         return Ok(Json(json!({"id": grant, "status": "revoked"})));
@@ -492,10 +572,13 @@ pub async fn list_sessions(
     Path(host_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
-    owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let rows = cloud_persistence::list_remote_sessions(&state.pool, host, MAX_LIST)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    owned_host(&state, &rid, &user.user.id, host).await?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::list_remote_sessions(pool, host, MAX_LIST).await
+    } else {
+        cloud_persistence::list_remote_sessions(&state.pool, host, MAX_LIST).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -519,10 +602,13 @@ pub async fn revoke_session(
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
     let session = parse_uuid(&rid, &session_id)?;
-    owned_host(&state.pool, &rid, &user.user.id, host).await?;
-    let updated = cloud_persistence::revoke_remote_session(&state.pool, host, session)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    owned_host(&state, &rid, &user.user.id, host).await?;
+    let updated = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_access::revoke_remote_session(pool, host, session).await
+    } else {
+        cloud_persistence::revoke_remote_session(&state.pool, host, session).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     if !updated {
         return Err(V3Error::new(&rid, Kind::NotFound));
     }

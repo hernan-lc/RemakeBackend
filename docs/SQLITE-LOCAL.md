@@ -2,8 +2,8 @@
 
 This document records the validated PostgreSQL/SQLite compatibility matrix for
 the repository-first persistence architecture. It is an implementation contract,
-not a claim that every Cloud bounded context is available in a local SQLite
-deployment.
+and describes how cloud behavior is reproduced with honest single-node
+mechanisms when embedded SQLite is selected.
 
 ## Driver and transaction model
 
@@ -35,9 +35,9 @@ provided by the SQLite transaction snapshot.
 | `COLLATE "C"` keysets | SQLite binary text ordering for canonical keys | Implemented; must remain explicit in tests |
 | `REPEATABLE READ` export snapshots | SQLite transaction snapshot | Implemented |
 | Repeated `?` placeholders | SQLite treats every anonymous `?` as independent; SQL uses duplicated binds or explicit branches | Fixed and covered by tests |
-| `SKIP LOCKED` worker queues | Not portable as-is; no SQLite worker queue is claimed | PostgreSQL-only for now |
-| Cross-node cluster leases/fencing | Requires multi-writer distributed semantics | PostgreSQL-only |
-| Advisory-lock registry promotion pipeline | Requires operator/distributed publication semantics | PostgreSQL-only for now |
+| `SKIP LOCKED` worker queues | Serialized local worker queue using `BEGIN IMMEDIATE` | Implemented |
+| Cross-node cluster leases/fencing | Single-node lease/fencing rows plus in-memory local routing; no fake clustering | Implemented |
+| Advisory-lock registry promotion pipeline | Serialized local promotion transactions | Implemented |
 
 ## Implemented local-first bounded contexts
 
@@ -49,7 +49,7 @@ provided by the SQLite transaction snapshot.
 4. overlays and packages, including revision CAS and pin evaluation;
 5. backup export/restore and stored-backup metadata;
 6. template/profile library, immutable versions, review/publication state,
-   withdrawal and private fork provenance;
+   withdrawal, private fork provenance and metadata-only digest repair evidence;
 7. plans and usage accounting;
 8. registry-generation mirror reads;
 9. generation-pinned catalog v2/v3 read models;
@@ -58,28 +58,100 @@ provided by the SQLite transaction snapshot.
 12. publisher signing-key challenges, enrollment, approval and revocation;
 13. temporary log-code publisher/key approval;
 14. account export/deletion blockers and self-service role revocation;
-15. Better Auth user-row projections.
+15. Better Auth user-row projections;
+16. uploads, releases, moderation, integrations, administration and local worker jobs;
+17. registry candidate verification, generation publication, rollback and garbage collection;
+18. remote-control hosts, devices, invitations, requests, grants, sessions, tickets,
+    relay leases/commands, peer endpoints, RTC negotiation and opaque relay tunnels.
 
-The publisher/release tables in SQLite are currently a **consumption mirror**
-sufficient for catalog and package-pin evaluation. They do not yet implement
-the complete upload → verify → moderate → publish → promote operator pipeline.
 
-## Explicitly cloud-only or not yet portable
+## Runtime backend selection
 
-These areas remain PostgreSQL-backed because their correctness depends on
-multi-connection concurrency, operator pipeline state, distributed leases or
-worker queue semantics that have not yet been proven under SQLite:
+`cloud-api` now selects its persistence backend from `DATABASE_URL`:
 
-- upload/release/moderation worker pipeline writes;
-- registry snapshot build/promotion/rollback/GC workers;
-- remote-control hosts, tickets, relay commands, tunnels and cluster leases;
-- readiness and database administrative operations;
-- digest repair and other one-off operational tools;
-- any use of `FOR UPDATE SKIP LOCKED` as a distributed work queue.
+- `postgres://...` or `postgresql://...` keeps the existing explicitly migrated
+  PostgreSQL deployment;
+- `sqlite:/path/to/cloud.db` or `sqlite:///absolute/cloud.db` starts embedded
+  SQLite local mode.
 
-A local deployment must not silently expose those APIs against SQLite until a
-backend implementation reproduces the transaction and fencing semantics and has
-focused tests for conflict, replay, expiry and rollback behavior.
+SQLite mode is intentionally file-backed. `sqlite::memory:` is rejected at
+startup because Better Auth uses rusqlite while the repositories use SQLx;
+two independent in-memory connections would not see the same database. In file
+mode both engines share the same file. Startup applies the pinned Better Auth
+SQLite migration first and then runs the versioned `cloud_sqlite_migrations`
+ledger. This ordering matters: Better Auth owns the complete `"user"` table,
+while the local bounded contexts only project its columns.
+
+The runtime repository factory wires the implemented SQLite bounded contexts
+into the same trait objects used by PostgreSQL mode. Workspace/library/sync,
+assets, overlays, packages, backups, plans, catalog mirrors, publishers,
+step-up, signing keys, temporary approvals and account state therefore use
+SQLite transactions. Publication-pipeline traits for uploads, releases, moderation, integrations,
+administration, registry promotion and remote control are wired to SQLite
+implementations. There is no longer a route availability boundary: registered
+HTTP routes reach authentication and their real backend implementations in both
+modes. SQLite mode does not fall through to a PostgreSQL pool.
+
+The first implementation keeps a serialized one-connection SQLx pool and a
+separate short-lived rusqlite auth connection. That is appropriate for an
+embedded single-operator deployment, but cross-engine lock contention remains
+a known scale limit. It must be measured before relaxing the pool size or
+claiming multi-writer local concurrency.
+
+Smoke-tested behavior:
+
+```text
+DATABASE_URL=sqlite:/tmp/cloud.db AUTH_SECRET=0123456789abcdef0123456789abcdef APP_ORIGIN=http://localhost:38731 BIND_ADDR=127.0.0.1:38731 cloud-api migrate
+```
+
+and starting the same binary without `migrate` serves `/health/ready` and the
+local sync API. Unauthenticated remote-control routes reach their normal
+authentication layer (for example `/api/v3/remote/people` returns 401), and
+the native login-code reservation endpoint is functional.
+
+## Single-node semantic differences
+
+The HTTP/product contracts are intended to match PostgreSQL mode, but the
+mechanism is deliberately local rather than an emulation of a cluster:
+
+- lease and fencing rows are still written because tickets, sockets, endpoint
+  discovery, signaling and tunnel authorization depend on their semantics;
+- live socket routing is in-memory because exactly one API process owns the
+  embedded database;
+- worker execution is serialized through local immediate transactions rather
+  than PostgreSQL `SKIP LOCKED` multi-worker competition;
+- advisory locks become database-write serialization.
+
+These differences change deployment topology, not route availability. A SQLite
+deployment must not pretend to provide multi-node failover; moving to multiple
+API replicas requires PostgreSQL.
+
+## Operator maintenance
+
+`backup-local`, `verify-local-backup` and `restore-local` are backend-aware.
+The manifest carries `databaseKind`; format-1 archives written before that
+field existed are treated as PostgreSQL archives, because only PostgreSQL could
+have produced them. A restore refuses a mismatched `DATABASE_URL` before copying
+object bytes or database bytes.
+
+For SQLite, backup uses SQLite's `VACUUM INTO` against the file-backed database
+and inventories object references from the exact exported database bytes. This
+handles WAL-mode databases without copying a live `-wal` file. The object-volume
+copy and digest manifest are the same as PostgreSQL mode. The command still
+requires the exclusive object-volume lock and operators must stop the API,
+workers and direct SQLite writers: the volume lock cannot stop a writer that
+opens the database file outside the application.
+
+SQLite restore requires an empty target database, an empty object volume and no
+`-wal`/`-shm` sidecars. It copies the exact verified database bytes, fsyncs the
+target and parent directory, and runs `PRAGMA integrity_check` before success.
+Filesystem object copies may still require operator cleanup after a failed
+restore, just as in PostgreSQL mode.
+
+`audit-library-digests` and `repair-library-digest` also run on SQLite. Repair
+uses a `BEGIN IMMEDIATE` transaction, compare-and-swap hash validation and the
+same metadata-only `cloud_library_digest_repairs` evidence shape; it never
+rewrites document content.
 
 ## Migration rules
 

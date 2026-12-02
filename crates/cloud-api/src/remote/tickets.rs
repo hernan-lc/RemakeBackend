@@ -15,7 +15,6 @@ use crate::{
 use axum::{body::Bytes, extract::State, http::StatusCode, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -88,20 +87,31 @@ fn issue_error(rid: &RequestId, error: cloud_persistence::RemoteTicketIssueError
 
 /// Validates the authority a ticket would carry, before a challenge is issued.
 pub async fn check_ticket_binding(
-    pool: &PgPool,
+    state: &AppState,
     rid: &RequestId,
     owner: &str,
     binding: &Value,
 ) -> Result<(), V3Error> {
     let parsed = parse_binding(rid, binding)?;
-    cloud_persistence::check_remote_ticket_binding(
-        pool,
-        owner,
-        parsed.host,
-        parsed.device,
-        &parsed.role,
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::check_remote_ticket_binding(
+            pool,
+            owner,
+            parsed.host,
+            parsed.device,
+            &parsed.role,
+        )
+        .await
+    } else {
+        cloud_persistence::check_remote_ticket_binding(
+            &state.pool,
+            owner,
+            parsed.host,
+            parsed.device,
+            &parsed.role,
+        )
+        .await
+    }
     .map_err(|error| binding_error(rid, error))
 }
 
@@ -121,23 +131,43 @@ pub async fn issue(
     let ticket_id = Uuid::new_v4();
     let expires = chrono::Utc::now() + chrono::Duration::from_std(TICKET_TTL).unwrap_or_default();
     let signature = request.signature.clone();
-    cloud_persistence::issue_remote_ticket(
-        &state.pool,
-        owner,
-        request.challenge_id,
-        parsed.host,
-        parsed.device,
-        &parsed.role,
-        &digest,
-        ticket_id,
-        &token_hash,
-        expires,
-        move |public_key, nonce, binding_digest| {
-            let message = proof_message("ticket", nonce, binding_digest);
-            verify_proof(public_key, &message, &signature)
-        },
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::issue_remote_ticket(
+            pool,
+            owner,
+            request.challenge_id,
+            parsed.host,
+            parsed.device,
+            &parsed.role,
+            &digest,
+            ticket_id,
+            &token_hash,
+            expires,
+            move |public_key, nonce, binding_digest| {
+                let message = proof_message("ticket", nonce, binding_digest);
+                verify_proof(public_key, &message, &signature)
+            },
+        )
+        .await
+    } else {
+        cloud_persistence::issue_remote_ticket(
+            &state.pool,
+            owner,
+            request.challenge_id,
+            parsed.host,
+            parsed.device,
+            &parsed.role,
+            &digest,
+            ticket_id,
+            &token_hash,
+            expires,
+            move |public_key, nonce, binding_digest| {
+                let message = proof_message("ticket", nonce, binding_digest);
+                verify_proof(public_key, &message, &signature)
+            },
+        )
+        .await
+    }
     .map_err(|error| issue_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,

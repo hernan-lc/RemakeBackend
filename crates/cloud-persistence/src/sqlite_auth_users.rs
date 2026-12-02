@@ -30,6 +30,7 @@ pub async fn migrate_auth_users(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ("email", "TEXT NOT NULL DEFAULT ''"),
         ("name", "TEXT NOT NULL DEFAULT ''"),
         ("email_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("role", "TEXT"),
         ("image", "TEXT"),
         ("additional_fields", "TEXT"),
     ] {

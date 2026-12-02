@@ -17,7 +17,6 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 const SMALL_BODY: usize = 16 * 1024;
@@ -86,7 +85,7 @@ fn enroll_error(rid: &RequestId, error: cloud_persistence::RemoteEnrollError) ->
 
 /// Checks the enrollment binding. Host devices must name a host the caller owns.
 async fn check_enroll_binding(
-    pool: &PgPool,
+    state: &AppState,
     rid: &RequestId,
     owner: &str,
     binding: &Value,
@@ -110,9 +109,15 @@ async fn check_enroll_binding(
             let host = text_field(binding, "hostId")
                 .ok_or(V3Error::new(rid, Kind::InvalidRequest))
                 .and_then(|raw| parse_uuid(rid, raw))?;
-            let found = cloud_persistence::remote_host_status_for_owner(pool, owner, host)
+            let found = if let Some(pool) = &state.sqlite_pool {
+                cloud_persistence::sqlite_remote_hosts::remote_host_status_for_owner(
+                    pool, owner, host,
+                )
                 .await
-                .map_err(|error| store_error(rid, error))?;
+            } else {
+                cloud_persistence::remote_host_status_for_owner(&state.pool, owner, host).await
+            }
+            .map_err(|error| store_error(rid, error))?;
             match found.as_deref() {
                 Some("active") => {}
                 Some(_) => return Err(V3Error::new(rid, Kind::Forbidden)),
@@ -140,9 +145,9 @@ pub async fn create_challenge(
         "peer-grant" => {
             super::peer_grants::check_binding(&state, &rid, owner, &request.binding).await?
         }
-        "enroll" => check_enroll_binding(&state.pool, &rid, owner, &request.binding).await?,
+        "enroll" => check_enroll_binding(&state, &rid, owner, &request.binding).await?,
         "ticket" => {
-            super::tickets::check_ticket_binding(&state.pool, &rid, owner, &request.binding).await?
+            super::tickets::check_ticket_binding(&state, &rid, owner, &request.binding).await?
         }
         _ => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
     }
@@ -151,16 +156,29 @@ pub async fn create_challenge(
     let id = Uuid::new_v4();
     let expires =
         chrono::Utc::now() + chrono::Duration::from_std(CHALLENGE_TTL).unwrap_or_default();
-    cloud_persistence::create_remote_challenge(
-        &state.pool,
-        id,
-        owner,
-        &request.purpose,
-        nonce.as_slice(),
-        &digest,
-        expires,
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::create_remote_challenge(
+            pool,
+            id,
+            owner,
+            &request.purpose,
+            nonce.as_slice(),
+            &digest,
+            expires,
+        )
+        .await
+    } else {
+        cloud_persistence::create_remote_challenge(
+            &state.pool,
+            id,
+            owner,
+            &request.purpose,
+            nonce.as_slice(),
+            &digest,
+            expires,
+        )
+        .await
+    }
     .map_err(|error| store_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
@@ -184,7 +202,7 @@ pub async fn enroll_device(
     let request: EnrollRequest = parse_body(&rid, &body, SMALL_BODY)?;
     let owner = &user.user.id;
     throttle(&state, &rid, owner, "remote-enroll", 20).await?;
-    check_enroll_binding(&state.pool, &rid, owner, &request.binding).await?;
+    check_enroll_binding(&state, &rid, owner, &request.binding).await?;
     let key_text = text_field(&request.binding, "publicKey").unwrap_or_default();
     let public_key = decode_public_key(key_text).ok_or(V3Error::new(&rid, Kind::InvalidRequest))?;
     let label = text_field(&request.binding, "label")
@@ -205,22 +223,41 @@ pub async fn enroll_device(
     let digest = binding_digest(&request.binding);
     let signature = request.signature.clone();
     let proof_key = public_key.clone();
-    cloud_persistence::enroll_remote_device(
-        &state.pool,
-        owner,
-        request.challenge_id,
-        &digest,
-        device_id,
-        &label,
-        &kind,
-        host_id,
-        public_key.as_slice(),
-        move |nonce, stored_digest| {
-            let message = proof_message("enroll", nonce, stored_digest);
-            verify_proof(&proof_key, &message, &signature)
-        },
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::enroll_remote_device(
+            pool,
+            owner,
+            request.challenge_id,
+            &digest,
+            device_id,
+            &label,
+            &kind,
+            host_id,
+            public_key.as_slice(),
+            move |nonce, stored_digest| {
+                let message = proof_message("enroll", nonce, stored_digest);
+                verify_proof(&proof_key, &message, &signature)
+            },
+        )
+        .await
+    } else {
+        cloud_persistence::enroll_remote_device(
+            &state.pool,
+            owner,
+            request.challenge_id,
+            &digest,
+            device_id,
+            &label,
+            &kind,
+            host_id,
+            public_key.as_slice(),
+            move |nonce, stored_digest| {
+                let message = proof_message("enroll", nonce, stored_digest);
+                verify_proof(&proof_key, &message, &signature)
+            },
+        )
+        .await
+    }
     .map_err(|error| enroll_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
@@ -235,9 +272,17 @@ pub async fn list_devices(
     Extension(rid): Extension<RequestId>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, V3Error> {
-    let rows = cloud_persistence::list_remote_devices(&state.pool, &user.user.id, MAX_LIST * 4)
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::list_remote_devices(
+            pool,
+            &user.user.id,
+            MAX_LIST * 4,
+        )
         .await
-        .map_err(|error| store_error(&rid, error))?;
+    } else {
+        cloud_persistence::list_remote_devices(&state.pool, &user.user.id, MAX_LIST * 4).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let items: Vec<Value> = rows.into_iter().map(device_view).collect();
     Ok(Json(json!({"items": items})))
 }
@@ -262,12 +307,11 @@ pub async fn revoke_device(
 ) -> Result<Json<Value>, V3Error> {
     let device = parse_uuid(&rid, &device_id)?;
     let owner = &user.user.id;
-    let (host_id, affected_hosts) = cloud_persistence::revoke_remote_device(
-        &state.pool,
-        owner,
-        device,
-    )
-    .await
+    let (host_id, affected_hosts) = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::revoke_remote_device(pool, owner, device).await
+    } else {
+        cloud_persistence::revoke_remote_device(&state.pool, owner, device).await
+    }
     .map_err(|error| match error {
         cloud_persistence::RemoteRevokeDeviceError::NotFound => V3Error::new(&rid, Kind::NotFound),
         cloud_persistence::RemoteRevokeDeviceError::Database => {
@@ -301,14 +345,25 @@ pub async fn create_host(
     }
     let id = Uuid::new_v4();
     let name = request.name.trim().to_owned();
-    cloud_persistence::create_remote_host(
-        &state.pool,
-        &user.user.id,
-        id,
-        &name,
-        request.protocol_version,
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::create_remote_host(
+            pool,
+            &user.user.id,
+            id,
+            &name,
+            request.protocol_version,
+        )
+        .await
+    } else {
+        cloud_persistence::create_remote_host(
+            &state.pool,
+            &user.user.id,
+            id,
+            &name,
+            request.protocol_version,
+        )
+        .await
+    }
     .map_err(|error| store_error(&rid, error))?;
     Ok((
         StatusCode::CREATED,
@@ -323,9 +378,13 @@ pub async fn list_hosts(
     Extension(rid): Extension<RequestId>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, V3Error> {
-    let rows = cloud_persistence::list_remote_hosts(&state.pool, &user.user.id, MAX_LIST)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::list_remote_hosts(pool, &user.user.id, MAX_LIST)
+            .await
+    } else {
+        cloud_persistence::list_remote_hosts(&state.pool, &user.user.id, MAX_LIST).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let mut items: Vec<Value> = Vec::with_capacity(rows.len());
     for row in rows {
         let id = row.id;
@@ -348,10 +407,14 @@ pub async fn get_host(
     Path(host_id): Path<String>,
 ) -> Result<Json<Value>, V3Error> {
     let host = parse_uuid(&rid, &host_id)?;
-    let row = cloud_persistence::get_remote_host_for_owner(&state.pool, &user.user.id, host)
-        .await
-        .map_err(|error| store_error(&rid, error))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+    let row = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::get_remote_host_for_owner(pool, &user.user.id, host)
+            .await
+    } else {
+        cloud_persistence::get_remote_host_for_owner(&state.pool, &user.user.id, host).await
+    }
+    .map_err(|error| store_error(&rid, error))?
+    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
     Ok(Json(json!({
         "id": host,
         "name": row.name,
@@ -383,15 +446,27 @@ pub async fn update_host(
         }
     }
     let name = request.name.as_ref().map(|n| n.trim().to_owned());
-    let update = cloud_persistence::update_remote_host(
-        &state.pool,
-        &user.user.id,
-        host,
-        name.as_deref(),
-        request.status.as_deref(),
-        request.expected_revision,
-    )
-    .await
+    let update = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::update_remote_host(
+            pool,
+            &user.user.id,
+            host,
+            name.as_deref(),
+            request.status.as_deref(),
+            request.expected_revision,
+        )
+        .await
+    } else {
+        cloud_persistence::update_remote_host(
+            &state.pool,
+            &user.user.id,
+            host,
+            name.as_deref(),
+            request.status.as_deref(),
+            request.expected_revision,
+        )
+        .await
+    }
     .map_err(|error| match error {
         cloud_persistence::RemoteUpdateHostError::NotFound => V3Error::new(&rid, Kind::NotFound),
         cloud_persistence::RemoteUpdateHostError::Conflict => V3Error::new(&rid, Kind::Conflict),
@@ -406,9 +481,12 @@ pub async fn update_host(
             .close_host(&state.pool, host, "hostDisabled")
             .await;
     }
-    let row = cloud_persistence::remote_host_projection(&state.pool, host)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    let row = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::remote_host_projection(pool, host).await
+    } else {
+        cloud_persistence::remote_host_projection(&state.pool, host).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     Ok(Json(json!({
         "id": host,
         "name": row.name,
@@ -421,13 +499,16 @@ pub async fn update_host(
 
 /// Shared helper: fetch a team owned by the caller or fail without revealing others.
 pub(crate) async fn owned_host(
-    pool: &PgPool,
+    state: &AppState,
     rid: &RequestId,
     owner: &str,
     host: Uuid,
 ) -> Result<(i64, String), V3Error> {
-    cloud_persistence::owned_remote_host(pool, owner, host)
-        .await
-        .map_err(|error| store_error(rid, error))?
-        .ok_or(V3Error::new(rid, Kind::NotFound))
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_hosts::owned_remote_host(pool, owner, host).await
+    } else {
+        cloud_persistence::owned_remote_host(&state.pool, owner, host).await
+    }
+    .map_err(|error| store_error(rid, error))?
+    .ok_or(V3Error::new(rid, Kind::NotFound))
 }

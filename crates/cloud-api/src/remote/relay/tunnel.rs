@@ -3,7 +3,6 @@
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
 mod routing;
 pub(super) use routing::deliver_local;
 
@@ -97,7 +96,7 @@ struct Scope {
 }
 
 async fn scope(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut RelayTx<'_>,
     actor: &Authorized,
     session: Uuid,
     host_device: Uuid,
@@ -111,11 +110,11 @@ async fn scope(
     }
     // Serialize streams within a session and order delivery against revocation.
     // Both live lease generations are pinned, including across backend nodes.
-    let row =
-        cloud_persistence::remote_tunnel::relay_tunnel_scope(tx, session, actor.host, host_device)
-            .await
-            .map_err(|_| "temporaryFailure")?
-            .ok_or("revoked")?;
+    let row = tx
+        .relay_tunnel_scope(session, actor.host, host_device)
+        .await
+        .map_err(|_| "temporaryFailure")?
+        .ok_or("revoked")?;
     let controller: Uuid = row.controller_device;
     let revision: i64 = row.revision;
     let controller_node: String = row.controller_node.clone();
@@ -128,7 +127,8 @@ async fn scope(
     {
         return Err("revoked");
     }
-    let host = cloud_persistence::remote_tunnel::relay_host_lease(tx, actor.host, host_device)
+    let host = tx
+        .relay_host_lease(actor.host, host_device)
         .await
         .map_err(|_| "temporaryFailure")?;
     // Missing target ownership is availability for a valid controller. A
@@ -181,10 +181,13 @@ async fn forward(
     )
     .await
     .map_err(|_| "rateLimited")?;
-    let mut tx = state.pool.begin().await.map_err(|_| "temporaryFailure")?;
+    let mut tx = RelayTx::begin(state)
+        .await
+        .map_err(|_| "temporaryFailure")?;
     let host_device = match &input {
         Input::Open { announcement } => announcement.context.host_device_id,
-        _ => cloud_persistence::remote_tunnel::relay_tunnel_host_device(&mut tx, id, session)
+        _ => tx
+            .relay_tunnel_host_device(id, session)
             .await
             .map_err(|_| "temporaryFailure")?
             .ok_or("stale")?,
@@ -251,7 +254,7 @@ async fn forward(
 }
 
 async fn open(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut RelayTx<'_>,
     actor: &Authorized,
     scope: &Scope,
     announcement: Announcement,
@@ -287,22 +290,22 @@ async fn open(
     }
     let expiry: chrono::DateTime<chrono::Utc> = match actor.role {
         Role::Controller => {
-            match cloud_persistence::remote_tunnel::insert_relay_tunnel(
-                tx,
-                c.negotiation_id,
-                c.session_id,
-                scope.host_device,
-                &scope.controller_endpoint,
-                &scope.host_endpoint,
-                scope.revision,
-                &scope.host_node,
-                &scope.controller_node,
-                scope.host_fencing,
-                scope.controller_fencing,
-                2,
-            )
-            .await
-            .map_err(|_| "temporaryFailure")?
+            match tx
+                .insert_relay_tunnel(
+                    c.negotiation_id,
+                    c.session_id,
+                    scope.host_device,
+                    &scope.controller_endpoint,
+                    &scope.host_endpoint,
+                    scope.revision,
+                    &scope.host_node,
+                    &scope.controller_node,
+                    scope.host_fencing,
+                    scope.controller_fencing,
+                    2,
+                )
+                .await
+                .map_err(|_| "temporaryFailure")?
             {
                 cloud_persistence::remote_tunnel::RelayTunnelInsert::Inserted(expires) => expires,
                 cloud_persistence::remote_tunnel::RelayTunnelInsert::Busy => return Err("busy"),
@@ -311,10 +314,14 @@ async fn open(
         }
         Role::Host => {
             let row = tunnel(tx, scope, c.negotiation_id, c.session_id).await?;
+            eprintln!(
+                "host open row answered={} cs={} hs={}",
+                row.answered, row.controller_sequence, row.host_sequence
+            );
             if row.answered {
                 return Err("stale");
             }
-            cloud_persistence::remote_tunnel::answer_relay_tunnel(tx, c.negotiation_id)
+            tx.answer_relay_tunnel(c.negotiation_id)
                 .await
                 .map_err(|_| "temporaryFailure")?
         }
@@ -326,13 +333,12 @@ async fn open(
 }
 
 async fn tunnel(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut RelayTx<'_>,
     scope: &Scope,
     id: Uuid,
     session: Uuid,
 ) -> Result<cloud_persistence::remote_tunnel::RelayTunnelRow, &'static str> {
-    cloud_persistence::remote_tunnel::lock_relay_tunnel(
-        tx,
+    tx.lock_relay_tunnel(
         id,
         session,
         scope.host_device,
@@ -350,7 +356,7 @@ async fn tunnel(
 }
 
 async fn advance(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut RelayTx<'_>,
     actor: &Authorized,
     scope: &Scope,
     id: Uuid,
@@ -366,14 +372,9 @@ async fn advance(
     if (!close && !row.answered) || sequence != current_sequence {
         return Err("stale");
     }
-    cloud_persistence::remote_tunnel::advance_relay_tunnel(
-        tx,
-        id,
-        matches!(actor.role, Role::Host),
-        close,
-    )
-    .await
-    .map_err(|_| "temporaryFailure")?;
+    tx.advance_relay_tunnel(id, matches!(actor.role, Role::Host), close)
+        .await
+        .map_err(|_| "temporaryFailure")?;
     Ok(())
 }
 
@@ -388,7 +389,7 @@ pub(super) async fn assert_queue_bound(pool: &PgPool) {
             let hub = &hub;
             let destination = &destination;
             async move {
-                let mut tx = pool.begin().await.unwrap();
+                let mut tx = RelayTx::Postgres(pool.begin().await.unwrap());
                 match routing::prepare(
                     hub,
                     &mut tx,

@@ -461,11 +461,15 @@ pub async fn moderate_withdraw(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn export(pool: &sqlx::PgPool, user: &str) -> Result<Value, StatusCode> {
-    let rows = cloud_persistence::SqlxLibraryRepository::new(pool.clone())
-        .export(user)
-        .await
-        .map_err(store_error)?;
+pub(crate) async fn export_state(state: &AppState, user: &str) -> Result<Value, StatusCode> {
+    export_with(state.library.as_ref(), user).await
+}
+
+pub(crate) async fn export_with(
+    library: &dyn LibraryRepository,
+    user: &str,
+) -> Result<Value, StatusCode> {
+    let rows = library.export(user).await.map_err(store_error)?;
     let items: Vec<_> = rows
         .iter()
         .map(|r| view(r, true))

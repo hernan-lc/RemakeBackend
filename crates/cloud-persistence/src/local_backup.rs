@@ -4,7 +4,7 @@
 //! `pg_dump` and a local object-volume copy. These primitives keep PostgreSQL
 //! snapshot syntax and object-reference inventory outside the CLI workflow.
 use futures_util::TryStreamExt;
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, SqliteConnection, SqlitePool, Transaction};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalBackupStoreError {
@@ -31,6 +31,8 @@ pub async fn begin_export_snapshot(
     Ok((tx, snapshot))
 }
 
+const REFERENCED_OBJECTS_SQL: &str = "SELECT object_key, version_id, expected_size AS size, expected_sha256 AS sha256 FROM cloud_upload_sessions WHERE status='quarantined' UNION ALL SELECT j.prepared_key, j.prepared_version_id, u.expected_size, u.expected_sha256 FROM cloud_publication_jobs j JOIN cloud_plugin_releases r ON r.id=j.release_id JOIN cloud_upload_sessions u ON u.id=r.upload_id WHERE j.prepared_key IS NOT NULL UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_snapshot_candidate_files UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_registry_generation_files UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_registry_generation_releases";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBackupObjectReference {
     pub object_key: String,
@@ -46,8 +48,7 @@ pub async fn referenced_objects(
     conn: &mut PgConnection,
     max_objects: usize,
 ) -> LocalBackupResult<Vec<LocalBackupObjectReference>> {
-    let mut rows = sqlx::query("SELECT object_key, version_id, expected_size AS size, expected_sha256 AS sha256 FROM cloud_upload_sessions WHERE status='quarantined' UNION ALL SELECT j.prepared_key, j.prepared_version_id, u.expected_size, u.expected_sha256 FROM cloud_publication_jobs j JOIN cloud_plugin_releases r ON r.id=j.release_id JOIN cloud_upload_sessions u ON u.id=r.upload_id WHERE j.prepared_key IS NOT NULL UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_snapshot_candidate_files UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_registry_generation_files UNION ALL SELECT object_key,version_id,size,sha256 FROM cloud_registry_generation_releases")
-        .fetch(&mut *conn);
+    let mut rows = sqlx::query(REFERENCED_OBJECTS_SQL).fetch(&mut *conn);
     let mut objects = Vec::new();
     while let Some(row) = rows.try_next().await? {
         objects.push(LocalBackupObjectReference {
@@ -61,6 +62,41 @@ pub async fn referenced_objects(
         }
     }
     Ok(objects)
+}
+
+/// SQLite object-reference inventory over the exact database bytes being
+/// backed up. The SQL union intentionally matches PostgreSQL because the local
+/// publication and registry schemas preserve the same contract columns.
+pub async fn sqlite_referenced_objects(
+    conn: &mut SqliteConnection,
+    max_objects: usize,
+) -> LocalBackupResult<Vec<LocalBackupObjectReference>> {
+    let mut rows = sqlx::query(REFERENCED_OBJECTS_SQL).fetch(&mut *conn);
+    let mut objects = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        objects.push(LocalBackupObjectReference {
+            object_key: row.try_get("object_key")?,
+            version_id: row.try_get("version_id")?,
+            size: row.try_get("size")?,
+            sha256: row.try_get("sha256")?,
+        });
+        if objects.len() > max_objects {
+            return Err(LocalBackupStoreError::TooManyObjects);
+        }
+    }
+    Ok(objects)
+}
+
+/// True when a SQLite target contains any user schema object. SQLite creates
+/// zero-byte files for new databases; those files are valid empty restore
+/// targets, while every migrated or otherwise occupied database is refused.
+pub async fn sqlite_database_is_occupied(pool: &SqlitePool) -> LocalBackupResult<bool> {
+    sqlx::query_scalar(
+        r"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','index','view','trigger') AND name NOT LIKE 'sqlite\_%' ESCAPE '\')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
 }
 
 /// True when the target database still contains user schemas, tables,

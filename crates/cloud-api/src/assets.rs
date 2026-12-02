@@ -96,7 +96,7 @@ pub async fn upload(
     let image =
         media::inspect(&body).map_err(|_: Rejection| V3Error::new(&rid, Kind::InvalidRequest))?;
     let digest = hex::encode(Sha256::digest(&body));
-    let limits = crate::plans::limits_for(&state.pool, owner).await;
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), owner).await;
     let outcome = state
         .assets
         .upload(

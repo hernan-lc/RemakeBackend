@@ -302,7 +302,7 @@ pub async fn create(
     let slug = format!("ov-{}", id.simple());
     let title = document_title(&request.document);
     let digest = binding_digest(&request.document);
-    let limits = crate::plans::limits_for(&state.pool, owner).await;
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), owner).await;
     state
         .overlays
         .create(
@@ -358,7 +358,7 @@ pub async fn revise(
     let overlay = parse_uuid(&rid, &id)?;
     let request: ReviseOverlay = parse_body(&rid, &body, MAX_DOCUMENT_BYTES + 1024)?;
     let checked = check(&request.document).map_err(|r| refusal(&rid, r))?;
-    let limits = crate::plans::limits_for(&state.pool, owner).await;
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), owner).await;
     let next = state
         .overlays
         .revise(

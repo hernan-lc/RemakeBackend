@@ -27,11 +27,14 @@ pub async fn list(
     Query(query): Query<MembershipQuery>,
 ) -> Result<Json<Value>, V3Error> {
     throttle(&state, &rid, &user.user.id, "peer-memberships", 60).await?;
-    let Some(rows) =
-        cloud_persistence::peer_memberships_snapshot(&state.pool, &user.user.id, device)
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::peer_memberships_snapshot(pool, &user.user.id, device)
             .await
-            .map_err(persistence_db(&rid))?
-    else {
+    } else {
+        cloud_persistence::peer_memberships_snapshot(&state.pool, &user.user.id, device).await
+    }
+    .map_err(persistence_db(&rid))?;
+    let Some(rows) = rows else {
         return Err(V3Error::new(&rid, Kind::NotFound));
     };
     if rows.len() > 64 {

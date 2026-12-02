@@ -14,6 +14,24 @@ pub async fn ready(State(state): State<AppState>) -> StatusCode {
 }
 
 async fn check(state: &AppState) -> bool {
+    if let Some(pool) = &state.sqlite_pool {
+        let applied: Result<bool, _> = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM cloud_sqlite_migrations WHERE name='0020_library_digest_repairs')",
+        )
+        .fetch_one(pool)
+        .await;
+        let auth_user: Result<i64, _> = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='user'",
+        )
+        .fetch_one(pool)
+        .await;
+        let kv: Result<i64, _> = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='_better_auth_kv'",
+        )
+        .fetch_one(pool)
+        .await;
+        return matches!(applied, Ok(true)) && matches!(auth_user, Ok(1)) && matches!(kv, Ok(1));
+    }
     let Ok(rows) = cloud_persistence::applied_migrations(&state.pool).await else {
         return false;
     };

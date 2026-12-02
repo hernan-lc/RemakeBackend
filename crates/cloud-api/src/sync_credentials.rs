@@ -272,11 +272,11 @@ impl SyncCredentials {
 }
 
 async fn load_principal(
-    pool: &sqlx::PgPool,
+    app: &AppState,
     user_id: &str,
     session: Session,
 ) -> Result<AuthPrincipal, StatusCode> {
-    let user = crate::user_record::load_user(pool, user_id).await?;
+    let user = crate::user_record::load_user_state(app, user_id).await?;
     Ok(AuthPrincipal { user, session })
 }
 
@@ -337,9 +337,7 @@ where
         user_id: claims.sub.clone(),
         expires_at: claims.exp,
     };
-    load_principal(&app.pool, &claims.sub, session)
-        .await
-        .map(Some)
+    load_principal(&app, &claims.sub, session).await.map(Some)
 }
 
 async fn authenticate<S>(

@@ -148,10 +148,13 @@ pub async fn check_binding(
 ) -> Result<(), V3Error> {
     let (request, _) = binding(rid, value)?;
     check_relays(rid, &request, &state.peer)?;
-    let found =
-        cloud_persistence::peer_device_binding_exists(&state.pool, owner, request.device_id)
+    let found = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::peer_device_binding_exists(pool, owner, request.device_id)
             .await
-            .map_err(|error| store_error(rid, error))?;
+    } else {
+        cloud_persistence::peer_device_binding_exists(&state.pool, owner, request.device_id).await
+    }
+    .map_err(|error| store_error(rid, error))?;
     if !found {
         return Err(V3Error::new(rid, Kind::NotFound));
     }
@@ -198,10 +201,13 @@ pub async fn own_endpoint(
     State(state): State<AppState>,
     Path(device): Path<Uuid>,
 ) -> Result<Json<Value>, V3Error> {
-    let row = cloud_persistence::own_peer_endpoint(&state.pool, &user.user.id, device)
-        .await
-        .map_err(|error| store_error(&rid, error))?
-        .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+    let row = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::own_peer_endpoint(pool, &user.user.id, device).await
+    } else {
+        cloud_persistence::own_peer_endpoint(&state.pool, &user.user.id, device).await
+    }
+    .map_err(|error| store_error(&rid, error))?
+    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
     Ok(Json(
         json!({"deviceId":row.device_id,"endpointId":row.endpoint_id,"addresses":row.addresses,"relayUrls":row.relay_urls,"revision":row.revision,"kind":row.device_kind,"expiresAt":row.expires_at.to_rfc3339()}),
     ))
@@ -230,23 +236,43 @@ pub async fn publish(
     let digest = binding_digest(&request.binding);
     let device_signature = request.signature.clone();
     let endpoint_signature = request.endpoint_signature.clone();
-    let revision = cloud_persistence::publish_peer_endpoint(
-        &state.pool,
-        owner,
-        request.challenge_id,
-        value.device_id,
-        &value.endpoint_id,
-        &json!(value.addresses),
-        &json!(value.relay_urls),
-        value.expected_revision,
-        &digest,
-        move |device_key, nonce, binding_digest| {
-            let message = proof_message("peer", nonce, binding_digest);
-            verify_proof(device_key, &message, &device_signature)
-                && verify_proof(&endpoint_key, &message, &endpoint_signature)
-        },
-    )
-    .await
+    let revision = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::publish_peer_endpoint(
+            pool,
+            owner,
+            request.challenge_id,
+            value.device_id,
+            &value.endpoint_id,
+            &json!(value.addresses),
+            &json!(value.relay_urls),
+            value.expected_revision,
+            &digest,
+            move |device_key, nonce, binding_digest| {
+                let message = proof_message("peer", nonce, binding_digest);
+                verify_proof(device_key, &message, &device_signature)
+                    && verify_proof(&endpoint_key, &message, &endpoint_signature)
+            },
+        )
+        .await
+    } else {
+        cloud_persistence::publish_peer_endpoint(
+            &state.pool,
+            owner,
+            request.challenge_id,
+            value.device_id,
+            &value.endpoint_id,
+            &json!(value.addresses),
+            &json!(value.relay_urls),
+            value.expected_revision,
+            &digest,
+            move |device_key, nonce, binding_digest| {
+                let message = proof_message("peer", nonce, binding_digest);
+                verify_proof(device_key, &message, &device_signature)
+                    && verify_proof(&endpoint_key, &message, &endpoint_signature)
+            },
+        )
+        .await
+    }
     .map_err(|error| publish_error(&rid, error))?;
     Ok(Json(
         json!({"deviceId":value.device_id,"endpointId":value.endpoint_id,"revision":revision,"ttlSeconds":300}),
@@ -263,9 +289,12 @@ pub async fn discover(
     throttle(&state, &rid, owner, "peer-discover", 120).await?;
     // A consistent read transaction binds discovery to the same host/grant
     // snapshot. The peer protocol still reauthorizes actual operations on host.
-    let rows = cloud_persistence::discover_peer_endpoints(&state.pool, owner, host)
-        .await
-        .map_err(|error| store_error(&rid, error))?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::discover_peer_endpoints(pool, owner, host).await
+    } else {
+        cloud_persistence::discover_peer_endpoints(&state.pool, owner, host).await
+    }
+    .map_err(|error| store_error(&rid, error))?;
     let items: Vec<_> = rows
         .into_iter()
         .map(|row| json!({"deviceId":row.device_id,"endpointId":row.endpoint_id,"addresses":row.addresses,"relayUrls":row.relay_urls,"revision":row.revision,"kind":row.device_kind,"expiresAt":row.expires_at.to_rfc3339()}))

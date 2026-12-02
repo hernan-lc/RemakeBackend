@@ -449,10 +449,13 @@ production trust/deployment remain unverified. See REGISTRY-OPERATIONS.md.
 and the bounded contexts implemented behind repositories. The local runner
 versions schema slices in `cloud_sqlite_migrations`; workspace, legacy sync,
 assets, overlays, packages, backups, library, plans, registry/catalog reads,
-publishers, step-up, publisher keys, temporary approvals, account state and
-Better Auth user projections have focused SQLite tests. Distributed worker
-queues, registry promotion and remote-control leases remain PostgreSQL-only.
-An experimental feature-gated Turso plan repository is the first driver spike,
+publishers, step-up, publisher keys, temporary approvals, account state,
+Better Auth user projections, publication/moderation/worker queues, registry
+promotion and remote-control leases have SQLite implementations with focused
+tests. Local backup/restore and library digest audit/repair are backend-aware;
+SQLite uses `VACUUM INTO`, database-kind-checked restore and `BEGIN IMMEDIATE`
+repair transactions rather than PostgreSQL client tools or row locks. An
+experimental feature-gated Turso plan repository is the first driver spike,
 not yet a full local-store replacement.
 ## Operational procedure consolidation
 

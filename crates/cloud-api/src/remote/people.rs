@@ -36,9 +36,12 @@ pub async fn search(
             .replace('%', "\\%")
             .replace('_', "\\_")
     );
-    let rows = cloud_persistence::search_remote_people(&state.pool, &pattern, &user.user.id)
-        .await
-        .map_err(persistence_db(&rid))?;
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::search_remote_people(pool, &pattern, &user.user.id).await
+    } else {
+        cloud_persistence::search_remote_people(&state.pool, &pattern, &user.user.id).await
+    }
+    .map_err(persistence_db(&rid))?;
     let items: Vec<Value> = rows
         .into_iter()
         .map(|row| json!({"id":row.id,"nickname":row.nickname,"ambiguous":row.ambiguous}))

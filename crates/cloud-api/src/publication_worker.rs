@@ -56,8 +56,11 @@ fn publication_outcome(outcome: Prepared) -> PublicationOutcome {
     }
 }
 
-pub async fn once(pool: &PgPool, store: &QuarantineStore, scanner: &ClamAv) -> Result<bool> {
-    let repository = SqlxWorkerRepository::new(pool.clone());
+pub async fn once_with_repository(
+    repository: &dyn WorkerRepository,
+    store: &QuarantineStore,
+    scanner: &ClamAv,
+) -> Result<bool> {
     let Some(claim) = repository.claim_publication().await? else {
         return Ok(false);
     };
@@ -73,4 +76,11 @@ pub async fn once(pool: &PgPool, store: &QuarantineStore, scanner: &ClamAv) -> R
         .finish_publication(&claim, publication_outcome(outcome))
         .await?;
     Ok(true)
+}
+
+/// PostgreSQL compatibility wrapper used by existing tests and deployments.
+#[allow(dead_code)]
+pub async fn once(pool: &PgPool, store: &QuarantineStore, scanner: &ClamAv) -> Result<bool> {
+    let repository = SqlxWorkerRepository::new(pool.clone());
+    once_with_repository(&repository, store, scanner).await
 }

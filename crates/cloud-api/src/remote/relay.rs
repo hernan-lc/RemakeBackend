@@ -24,7 +24,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Sqlite, Transaction};
 use std::{
     collections::HashMap,
     sync::{
@@ -91,6 +91,410 @@ pub struct Hub {
     node: String,
     state: Mutex<HubState>,
     next_connection: AtomicU64,
+    local_only: bool,
+    sqlite_pool: Option<sqlx::SqlitePool>,
+}
+
+pub(super) enum RelayTx<'a> {
+    Postgres(Transaction<'a, Postgres>),
+    Sqlite(Transaction<'a, Sqlite>),
+}
+
+impl<'a> RelayTx<'a> {
+    pub(super) async fn begin(state: &'a AppState) -> Result<Self, sqlx::Error> {
+        if let Some(pool) = &state.sqlite_pool {
+            Ok(Self::Sqlite(pool.begin_with("BEGIN IMMEDIATE").await?))
+        } else {
+            Ok(Self::Postgres(state.pool.begin().await?))
+        }
+    }
+
+    pub(super) async fn commit(self) -> Result<(), sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => tx.commit().await,
+            Self::Sqlite(tx) => tx.commit().await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn rtc_signal_context(
+        &mut self,
+        session_id: Uuid,
+        host_id: Uuid,
+        host_device_id: Uuid,
+        resource_kind: &str,
+        resource_id: Uuid,
+        node_id: &str,
+        fencing: i64,
+    ) -> Result<Option<cloud_persistence::remote_rtc::RtcSignalContext>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_rtc::rtc_signal_context(
+                    tx,
+                    session_id,
+                    host_id,
+                    host_device_id,
+                    resource_kind,
+                    resource_id,
+                    node_id,
+                    fencing,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_rtc::rtc_signal_context(
+                    tx,
+                    session_id,
+                    host_id,
+                    host_device_id,
+                    resource_kind,
+                    resource_id,
+                    node_id,
+                    fencing,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn rtc_host_lease_online(
+        &mut self,
+        host_id: Uuid,
+        host_device_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_rtc::rtc_host_lease_online(tx, host_id, host_device_id)
+                    .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_rtc::rtc_host_lease_online(
+                    tx,
+                    host_id,
+                    host_device_id,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn insert_rtc_offer(
+        &mut self,
+        negotiation_id: Uuid,
+        session_id: Uuid,
+        host_device_id: Uuid,
+        controller_endpoint: &str,
+        host_endpoint: &str,
+        grant_revision: i64,
+        max_parallel: i64,
+    ) -> Result<cloud_persistence::remote_rtc::RtcOfferInsert, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_rtc::insert_rtc_offer(
+                    tx,
+                    negotiation_id,
+                    session_id,
+                    host_device_id,
+                    controller_endpoint,
+                    host_endpoint,
+                    grant_revision,
+                    max_parallel,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_rtc::insert_rtc_offer(
+                    tx,
+                    negotiation_id,
+                    session_id,
+                    host_device_id,
+                    controller_endpoint,
+                    host_endpoint,
+                    grant_revision,
+                    max_parallel,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn advance_rtc_negotiation(
+        &mut self,
+        actor: cloud_persistence::remote_rtc::RtcSignalActor,
+        negotiation_id: Uuid,
+        session_id: Uuid,
+        host_device_id: Uuid,
+        grant_revision: i64,
+        controller_endpoint: &str,
+        host_endpoint: &str,
+        sequence: i32,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_rtc::advance_rtc_negotiation(
+                    tx,
+                    actor,
+                    negotiation_id,
+                    session_id,
+                    host_device_id,
+                    grant_revision,
+                    controller_endpoint,
+                    host_endpoint,
+                    sequence,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_rtc::advance_rtc_negotiation(
+                    tx,
+                    actor,
+                    negotiation_id,
+                    session_id,
+                    host_device_id,
+                    grant_revision,
+                    controller_endpoint,
+                    host_endpoint,
+                    sequence,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn relay_tunnel_scope(
+        &mut self,
+        session_id: Uuid,
+        host_id: Uuid,
+        host_device_id: Uuid,
+    ) -> Result<Option<cloud_persistence::remote_tunnel::RelayTunnelScopeRow>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::relay_tunnel_scope(
+                    tx,
+                    session_id,
+                    host_id,
+                    host_device_id,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::relay_tunnel_scope(
+                    tx,
+                    session_id,
+                    host_id,
+                    host_device_id,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn relay_host_lease(
+        &mut self,
+        host_id: Uuid,
+        host_device_id: Uuid,
+    ) -> Result<Option<(String, i64)>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::relay_host_lease(tx, host_id, host_device_id)
+                    .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::relay_host_lease(
+                    tx,
+                    host_id,
+                    host_device_id,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn relay_tunnel_host_device(
+        &mut self,
+        tunnel_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<Uuid>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::relay_tunnel_host_device(
+                    tx, tunnel_id, session_id,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::relay_tunnel_host_device(
+                    tx, tunnel_id, session_id,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn insert_relay_tunnel(
+        &mut self,
+        tunnel_id: Uuid,
+        session_id: Uuid,
+        host_device_id: Uuid,
+        controller_endpoint: &str,
+        host_endpoint: &str,
+        grant_revision: i64,
+        host_node: &str,
+        controller_node: &str,
+        host_fencing: i64,
+        controller_fencing: i64,
+        max_open: i64,
+    ) -> Result<cloud_persistence::remote_tunnel::RelayTunnelInsert, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::insert_relay_tunnel(
+                    tx,
+                    tunnel_id,
+                    session_id,
+                    host_device_id,
+                    controller_endpoint,
+                    host_endpoint,
+                    grant_revision,
+                    host_node,
+                    controller_node,
+                    host_fencing,
+                    controller_fencing,
+                    max_open,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::insert_relay_tunnel(
+                    tx,
+                    tunnel_id,
+                    session_id,
+                    host_device_id,
+                    controller_endpoint,
+                    host_endpoint,
+                    grant_revision,
+                    host_node,
+                    controller_node,
+                    host_fencing,
+                    controller_fencing,
+                    max_open,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn lock_relay_tunnel(
+        &mut self,
+        tunnel_id: Uuid,
+        session_id: Uuid,
+        host_device_id: Uuid,
+        grant_revision: i64,
+        controller_endpoint: &str,
+        host_endpoint: &str,
+        host_node: &str,
+        controller_node: &str,
+        host_fencing: i64,
+        controller_fencing: i64,
+    ) -> Result<Option<cloud_persistence::remote_tunnel::RelayTunnelRow>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::lock_relay_tunnel(
+                    tx,
+                    tunnel_id,
+                    session_id,
+                    host_device_id,
+                    grant_revision,
+                    controller_endpoint,
+                    host_endpoint,
+                    host_node,
+                    controller_node,
+                    host_fencing,
+                    controller_fencing,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::lock_relay_tunnel(
+                    tx,
+                    tunnel_id,
+                    session_id,
+                    host_device_id,
+                    grant_revision,
+                    controller_endpoint,
+                    host_endpoint,
+                    host_node,
+                    controller_node,
+                    host_fencing,
+                    controller_fencing,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn answer_relay_tunnel(
+        &mut self,
+        tunnel_id: Uuid,
+    ) -> Result<chrono::DateTime<chrono::Utc>, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::answer_relay_tunnel(tx, tunnel_id).await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::answer_relay_tunnel(tx, tunnel_id).await
+            }
+        }
+    }
+
+    pub(super) async fn advance_relay_tunnel(
+        &mut self,
+        tunnel_id: Uuid,
+        host_actor: bool,
+        close: bool,
+    ) -> Result<(), sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_tunnel::advance_relay_tunnel(
+                    tx, tunnel_id, host_actor, close,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_tunnel::advance_relay_tunnel(
+                    tx, tunnel_id, host_actor, close,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn enqueue_bounded_frame(
+        &mut self,
+        kind: cluster::Kind,
+        target: Uuid,
+        node: &str,
+        payload: &str,
+        capacity: i64,
+    ) -> Result<cloud_persistence::remote_cluster::BoundedFrameEnqueue, sqlx::Error> {
+        match self {
+            Self::Postgres(tx) => {
+                cloud_persistence::remote_cluster::enqueue_bounded_frame(
+                    tx, kind, target, node, payload, capacity,
+                )
+                .await
+            }
+            Self::Sqlite(tx) => {
+                cloud_persistence::sqlite_remote_cluster::enqueue_bounded_frame(
+                    tx, kind, target, node, payload, capacity,
+                )
+                .await
+            }
+        }
+    }
 }
 
 /// Frame types used only between nodes to close a connection owned elsewhere.
@@ -102,7 +506,18 @@ impl Hub {
             node: node.into(),
             state: Mutex::new(HubState::default()),
             next_connection: AtomicU64::new(0),
+            local_only: false,
+            sqlite_pool: None,
         }
+    }
+
+    /// Single-process mode for the embedded SQLite backend: if a link is not
+    /// in memory it is offline, because there is no peer API node that can own it.
+    pub fn new_local(node: impl Into<String>, sqlite_pool: sqlx::SqlitePool) -> Self {
+        let mut hub = Self::new(node);
+        hub.local_only = true;
+        hub.sqlite_pool = Some(sqlite_pool);
+        hub
     }
 
     pub fn node(&self) -> &str {
@@ -125,10 +540,11 @@ impl Hub {
         if self.lock().hosts.contains_key(&host) {
             return true;
         }
-        matches!(
-            cluster::owner(pool, cluster::Kind::Host, host).await,
-            Ok(Some(_))
-        )
+        !self.local_only
+            && matches!(
+                cluster::owner(pool, cluster::Kind::Host, host).await,
+                Ok(Some(_))
+            )
     }
 
     fn register_host(
@@ -230,16 +646,20 @@ impl Hub {
         if self.local_send_host(host, frame) {
             return true;
         }
-        self.enqueue_remote(pool, cluster::Kind::Host, host, frame)
-            .await
+        !self.local_only
+            && self
+                .enqueue_remote(pool, cluster::Kind::Host, host, frame)
+                .await
     }
 
     pub async fn route_to_session(&self, pool: &PgPool, session: Uuid, frame: &Value) -> bool {
         if self.local_send_session(session, frame) {
             return true;
         }
-        self.enqueue_remote(pool, cluster::Kind::Session, session, frame)
-            .await
+        !self.local_only
+            && self
+                .enqueue_remote(pool, cluster::Kind::Session, session, frame)
+                .await
     }
 
     async fn enqueue_remote(
@@ -268,13 +688,15 @@ impl Hub {
             let _ = link.tx.try_send(Outbound::Close(reason));
             return;
         }
-        self.enqueue_remote(
-            pool,
-            cluster::Kind::Session,
-            session,
-            &json!({"type": CLOSE_FRAME, "reason": reason}),
-        )
-        .await;
+        if !self.local_only {
+            self.enqueue_remote(
+                pool,
+                cluster::Kind::Session,
+                session,
+                &json!({"type": CLOSE_FRAME, "reason": reason}),
+            )
+            .await;
+        }
     }
 
     /// Closes the host link of a revoked device. Remote links are told through the owner queue.
@@ -301,14 +723,16 @@ impl Hub {
             found
         };
         if local.is_empty() {
-            if let Some(host) = host {
-                self.enqueue_remote(
-                    pool,
-                    cluster::Kind::Host,
-                    host,
-                    &json!({"type": CLOSE_FRAME, "reason": reason}),
-                )
-                .await;
+            if !self.local_only {
+                if let Some(host) = host {
+                    self.enqueue_remote(
+                        pool,
+                        cluster::Kind::Host,
+                        host,
+                        &json!({"type": CLOSE_FRAME, "reason": reason}),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -333,25 +757,29 @@ impl Hub {
                 }
             }
         }
-        self.enqueue_remote(
-            pool,
-            cluster::Kind::Host,
-            host,
-            &json!({"type": CLOSE_FRAME, "reason": reason}),
-        )
-        .await;
-        let remote_sessions =
-            cloud_persistence::remote_relay::active_remote_session_ids_with_live_leases(pool, host)
-                .await
-                .unwrap_or_default();
-        for session in remote_sessions {
+        if !self.local_only {
             self.enqueue_remote(
                 pool,
-                cluster::Kind::Session,
-                session,
+                cluster::Kind::Host,
+                host,
                 &json!({"type": CLOSE_FRAME, "reason": reason}),
             )
             .await;
+            let remote_sessions =
+                cloud_persistence::remote_relay::active_remote_session_ids_with_live_leases(
+                    pool, host,
+                )
+                .await
+                .unwrap_or_default();
+            for session in remote_sessions {
+                self.enqueue_remote(
+                    pool,
+                    cluster::Kind::Session,
+                    session,
+                    &json!({"type": CLOSE_FRAME, "reason": reason}),
+                )
+                .await;
+            }
         }
     }
 
@@ -397,7 +825,69 @@ impl Hub {
     /// Renews every local lease. A connection whose lease was lost is closed here
     /// so that two nodes never serve the same connection.
     async fn renew_local(&self, pool: &PgPool) {
-        let _ = cluster::heartbeat(pool, &self.node).await;
+        if let Some(sqlite_pool) = &self.sqlite_pool {
+            let _ =
+                cloud_persistence::sqlite_remote_cluster::heartbeat(sqlite_pool, &self.node).await;
+        } else {
+            let _ = cluster::heartbeat(pool, &self.node).await;
+        }
+        let hosts: Vec<(Uuid, i64)> = self
+            .lock()
+            .hosts
+            .iter()
+            .map(|(h, l)| (*h, l.fencing))
+            .collect();
+        for (host, fencing) in hosts {
+            let renewed = if let Some(sqlite_pool) = &self.sqlite_pool {
+                cloud_persistence::sqlite_remote_cluster::renew(
+                    sqlite_pool,
+                    &self.node,
+                    cluster::Kind::Host,
+                    host,
+                    fencing,
+                )
+                .await
+            } else {
+                cluster::renew(pool, &self.node, cluster::Kind::Host, host, fencing).await
+            };
+            if !matches!(renewed, Ok(true)) {
+                if let Some(link) = self.lock().hosts.remove(&host) {
+                    let _ = link.tx.try_send(Outbound::Close("leaseLost"));
+                }
+            }
+        }
+        let sessions: Vec<(Uuid, i64)> = self
+            .lock()
+            .sessions
+            .iter()
+            .map(|(s, l)| (*s, l.fencing))
+            .collect();
+        for (session, fencing) in sessions {
+            let renewed = if let Some(sqlite_pool) = &self.sqlite_pool {
+                cloud_persistence::sqlite_remote_cluster::renew(
+                    sqlite_pool,
+                    &self.node,
+                    cluster::Kind::Session,
+                    session,
+                    fencing,
+                )
+                .await
+            } else {
+                cluster::renew(pool, &self.node, cluster::Kind::Session, session, fencing).await
+            };
+            if !matches!(renewed, Ok(true)) {
+                if let Some(link) = self.lock().sessions.remove(&session) {
+                    let _ = link.tx.try_send(Outbound::Close("leaseLost"));
+                }
+            }
+        }
+    }
+
+    async fn renew_local_sqlite(&self) {
+        let Some(pool) = &self.sqlite_pool else {
+            return;
+        };
+        let _ = cloud_persistence::sqlite_remote_cluster::heartbeat(pool, &self.node).await;
         let hosts: Vec<(Uuid, i64)> = self
             .lock()
             .hosts
@@ -406,7 +896,14 @@ impl Hub {
             .collect();
         for (host, fencing) in hosts {
             if !matches!(
-                cluster::renew(pool, &self.node, cluster::Kind::Host, host, fencing).await,
+                cloud_persistence::sqlite_remote_cluster::renew(
+                    pool,
+                    &self.node,
+                    cluster::Kind::Host,
+                    host,
+                    fencing
+                )
+                .await,
                 Ok(true)
             ) {
                 if let Some(link) = self.lock().hosts.remove(&host) {
@@ -422,7 +919,14 @@ impl Hub {
             .collect();
         for (session, fencing) in sessions {
             if !matches!(
-                cluster::renew(pool, &self.node, cluster::Kind::Session, session, fencing).await,
+                cloud_persistence::sqlite_remote_cluster::renew(
+                    pool,
+                    &self.node,
+                    cluster::Kind::Session,
+                    session,
+                    fencing
+                )
+                .await,
                 Ok(true)
             ) {
                 if let Some(link) = self.lock().sessions.remove(&session) {
@@ -505,12 +1009,20 @@ struct Authorized {
 
 /// Consumes the ticket on first use, then re-checks everything it authorizes.
 /// A ticket is spent even when validation fails.
-async fn authenticate(pool: &PgPool, ticket: &str) -> Result<Authorized, &'static str> {
-    let authorization = cloud_persistence::remote_relay::authenticate_remote_ticket(
-        pool,
-        &super::secret_hash(ticket),
-    )
-    .await
+async fn authenticate(state: &AppState, ticket: &str) -> Result<Authorized, &'static str> {
+    let authorization = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::authenticate_remote_ticket(
+            pool,
+            &super::secret_hash(ticket),
+        )
+        .await
+    } else {
+        cloud_persistence::remote_relay::authenticate_remote_ticket(
+            &state.pool,
+            &super::secret_hash(ticket),
+        )
+        .await
+    }
     .map_err(|error| match error {
         cloud_persistence::remote_relay::RemoteRelayAuthError::TicketInvalid => "ticketInvalid",
         cloud_persistence::remote_relay::RemoteRelayAuthError::HostUnavailable => "hostUnavailable",
@@ -530,6 +1042,41 @@ async fn authenticate(pool: &PgPool, ticket: &str) -> Result<Authorized, &'stati
         session: authorization.session_id,
         grant_revision: authorization.grant_revision,
     })
+}
+
+async fn cluster_acquire_state(
+    state: &AppState,
+    kind: cluster::Kind,
+    id: Uuid,
+    device: Uuid,
+) -> Result<Option<i64>, sqlx::Error> {
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_cluster::acquire(
+            pool,
+            state.remote.node(),
+            kind,
+            id,
+            device,
+        )
+        .await
+    } else {
+        cluster::acquire(&state.pool, state.remote.node(), kind, id, device).await
+    }
+}
+
+async fn cluster_release_state(state: &AppState, kind: cluster::Kind, id: Uuid, fencing: i64) {
+    if let Some(pool) = &state.sqlite_pool {
+        let _ = cloud_persistence::sqlite_remote_cluster::release(
+            pool,
+            state.remote.node(),
+            kind,
+            id,
+            fencing,
+        )
+        .await;
+    } else {
+        let _ = cluster::release(&state.pool, state.remote.node(), kind, id, fencing).await;
+    }
 }
 
 fn frame(kind: &str, fields: Value) -> String {
@@ -560,7 +1107,7 @@ async fn run(state: AppState, socket: WebSocketStream<TokioIo<hyper::upgrade::Up
         let _ = sink.send(Message::Close(None)).await;
         return;
     };
-    let authorized = match authenticate(&state.pool, &ticket).await {
+    let authorized = match authenticate(&state, &ticket).await {
         Ok(authorized) => authorized,
         Err(code) => {
             let _ = sink
@@ -592,20 +1139,12 @@ async fn run(state: AppState, socket: WebSocketStream<TokioIo<hyper::upgrade::Up
                     ))
                     .await;
                 let _ = sink.send(Message::Close(None)).await;
-                close_session_row(&state.pool, session).await;
+                close_session_row(&state, session).await;
                 return;
             }
         }
     }
-    let fencing = match cluster::acquire(
-        &state.pool,
-        hub.node(),
-        link_kind,
-        link_id,
-        authorized.device,
-    )
-    .await
-    {
+    let fencing = match cluster_acquire_state(&state, link_kind, link_id, authorized.device).await {
         Ok(Some(fencing)) => fencing,
         _ => {
             let _ = sink
@@ -687,8 +1226,14 @@ async fn run(state: AppState, socket: WebSocketStream<TokioIo<hyper::upgrade::Up
     cleanup(&state, &authorized, connection).await;
 }
 
-async fn close_session_row(pool: &PgPool, session: Uuid) {
-    let _ = cloud_persistence::remote_relay::close_remote_session_row(pool, session).await;
+async fn close_session_row(state: &AppState, session: Uuid) {
+    if let Some(pool) = &state.sqlite_pool {
+        let _ =
+            cloud_persistence::sqlite_remote_relay::close_remote_session_row(pool, session).await;
+    } else {
+        let _ =
+            cloud_persistence::remote_relay::close_remote_session_row(&state.pool, session).await;
+    }
 }
 
 /// Releases routing state. Commands in flight on a lost host become `unknown`.
@@ -696,19 +1241,20 @@ async fn cleanup(state: &AppState, authorized: &Authorized, connection: u64) {
     match authorized.role {
         Role::Host => {
             if let Some(fencing) = state.remote.unregister_host(authorized.host, connection) {
-                let _ = cluster::release(
-                    &state.pool,
-                    state.remote.node(),
-                    cluster::Kind::Host,
-                    authorized.host,
-                    fencing,
-                )
-                .await;
-                let lost = cloud_persistence::remote_relay::mark_host_commands_disconnected(
-                    &state.pool,
-                    authorized.host,
-                )
-                .await
+                cluster_release_state(state, cluster::Kind::Host, authorized.host, fencing).await;
+                let lost = if let Some(pool) = &state.sqlite_pool {
+                    cloud_persistence::sqlite_remote_relay::mark_host_commands_disconnected(
+                        pool,
+                        authorized.host,
+                    )
+                    .await
+                } else {
+                    cloud_persistence::remote_relay::mark_host_commands_disconnected(
+                        &state.pool,
+                        authorized.host,
+                    )
+                    .await
+                }
                 .unwrap_or_default();
                 for row in lost {
                     let session: Uuid = row.session_id;
@@ -720,16 +1266,9 @@ async fn cleanup(state: &AppState, authorized: &Authorized, connection: u64) {
         Role::Controller => {
             if let Some(session) = authorized.session {
                 if let Some(fencing) = state.remote.unregister_session(session, connection) {
-                    let _ = cluster::release(
-                        &state.pool,
-                        state.remote.node(),
-                        cluster::Kind::Session,
-                        session,
-                        fencing,
-                    )
-                    .await;
+                    cluster_release_state(state, cluster::Kind::Session, session, fencing).await;
                 }
-                close_session_row(&state.pool, session).await;
+                close_session_row(&state, session).await;
             }
         }
     }
@@ -767,6 +1306,18 @@ async fn handle_frame(
     }
 }
 
+async fn load_command_state(
+    state: &AppState,
+    host: Uuid,
+    command: &str,
+) -> Result<Option<cloud_persistence::remote_relay::RemoteCommandState>, sqlx::Error> {
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::load_remote_command_state(pool, host, command).await
+    } else {
+        cloud_persistence::remote_relay::load_remote_command_state(&state.pool, host, command).await
+    }
+}
+
 /// The host reports the revision it persisted. Only that exact revision becomes
 /// operational; a newer edit leaves the grant pending.
 async fn confirm_grant(state: &AppState, host: Uuid, value: &Value) -> String {
@@ -777,13 +1328,20 @@ async fn confirm_grant(state: &AppState, host: Uuid, value: &Value) -> String {
     let (Some(grant), Some(revision)) = (grant, revision) else {
         return frame("error", json!({"code": "invalidFrame"}));
     };
-    let updated = cloud_persistence::remote_relay::confirm_remote_grant_revision(
-        &state.pool,
-        grant,
-        host,
-        revision,
-    )
-    .await;
+    let updated = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::confirm_remote_grant_revision(
+            pool, grant, host, revision,
+        )
+        .await
+    } else {
+        cloud_persistence::remote_relay::confirm_remote_grant_revision(
+            &state.pool,
+            grant,
+            host,
+            revision,
+        )
+        .await
+    };
     match updated {
         Ok(true) => frame(
             "ack",
@@ -831,10 +1389,7 @@ async fn host_result(state: &AppState, host: Uuid, value: &Value) -> String {
         }
         _ => None,
     };
-    let Ok(Some(row)) =
-        cloud_persistence::remote_relay::load_remote_command_state(&state.pool, host, command)
-            .await
-    else {
+    let Ok(Some(row)) = load_command_state(state, host, command).await else {
         return frame("error", json!({"code": "unknownCommand"}));
     };
     let from: String = row.status;
@@ -845,16 +1400,29 @@ async fn host_result(state: &AppState, host: Uuid, value: &Value) -> String {
     if !transition_allowed(&from, to) {
         return frame("error", json!({"code": "invalidTransition"}));
     }
-    let updated = cloud_persistence::remote_relay::update_remote_command_status(
-        &state.pool,
-        host,
-        command,
-        to,
-        code.as_deref(),
-        result.as_ref(),
-        &from,
-    )
-    .await;
+    let updated = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::update_remote_command_status(
+            pool,
+            host,
+            command,
+            to,
+            code.as_deref(),
+            result.as_ref(),
+            &from,
+        )
+        .await
+    } else {
+        cloud_persistence::remote_relay::update_remote_command_status(
+            &state.pool,
+            host,
+            command,
+            to,
+            code.as_deref(),
+            result.as_ref(),
+            &from,
+        )
+        .await
+    };
     if !matches!(updated, Ok(true)) {
         return frame("error", json!({"code": "conflict"}));
     }
@@ -881,16 +1449,19 @@ struct Receipt {
     digest: String,
 }
 
-async fn load_receipt(pool: &PgPool, host: Uuid, command: &str) -> Option<Receipt> {
-    cloud_persistence::remote_relay::load_remote_command_receipt(pool, host, command)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| Receipt {
-            status: row.status,
-            session: row.session_id,
-            digest: row.args_sha256,
-        })
+async fn load_receipt(state: &AppState, host: Uuid, command: &str) -> Option<Receipt> {
+    let row = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::load_remote_command_receipt(pool, host, command)
+            .await
+    } else {
+        cloud_persistence::remote_relay::load_remote_command_receipt(&state.pool, host, command)
+            .await
+    };
+    row.ok().flatten().map(|row| Receipt {
+        status: row.status,
+        session: row.session_id,
+        digest: row.args_sha256,
+    })
 }
 
 /// Replays a stored receipt for the same command id, or refuses a different body.
@@ -917,7 +1488,7 @@ fn reject(command: &str, code: &str) -> String {
 
 async fn controller_command(state: &AppState, authorized: &Authorized, value: &Value) -> String {
     // Expire stale receipts first so a late command never races an old lifetime.
-    expire_stale(&state.pool, &state.remote).await;
+    expire_stale_state(state, &state.remote).await;
     let Some(session) = authorized.session else {
         return frame("error", json!({"code": "unsupportedFrame"}));
     };
@@ -934,7 +1505,7 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
     }
     let digest =
         sha256_hex(canonical_json(&json!({"operation": operation, "args": args})).as_bytes());
-    if let Some(receipt) = load_receipt(&state.pool, authorized.host, &command).await {
+    if let Some(receipt) = load_receipt(state, authorized.host, &command).await {
         return replay(&command, &receipt, session, &digest);
     }
     let now = now_ms();
@@ -949,7 +1520,7 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
     .await;
     if let Err(code) = admission {
         insert_receipt(
-            &state.pool,
+            state,
             authorized.host,
             &command,
             session,
@@ -964,7 +1535,7 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
     }
     if !state.remote.host_online(&state.pool, authorized.host).await {
         insert_receipt(
-            &state.pool,
+            state,
             authorized.host,
             &command,
             session,
@@ -977,20 +1548,33 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
         .await;
         return reject(&command, "offline");
     }
-    let inserted = cloud_persistence::remote_relay::insert_accepted_remote_command(
-        &state.pool,
-        authorized.host,
-        &command,
-        session,
-        &operation,
-        &digest,
-        expires_at.unwrap_or(now),
-    )
-    .await;
+    let inserted = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::insert_accepted_remote_command(
+            pool,
+            authorized.host,
+            &command,
+            session,
+            &operation,
+            &digest,
+            expires_at.unwrap_or(now),
+        )
+        .await
+    } else {
+        cloud_persistence::remote_relay::insert_accepted_remote_command(
+            &state.pool,
+            authorized.host,
+            &command,
+            session,
+            &operation,
+            &digest,
+            expires_at.unwrap_or(now),
+        )
+        .await
+    };
     match inserted {
         Ok(true) => {}
         Ok(_) => {
-            return match load_receipt(&state.pool, authorized.host, &command).await {
+            return match load_receipt(state, authorized.host, &command).await {
                 Some(receipt) => replay(&command, &receipt, session, &digest),
                 None => reject(&command, "temporaryFailure"),
             };
@@ -1017,12 +1601,21 @@ async fn controller_command(state: &AppState, authorized: &Authorized, value: &V
         .await
     {
         // Nothing reached the host, so the receipt can close as rejected without ambiguity.
-        let _ = cloud_persistence::remote_relay::reject_accepted_remote_command_offline(
-            &state.pool,
-            authorized.host,
-            &command,
-        )
-        .await;
+        if let Some(pool) = &state.sqlite_pool {
+            let _ = cloud_persistence::sqlite_remote_relay::reject_accepted_remote_command_offline(
+                pool,
+                authorized.host,
+                &command,
+            )
+            .await;
+        } else {
+            let _ = cloud_persistence::remote_relay::reject_accepted_remote_command_offline(
+                &state.pool,
+                authorized.host,
+                &command,
+            )
+            .await;
+        }
         return reject(&command, "offline");
     }
     frame("command.accepted", json!({"commandId": command}))
@@ -1052,17 +1645,22 @@ async fn admit(
         return Err("unknownOperation");
     }
     let session = authorized.session.ok_or("forbidden")?;
-    let inflight =
-        cloud_persistence::remote_relay::count_inflight_remote_commands(&state.pool, session)
-            .await
-            .map_err(|_| "temporaryFailure")?;
+    let inflight = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::count_inflight_remote_commands(pool, session).await
+    } else {
+        cloud_persistence::remote_relay::count_inflight_remote_commands(&state.pool, session).await
+    }
+    .map_err(|_| "temporaryFailure")?;
     if inflight as usize >= MAX_INFLIGHT_PER_SESSION {
         return Err("busy");
     }
-    let grant = cloud_persistence::remote_relay::load_remote_grant_admission(&state.pool, session)
-        .await
-        .map_err(|_| "temporaryFailure")?
-        .ok_or("revoked")?;
+    let grant = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::load_remote_grant_admission(pool, session).await
+    } else {
+        cloud_persistence::remote_relay::load_remote_grant_admission(&state.pool, session).await
+    }
+    .map_err(|_| "temporaryFailure")?
+    .ok_or("revoked")?;
     if grant.status != "active" || grant.revision != authorized.grant_revision {
         return Err("revoked");
     }
@@ -1076,7 +1674,7 @@ async fn admit(
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_receipt(
-    pool: &PgPool,
+    state: &AppState,
     host: Uuid,
     command: &str,
     session: Uuid,
@@ -1086,18 +1684,33 @@ async fn insert_receipt(
     code: Option<&str>,
     expires_at_ms: i64,
 ) {
-    let _ = cloud_persistence::remote_relay::insert_remote_command_receipt(
-        pool,
-        host,
-        command,
-        session,
-        operation,
-        digest,
-        status,
-        code,
-        expires_at_ms,
-    )
-    .await;
+    if let Some(pool) = &state.sqlite_pool {
+        let _ = cloud_persistence::sqlite_remote_relay::insert_remote_command_receipt(
+            pool,
+            host,
+            command,
+            session,
+            operation,
+            digest,
+            status,
+            code,
+            expires_at_ms,
+        )
+        .await;
+    } else {
+        let _ = cloud_persistence::remote_relay::insert_remote_command_receipt(
+            &state.pool,
+            host,
+            command,
+            session,
+            operation,
+            digest,
+            status,
+            code,
+            expires_at_ms,
+        )
+        .await;
+    }
 }
 
 /// Owners of a team, and the controller's own account, may read a receipt.
@@ -1111,11 +1724,15 @@ pub async fn command_status(
     if !is_command_id(&command_id) {
         return Err(V3Error::new(&rid, Kind::InvalidRequest));
     }
-    let row =
+    let row = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::load_remote_command_status(pool, host, &command_id)
+            .await
+    } else {
         cloud_persistence::remote_relay::load_remote_command_status(&state.pool, host, &command_id)
             .await
-            .map_err(db(&rid))?
-            .ok_or(V3Error::new(&rid, Kind::NotFound))?;
+    }
+    .map_err(db(&rid))?
+    .ok_or(V3Error::new(&rid, Kind::NotFound))?;
     let owner: String = user.user.id.clone();
     if row.host_owner != owner && row.controller_owner != owner {
         return Err(V3Error::new(&rid, Kind::NotFound));
@@ -1157,6 +1774,42 @@ pub fn spawn_background(pool: PgPool, hub: std::sync::Arc<Hub>) {
 
 /// Marks accepted commands whose lifetime ended as `expired`. Running commands are
 /// left alone: the host may still be executing them, so they stay in flight.
+/// Background maintenance for embedded single-node SQLite mode. There is no
+/// cross-node drain loop because remote ownership is impossible, but leases
+/// still renew/fence and stale command receipts still expire.
+pub fn spawn_background_sqlite(pool: sqlx::SqlitePool, hub: std::sync::Arc<Hub>) {
+    tokio::spawn(async move {
+        let mut renew = tokio::time::interval(cluster::RENEW_EVERY);
+        let mut reap = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = renew.tick() => hub.renew_local_sqlite().await,
+                _ = reap.tick() => {
+                    let _ = cloud_persistence::sqlite_remote_cluster::reap(&pool).await;
+                    expire_stale_sqlite(&pool, &hub).await;
+                }
+            }
+        }
+    });
+}
+
+async fn expire_stale_sqlite(pool: &sqlx::SqlitePool, hub: &Hub) -> u64 {
+    cloud_persistence::sqlite_remote_relay::cleanup_remote_relay_runtime_rows(pool).await;
+    let rows = cloud_persistence::sqlite_remote_relay::expire_accepted_remote_commands(pool)
+        .await
+        .unwrap_or_default();
+    let count = rows.len() as u64;
+    for row in rows {
+        // In local-only mode routing is entirely in memory, so use the tiny
+        // local sender directly instead of requiring a backend pool handle.
+        hub.local_send_session(
+            row.session_id,
+            &json!({"type": "result", "commandId": row.command_id, "status": "expired"}),
+        );
+    }
+    count
+}
+
 pub async fn expire_stale(pool: &PgPool, hub: &Hub) -> u64 {
     cloud_persistence::remote_relay::cleanup_remote_relay_runtime_rows(pool).await;
     let rows = cloud_persistence::remote_relay::expire_accepted_remote_commands(pool)
@@ -1166,6 +1819,27 @@ pub async fn expire_stale(pool: &PgPool, hub: &Hub) -> u64 {
     for row in rows {
         hub.route_to_session(
             pool,
+            row.session_id,
+            &json!({"type": "result", "commandId": row.command_id, "status": "expired"}),
+        )
+        .await;
+    }
+    count
+}
+
+pub async fn expire_stale_state(state: &AppState, hub: &Hub) -> u64 {
+    let rows = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote_relay::cleanup_remote_relay_runtime_rows(pool).await;
+        cloud_persistence::sqlite_remote_relay::expire_accepted_remote_commands(pool).await
+    } else {
+        cloud_persistence::remote_relay::cleanup_remote_relay_runtime_rows(&state.pool).await;
+        cloud_persistence::remote_relay::expire_accepted_remote_commands(&state.pool).await
+    }
+    .unwrap_or_default();
+    let count = rows.len() as u64;
+    for row in rows {
+        hub.route_to_session(
+            &state.pool,
             row.session_id,
             &json!({"type": "result", "commandId": row.command_id, "status": "expired"}),
         )

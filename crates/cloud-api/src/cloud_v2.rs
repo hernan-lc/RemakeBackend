@@ -113,7 +113,7 @@ pub fn routes() -> Router<AppState> {
         ))
         .layer(axum::middleware::map_response(crate::sync::sync_response))
 }
-async fn capabilities() -> Json<Value> {
+async fn capabilities(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "apiVersion":2,"instanceMode":"single","userConfigurableRegistries":false,
         "catalog":{"plugins":"/api/v2/catalog/plugins","documents":"/api/v2/catalog/documents"},
@@ -129,7 +129,7 @@ async fn capabilities() -> Json<Value> {
         "authentication":{"providers":"/api/v1/auth/providers","nativeHandoff":"/api/v1/desktop/handoff","nativeRedeem":"/api/v1/native/handoff/redeem"},
         // v3 additions are additive: v2 clients ignore them and keep their semantics.
         "presentationCatalog":{"apiVersion":3,"itemsPath":"/api/v3/catalog/items","resolvePath":"/api/v3/catalog/items/resolve","kinds":["plugin","template","profile"],"available":true},
-        "remoteControl":{"protocolVersion":crate::remote::PROTOCOL_VERSION,"supported":true,"available":true,"multiReplica":true,"hostsPath":"/api/v3/remote/hosts","devicesPath":"/api/v3/remote/devices","challengesPath":"/api/v3/remote/challenges","invitationsRedeemPath":"/api/v3/remote/invitations/redeem","ticketPath":"/api/v3/remote/tickets","socketPath":"/api/v3/remote/socket","rtcSignaling":crate::remote::relay::signaling::capabilities()},
+        "remoteControl":{"protocolVersion":crate::remote::PROTOCOL_VERSION,"supported":true,"available":true,"multiReplica":state.sqlite_pool.is_none(),"hostsPath":"/api/v3/remote/hosts","devicesPath":"/api/v3/remote/devices","challengesPath":"/api/v3/remote/challenges","invitationsRedeemPath":"/api/v3/remote/invitations/redeem","ticketPath":"/api/v3/remote/tickets","socketPath":"/api/v3/remote/socket","rtcSignaling":crate::remote::relay::signaling::capabilities()},
         "integrations":{"providersPath":"/api/v3/integrations/providers","providers":crate::integrations::published_providers().len()},
         "media":{"assetsPath":"/api/v3/assets","formats":["image/png","image/jpeg","image/webp"],"maxBytes":crate::media::MAX_BYTES,"available":true,
             // Additive: keyset listing, labels, rename and guarded delete.
@@ -292,8 +292,8 @@ async fn export(
     let legacy = crate::account::export_inner(user.clone(), state.clone())
         .await?
         .0;
-    let workspace = workspace::snapshot(&state.pool, &user.user.id).await?;
-    let library = library::export(&state.pool, &user.user.id).await?;
+    let workspace = workspace::snapshot_state(&state, &user.user.id).await?;
+    let library = library::export_state(&state, &user.user.id).await?;
     let value =
         json!({"schemaVersion":2,"account":legacy,"workspaceSync":workspace,"library":library});
     if serde_json::to_vec(&value)

@@ -224,9 +224,12 @@ pub async fn reserve(
     )
     .await?;
 
-    let user_id = cloud_persistence::user_id_for_email(&state.pool, &input.email)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let user_id = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_user_id_for_email(pool, &input.email).await
+    } else {
+        cloud_persistence::user_id_for_email(&state.pool, &input.email).await
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let reservation_id = random_hex(16);
     let generation = match &user_id {
         Some(id) => crate::desktop::generation_of(&state, id).await?,
@@ -274,10 +277,13 @@ pub async fn relay(
         .as_deref()
         .ok_or(StatusCode::FORBIDDEN)?; // use OAuth
 
-    let sessions =
-        cloud_persistence::active_session_ids_for_owner(&state.pool, user_id, MAX_DEVICES)
+    let sessions = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::active_session_ids_for_owner(pool, user_id, MAX_DEVICES)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        cloud_persistence::active_session_ids_for_owner(&state.pool, user_id, MAX_DEVICES).await
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if sessions.is_empty() {
         return Err(StatusCode::CONFLICT); // master only: no remote control possible
     }
@@ -405,7 +411,7 @@ pub async fn redeem(
     }
     let _ = kv(&state)?.get_and_delete(&key).await;
 
-    let user = crate::user_record::load_user(&state.pool, user_id).await?;
+    let user = crate::user_record::load_user_state(&state, user_id).await?;
     let result = SessionService::new(state.auth.clone())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .create(user, true)

@@ -35,15 +35,27 @@ pub async fn check_binding(
     value: &Value,
 ) -> Result<(), V3Error> {
     let binding = parse(rid, value)?;
-    let found = cloud_persistence::peer_grant_binding_exists(
-        &state.pool,
-        owner,
-        binding.grant_id,
-        binding.host_id,
-        binding.device_id,
-        binding.revision,
-    )
-    .await
+    let found = if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::peer_grant_binding_exists(
+            pool,
+            owner,
+            binding.grant_id,
+            binding.host_id,
+            binding.device_id,
+            binding.revision,
+        )
+        .await
+    } else {
+        cloud_persistence::peer_grant_binding_exists(
+            &state.pool,
+            owner,
+            binding.grant_id,
+            binding.host_id,
+            binding.device_id,
+            binding.revision,
+        )
+        .await
+    }
     .map_err(persistence_db(rid))?;
     if !found {
         return Err(V3Error::new(rid, Kind::NotFound));
@@ -71,21 +83,39 @@ pub async fn confirm(
     throttle(&state, &rid, owner, "peer-grant-confirm", 120).await?;
     let digest = binding_digest(&request.binding);
     let signature = request.signature.clone();
-    cloud_persistence::confirm_peer_grant(
-        &state.pool,
-        owner,
-        request.challenge_id,
-        binding.host_id,
-        binding.device_id,
-        binding.grant_id,
-        binding.revision,
-        &digest,
-        move |public_key, nonce, binding_digest| {
-            let message = proof_message("peer-grant", nonce, binding_digest);
-            verify_proof(public_key, &message, &signature)
-        },
-    )
-    .await
+    if let Some(pool) = &state.sqlite_pool {
+        cloud_persistence::sqlite_remote::confirm_peer_grant(
+            pool,
+            owner,
+            request.challenge_id,
+            binding.host_id,
+            binding.device_id,
+            binding.grant_id,
+            binding.revision,
+            &digest,
+            move |public_key, nonce, binding_digest| {
+                let message = proof_message("peer-grant", nonce, binding_digest);
+                verify_proof(public_key, &message, &signature)
+            },
+        )
+        .await
+    } else {
+        cloud_persistence::confirm_peer_grant(
+            &state.pool,
+            owner,
+            request.challenge_id,
+            binding.host_id,
+            binding.device_id,
+            binding.grant_id,
+            binding.revision,
+            &digest,
+            move |public_key, nonce, binding_digest| {
+                let message = proof_message("peer-grant", nonce, binding_digest);
+                verify_proof(public_key, &message, &signature)
+            },
+        )
+        .await
+    }
     .map_err(|error| match error {
         cloud_persistence::PeerGrantConfirmError::NotFound => V3Error::new(&rid, Kind::NotFound),
         cloud_persistence::PeerGrantConfirmError::Expired => V3Error::new(&rid, Kind::Expired),

@@ -11,12 +11,9 @@ use axum::{
     Json,
 };
 pub use cloud_contracts::WorkspaceRecord as Record;
-use cloud_persistence::{
-    WorkspaceMutation, WorkspaceQuota, WorkspaceRepository, WorkspaceStoreError,
-};
+use cloud_persistence::{WorkspaceMutation, WorkspaceQuota, WorkspaceStoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 
 pub const MAX_RECORDS: i64 = 1000;
 pub const MAX_BYTES: i64 = 8 * 1024 * 1024;
@@ -252,7 +249,7 @@ async fn mutate(
     epoch: Option<i64>,
 ) -> Result<(StatusCode, HeaderMap, Json<Record>), StatusCode> {
     limit(state, user, "write", 120).await?;
-    let limits = crate::plans::limits_for(&state.pool, user).await;
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), user).await;
     let outcome = state
         .workspace_store
         .mutate(
@@ -370,9 +367,10 @@ pub async fn changes(
     ))
 }
 
-pub(crate) async fn snapshot(pool: &PgPool, user: &str) -> Result<Value, StatusCode> {
-    let limits = crate::plans::limits_for(pool, user).await;
-    let snapshot = cloud_persistence::SqlxWorkspaceRepository::new(pool.clone())
+pub(crate) async fn snapshot_state(state: &AppState, user: &str) -> Result<Value, StatusCode> {
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), user).await;
+    let snapshot = state
+        .workspace_store
         .snapshot(user, limits.max_records)
         .await
         .map_err(store_error)?;
@@ -384,7 +382,7 @@ pub async fn export(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, StatusCode> {
     limit(&state, &user.user.id, "export", 10).await?;
-    Ok(Json(snapshot(&state.pool, &user.user.id).await?))
+    Ok(Json(snapshot_state(&state, &user.user.id).await?))
 }
 
 #[cfg(test)]

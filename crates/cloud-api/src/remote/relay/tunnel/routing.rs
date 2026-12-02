@@ -14,7 +14,7 @@ impl Delivery {
 
 pub(super) async fn prepare(
     hub: &Hub,
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut RelayTx<'_>,
     kind: cluster::Kind,
     target: Uuid,
     node: &str,
@@ -43,16 +43,16 @@ pub(super) async fn prepare(
     }
     // Serialize bounded enqueueing per destination, across sessions and nodes.
     frame["__targetFencing"] = json!(generation);
-    match cloud_persistence::remote_cluster::enqueue_bounded_frame(
-        tx,
-        kind,
-        target,
-        node,
-        &frame.to_string(),
-        OUTBOX_CAPACITY as i64,
-    )
-    .await
-    .map_err(|_| "temporaryFailure")?
+    match tx
+        .enqueue_bounded_frame(
+            kind,
+            target,
+            node,
+            &frame.to_string(),
+            OUTBOX_CAPACITY as i64,
+        )
+        .await
+        .map_err(|_| "temporaryFailure")?
     {
         cloud_persistence::remote_cluster::BoundedFrameEnqueue::Busy => Err("peerBusy"),
         cloud_persistence::remote_cluster::BoundedFrameEnqueue::Queued => Ok(Delivery::Queued),

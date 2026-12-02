@@ -8,10 +8,9 @@
 use axum::{extract::State, http::StatusCode, Json};
 use better_auth::axum_integration::{AuthUser, NativeAuthUser};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
 use crate::AppState;
-use cloud_persistence::{PlanRepository, PlanStoreError, SqlxPlanRepository};
+use cloud_persistence::{PlanRepository, PlanStoreError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Plan {
@@ -103,17 +102,13 @@ pub struct PlanLimits {
 
 /// Missing row or database failure falls back to Free: fail closed, and never
 /// let a transient error temporarily grant a higher quota.
-pub async fn plan_for(pool: &PgPool, user_id: &str) -> Plan {
-    let row = SqlxPlanRepository::new(pool.clone())
-        .plan_for_user(user_id)
-        .await
-        .ok()
-        .flatten();
+pub async fn plan_for_repo(plans: &dyn PlanRepository, user_id: &str) -> Plan {
+    let row = plans.plan_for_user(user_id).await.ok().flatten();
     row.as_deref().and_then(Plan::parse).unwrap_or(Plan::Free)
 }
 
-pub async fn limits_for(pool: &PgPool, user_id: &str) -> PlanLimits {
-    plan_for(pool, user_id).await.limits()
+pub async fn limits_for_repo(plans: &dyn PlanRepository, user_id: &str) -> PlanLimits {
+    plan_for_repo(plans, user_id).await.limits()
 }
 
 /// What the caller currently stores, counted exactly as the quota checks count it.
@@ -132,10 +127,11 @@ pub struct PlanUsage {
 
 /// Current consumption of one account. A database failure is reported, never
 /// shown as zero usage.
-pub async fn usage_for(pool: &PgPool, user_id: &str) -> Result<PlanUsage, PlanStoreError> {
-    let usage = SqlxPlanRepository::new(pool.clone())
-        .usage_for_user(user_id)
-        .await?;
+pub async fn usage_for_repo(
+    plans: &dyn PlanRepository,
+    user_id: &str,
+) -> Result<PlanUsage, PlanStoreError> {
+    let usage = plans.usage_for_user(user_id).await?;
     Ok(PlanUsage {
         records: usage.records,
         record_bytes: usage.record_bytes,
@@ -146,6 +142,15 @@ pub async fn usage_for(pool: &PgPool, user_id: &str) -> Result<PlanUsage, PlanSt
         backups: usage.backups,
         backup_bytes: usage.backup_bytes,
     })
+}
+
+#[cfg(test)]
+pub async fn usage_for(pool: &sqlx::PgPool, user_id: &str) -> Result<PlanUsage, PlanStoreError> {
+    usage_for_repo(
+        &cloud_persistence::SqlxPlanRepository::new(pool.clone()),
+        user_id,
+    )
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -161,8 +166,8 @@ pub async fn view(
     NativeAuthUser(user): NativeAuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<PlanView>, StatusCode> {
-    let plan = plan_for(&state.pool, &user.user.id).await;
-    let usage = usage_for(&state.pool, &user.user.id)
+    let plan = plan_for_repo(state.plans.as_ref(), &user.user.id).await;
+    let usage = usage_for_repo(state.plans.as_ref(), &user.user.id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(PlanView {
@@ -309,7 +314,7 @@ mod usage_tests {
     #[tokio::test]
     #[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
     async fn admin_plan_assignment_checks_the_role_inside_the_unit_of_work() {
-        use cloud_persistence::{PlanRepository, SqlxPlanRepository};
+        use cloud_persistence::PlanRepository;
 
         let database = crate::test_support::migrated_url();
         let (ctx, pool) =
@@ -322,7 +327,7 @@ mod usage_tests {
             .execute(&pool)
             .await
             .unwrap();
-        let repository = SqlxPlanRepository::new(pool.clone());
+        let repository = cloud_persistence::SqlxPlanRepository::new(pool.clone());
 
         let denied = repository
             .set_plan_as_admin(&member, &target, "pro")
