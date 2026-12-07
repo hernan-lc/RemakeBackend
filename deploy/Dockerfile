@@ -17,7 +17,7 @@ RUN cargo build --release --locked -p cloud-api
 # Includes PostgreSQL 18 pg_dump/pg_restore for explicit offline backups. The
 # database server is not started by this image.
 FROM postgres:18-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends clamav-daemon && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clamav-daemon && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home cloud
 COPY --from=backend /src/target/release/cloud-api /usr/local/bin/cloud-api
 COPY --from=admin /src/web/admin/dist /opt/cloud-admin
