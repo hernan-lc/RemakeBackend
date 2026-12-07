@@ -649,7 +649,7 @@ async fn publish_inner(
                     id,
                     candidate_id,
                     &pre_digest,
-                    &inputs.root.key.fingerprint()?.as_hex(),
+                    inputs.root.key.fingerprint()?.as_hex(),
                     inputs.index.public_key().key_id.as_str(),
                     inventory.len() as i32,
                 )
@@ -1230,7 +1230,7 @@ async fn publish_sqlite_inner(
                     id,
                     candidate_id,
                     &pre_digest,
-                    &inputs.root.key.fingerprint()?.as_hex(),
+                    inputs.root.key.fingerprint()?.as_hex(),
                     inputs.index.public_key().key_id.as_str(),
                     inventory.len() as i32,
                 )

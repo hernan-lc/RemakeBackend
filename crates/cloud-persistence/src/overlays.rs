@@ -121,6 +121,7 @@ pub async fn pinned_by_package(
 
 #[async_trait]
 pub trait OverlayRepository: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     async fn create(
         &self,
         owner: &str,
@@ -134,6 +135,7 @@ pub trait OverlayRepository: Send + Sync {
         max_overlay_bytes: i64,
     ) -> Result<(), OverlayStoreError>;
     async fn read(&self, owner: &str, id: Uuid) -> Result<OverlayRecord, OverlayStoreError>;
+    #[allow(clippy::too_many_arguments)]
     async fn revise(
         &self,
         owner: &str,

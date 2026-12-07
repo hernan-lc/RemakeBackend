@@ -100,6 +100,7 @@ pub async fn asset_referenced(
 
 #[async_trait]
 pub trait AssetRepository: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     async fn upload(
         &self,
         owner: &str,

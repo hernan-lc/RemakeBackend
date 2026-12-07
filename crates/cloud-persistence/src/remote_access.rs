@@ -347,6 +347,7 @@ pub enum RemoteRequestDecision {
 
 /// Approve or deny a pending join request. Approval creates the fenced
 /// `pendingHost` grant atomically with the request transition and audit row.
+#[allow(clippy::too_many_arguments)]
 pub async fn decide_remote_request<F>(
     pool: &PgPool,
     owner_user_id: &str,
@@ -461,6 +462,7 @@ pub struct RemoteGrantUpdate {
 /// Update a grant with revision fencing. The updated revision requires a fresh
 /// host confirmation; active sessions and unused tickets for the old revision
 /// are closed in the same transaction.
+#[allow(clippy::too_many_arguments)]
 pub async fn update_remote_grant<F>(
     pool: &PgPool,
     owner_user_id: &str,

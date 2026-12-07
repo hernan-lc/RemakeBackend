@@ -966,8 +966,8 @@ async fn sqlite_peer_endpoints_and_webrtc_signaling_follow_scoped_ordering() {
         candidate
     );
 
-    assert_eq!(owner_id.is_empty(), false);
-    assert_eq!(guest_id.is_empty(), false);
+    assert!(!owner_id.is_empty());
+    assert!(!guest_id.is_empty());
 }
 
 struct SqliteTunnel {

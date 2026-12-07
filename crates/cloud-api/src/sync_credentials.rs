@@ -54,8 +54,8 @@ pub const SCOPE_REMOTE: &str = "remote.control";
 const KEY_ID: &str = "sync-v1";
 const ALLOWED_SCOPES: [&str; 3] = [SCOPE_READ, SCOPE_WRITE, SCOPE_REMOTE];
 
-/// Columns selected by `load_principal`: id, email, name, email_verified,
-/// image, additional_fields.
+// Columns selected by `load_principal`: id, email, name, email_verified,
+// image, additional_fields.
 
 fn now_seconds() -> u64 {
     SystemTime::now()

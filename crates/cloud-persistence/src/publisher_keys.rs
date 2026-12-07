@@ -119,6 +119,7 @@ pub trait PublisherKeyRepository: Send + Sync {
         publisher_id: Uuid,
     ) -> Result<Vec<PublisherKeyRecord>, PublisherKeyStoreError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn change_key(
         &self,
         actor_user_id: &str,

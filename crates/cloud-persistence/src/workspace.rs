@@ -124,6 +124,7 @@ pub trait WorkspaceRepository: Send + Sync {
         collection: &str,
         key: &str,
     ) -> Result<Option<ObservedRecord>, WorkspaceStoreError>;
+    #[allow(clippy::too_many_arguments)]
     async fn mutate(
         &self,
         user: &str,

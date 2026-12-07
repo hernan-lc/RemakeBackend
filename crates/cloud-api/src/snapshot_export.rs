@@ -258,34 +258,6 @@ pub async fn export(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::valid_path;
-    #[test]
-    fn candidate_paths_cannot_escape_or_hide_files() {
-        for good in [
-            "root.json",
-            "index/ac/me/acme.plugin.json",
-            "packages/acme.plugin/a.plugin",
-        ] {
-            assert!(valid_path(good));
-        }
-        for bad in [
-            "",
-            "/root.json",
-            "../root.json",
-            "index/../root.json",
-            "index/./root.json",
-            ".hidden",
-            "index/.hidden",
-            "a\\b",
-            "a\nfile",
-        ] {
-            assert!(!valid_path(bad));
-        }
-    }
-}
-
 /// Read a SQLite candidate manifest inside the caller's transaction.
 pub(crate) async fn manifest_sqlite(conn: &mut SqliteConnection, id: Uuid) -> Result<Manifest> {
     let row = cloud_persistence::sqlite_snapshots::sqlite_snapshot_candidate(conn, id)
@@ -477,4 +449,32 @@ pub async fn export_sqlite(
         .map_err(|_| "could not finish candidate export")?;
     fs::File::open(destination)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_path;
+    #[test]
+    fn candidate_paths_cannot_escape_or_hide_files() {
+        for good in [
+            "root.json",
+            "index/ac/me/acme.plugin.json",
+            "packages/acme.plugin/a.plugin",
+        ] {
+            assert!(valid_path(good));
+        }
+        for bad in [
+            "",
+            "/root.json",
+            "../root.json",
+            "index/../root.json",
+            "index/./root.json",
+            ".hidden",
+            "index/.hidden",
+            "a\\b",
+            "a\nfile",
+        ] {
+            assert!(!valid_path(bad));
+        }
+    }
 }

@@ -175,6 +175,7 @@ pub trait StepUpRepository: Send + Sync {
         method: &str,
     ) -> Result<Uuid, StepUpGrantError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_oauth_state(
         &self,
         state: &str,

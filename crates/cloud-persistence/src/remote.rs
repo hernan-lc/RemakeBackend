@@ -204,6 +204,7 @@ pub type PeerGrantConfirmResult<T> = Result<T, PeerGrantConfirmError>;
 /// Confirm an owner-approved grant revision in one locked transaction. The
 /// caller supplies the proof verifier because key proof is application-layer
 /// cryptography; the locked device/challenge rows never leave the transaction.
+#[allow(clippy::too_many_arguments)]
 pub async fn confirm_peer_grant<F>(
     pool: &PgPool,
     owner_user_id: &str,

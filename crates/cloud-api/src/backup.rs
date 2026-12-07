@@ -88,8 +88,8 @@ async fn build_manifest(state: &AppState, owner: &str) -> Result<Value, StatusCo
     // These two bounded contexts keep their own consistent snapshot semantics.
     // The rest of the manifest parts above are read in one repeatable-read
     // transaction, preserving the pre-migration composition.
-    let workspace = workspace::snapshot_state(&state, owner).await?;
-    let library = library::export_state(&state, owner).await?;
+    let workspace = workspace::snapshot_state(state, owner).await?;
+    let library = library::export_state(state, owner).await?;
 
     let media: Vec<Value> = parts
         .media_rows

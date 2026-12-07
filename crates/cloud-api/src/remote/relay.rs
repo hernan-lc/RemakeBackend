@@ -722,17 +722,15 @@ impl Hub {
             }
             found
         };
-        if local.is_empty() {
-            if !self.local_only {
-                if let Some(host) = host {
-                    self.enqueue_remote(
-                        pool,
-                        cluster::Kind::Host,
-                        host,
-                        &json!({"type": CLOSE_FRAME, "reason": reason}),
-                    )
-                    .await;
-                }
+        if local.is_empty() && !self.local_only {
+            if let Some(host) = host {
+                self.enqueue_remote(
+                    pool,
+                    cluster::Kind::Host,
+                    host,
+                    &json!({"type": CLOSE_FRAME, "reason": reason}),
+                )
+                .await;
             }
         }
     }
@@ -1268,7 +1266,7 @@ async fn cleanup(state: &AppState, authorized: &Authorized, connection: u64) {
                 if let Some(fencing) = state.remote.unregister_session(session, connection) {
                     cluster_release_state(state, cluster::Kind::Session, session, fencing).await;
                 }
-                close_session_row(&state, session).await;
+                close_session_row(state, session).await;
             }
         }
     }

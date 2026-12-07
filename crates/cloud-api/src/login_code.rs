@@ -30,8 +30,8 @@ const MAX_DEVICES: i64 = 8;
 const MAX_EMAIL: usize = 256;
 const MAX_NONCE: usize = 128;
 
-/// Columns selected by `load_user`: id, email, name, email_verified, image,
-/// additional_fields.
+// Columns selected by `load_user`: id, email, name, email_verified, image,
+// additional_fields.
 
 fn hash(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
