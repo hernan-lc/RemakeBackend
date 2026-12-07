@@ -14,6 +14,9 @@ use uuid::Uuid;
 /// connections are reclaimed without manual intervention.
 pub const LEASE_TTL: Duration = Duration::from_secs(30);
 pub const RENEW_EVERY: Duration = Duration::from_secs(10);
+/// Node liveness is cheaper to maintain than individual leases. Twenty seconds
+/// keeps one missed heartbeat safely below the sixty-second reap threshold.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(20);
 pub const DRAIN_EVERY: Duration = Duration::from_millis(200);
 pub const MAX_QUEUED_FRAME_BYTES: usize = 128 * 1024;
 pub const FRAME_RETENTION_SECONDS: i64 = 60;
@@ -51,6 +54,7 @@ pub async fn acquire(
     id: Uuid,
     device: Uuid,
 ) -> Result<Option<i64>, sqlx::Error> {
+    heartbeat(pool, node).await?;
     let ttl = LEASE_TTL.as_secs_f64();
     let row = sqlx::query(
         "INSERT INTO cloud_relay_leases(resource_kind,resource_id,node_id,fencing_token,expires_at,device_id) \

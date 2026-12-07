@@ -92,6 +92,7 @@ pub struct Hub {
     node: String,
     state: Mutex<HubState>,
     next_connection: AtomicU64,
+    last_heartbeat_ms: AtomicU64,
     local_only: bool,
     sqlite_pool: Option<cloud_persistence::sqlite_driver::SqlitePool>,
 }
@@ -507,6 +508,7 @@ impl Hub {
             node: node.into(),
             state: Mutex::new(HubState::default()),
             next_connection: AtomicU64::new(0),
+            last_heartbeat_ms: AtomicU64::new(0),
             local_only: false,
             sqlite_pool: None,
         }
@@ -824,21 +826,66 @@ impl Hub {
         }
     }
 
+    /// Writes node liveness at most once per heartbeat interval. Lease renewal
+    /// still happens on its shorter cadence; the node row only supports reaping
+    /// dead owners and does not need the same write amplification.
+    fn heartbeat_due(&self) -> Option<u64> {
+        let now = now_ms().max(0) as u64;
+        let previous = self.last_heartbeat_ms.load(Ordering::Relaxed);
+        if previous != 0
+            && now.saturating_sub(previous) < cluster::HEARTBEAT_EVERY.as_millis() as u64
+        {
+            None
+        } else {
+            Some(now)
+        }
+    }
+
+    async fn heartbeat_if_due(&self, pool: &PgPool) {
+        let Some(now) = self.heartbeat_due() else {
+            return;
+        };
+        let result = if let Some(sqlite_pool) = &self.sqlite_pool {
+            cloud_persistence::sqlite_remote_cluster::heartbeat(sqlite_pool, &self.node).await
+        } else {
+            cluster::heartbeat(pool, &self.node).await
+        };
+        if result.is_ok() {
+            self.last_heartbeat_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    async fn sqlite_heartbeat_if_due(&self, pool: &cloud_persistence::sqlite_driver::SqlitePool) {
+        let Some(now) = self.heartbeat_due() else {
+            return;
+        };
+        if cloud_persistence::sqlite_remote_cluster::heartbeat(pool, &self.node)
+            .await
+            .is_ok()
+        {
+            self.last_heartbeat_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
     /// Renews every local lease. A connection whose lease was lost is closed here
     /// so that two nodes never serve the same connection.
     async fn renew_local(&self, pool: &PgPool) {
-        if let Some(sqlite_pool) = &self.sqlite_pool {
-            let _ =
-                cloud_persistence::sqlite_remote_cluster::heartbeat(sqlite_pool, &self.node).await;
-        } else {
-            let _ = cluster::heartbeat(pool, &self.node).await;
-        }
         let hosts: Vec<(Uuid, i64)> = self
             .lock()
             .hosts
             .iter()
             .map(|(h, l)| (*h, l.fencing))
             .collect();
+        let sessions: Vec<(Uuid, i64)> = self
+            .lock()
+            .sessions
+            .iter()
+            .map(|(s, l)| (*s, l.fencing))
+            .collect();
+        if hosts.is_empty() && sessions.is_empty() {
+            return;
+        }
+        self.heartbeat_if_due(pool).await;
         for (host, fencing) in hosts {
             let renewed = if let Some(sqlite_pool) = &self.sqlite_pool {
                 cloud_persistence::sqlite_remote_cluster::renew(
@@ -858,12 +905,6 @@ impl Hub {
                 }
             }
         }
-        let sessions: Vec<(Uuid, i64)> = self
-            .lock()
-            .sessions
-            .iter()
-            .map(|(s, l)| (*s, l.fencing))
-            .collect();
         for (session, fencing) in sessions {
             let renewed = if let Some(sqlite_pool) = &self.sqlite_pool {
                 cloud_persistence::sqlite_remote_cluster::renew(
@@ -889,13 +930,22 @@ impl Hub {
         let Some(pool) = &self.sqlite_pool else {
             return;
         };
-        let _ = cloud_persistence::sqlite_remote_cluster::heartbeat(pool, &self.node).await;
         let hosts: Vec<(Uuid, i64)> = self
             .lock()
             .hosts
             .iter()
             .map(|(h, l)| (*h, l.fencing))
             .collect();
+        let sessions: Vec<(Uuid, i64)> = self
+            .lock()
+            .sessions
+            .iter()
+            .map(|(s, l)| (*s, l.fencing))
+            .collect();
+        if hosts.is_empty() && sessions.is_empty() {
+            return;
+        }
+        self.sqlite_heartbeat_if_due(pool).await;
         for (host, fencing) in hosts {
             if !matches!(
                 cloud_persistence::sqlite_remote_cluster::renew(
@@ -913,12 +963,6 @@ impl Hub {
                 }
             }
         }
-        let sessions: Vec<(Uuid, i64)> = self
-            .lock()
-            .sessions
-            .iter()
-            .map(|(s, l)| (*s, l.fencing))
-            .collect();
         for (session, fencing) in sessions {
             if !matches!(
                 cloud_persistence::sqlite_remote_cluster::renew(
@@ -1854,4 +1898,60 @@ pub async fn expire_stale_state(state: &AppState, hub: &Hub) -> u64 {
         .await;
     }
     count
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    use cloud_persistence::sqlite_driver::{query, query_scalar, SqlitePool, SqlitePoolOptions};
+
+    async fn sqlite_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        cloud_persistence::sqlite_remote_schema::migrate_remote_control(&pool)
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn node_count(pool: &SqlitePool) -> i64 {
+        query_scalar("SELECT count(*) FROM cloud_relay_nodes")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn renewal_without_local_links_writes_no_node_heartbeat() {
+        let pool = sqlite_pool().await;
+        let hub = Hub::new_local("heartbeat-test", pool.clone());
+
+        hub.renew_local_sqlite().await;
+
+        assert_eq!(node_count(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_node_heartbeat_is_coalesced_until_the_next_interval() {
+        let pool = sqlite_pool().await;
+        let hub = Hub::new_local("heartbeat-test", pool.clone());
+
+        hub.sqlite_heartbeat_if_due(&pool).await;
+        assert_eq!(node_count(&pool).await, 1);
+
+        query("DELETE FROM cloud_relay_nodes")
+            .execute(&pool)
+            .await
+            .unwrap();
+        hub.sqlite_heartbeat_if_due(&pool).await;
+        assert_eq!(node_count(&pool).await, 0);
+
+        let stale = now_ms() as u64 - cluster::HEARTBEAT_EVERY.as_millis() as u64 - 1;
+        hub.last_heartbeat_ms.store(stale, Ordering::Relaxed);
+        hub.sqlite_heartbeat_if_due(&pool).await;
+        assert_eq!(node_count(&pool).await, 1);
+    }
 }

@@ -6,5 +6,6 @@
 //! A node that cannot renew its lease must stop serving that connection.
 
 pub use cloud_persistence::remote_cluster::{
-    acquire, drain, enqueue, heartbeat, owner, reap, release, renew, Kind, DRAIN_EVERY, RENEW_EVERY,
+    acquire, drain, enqueue, heartbeat, owner, reap, release, renew, Kind, DRAIN_EVERY,
+    HEARTBEAT_EVERY, RENEW_EVERY,
 };
