@@ -2,14 +2,16 @@
 //! generations. The generation mirror already exists for client reads; this
 //! migration adds the operator-side candidate/check tables and completes the
 //! release/file metadata needed by publication, rollback, and GC.
-use sqlx::sqlite::SqlitePool;
+use crate::sqlite_driver::SqlitePool;
 
 async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)")
-        .bind(table)
-        .bind(column)
-        .fetch_one(pool)
-        .await
+    crate::sqlite_driver::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(pool)
+    .await
 }
 
 async fn add_column(
@@ -20,7 +22,7 @@ async fn add_column(
 ) -> Result<(), sqlx::Error> {
     if !column_exists(pool, table, column).await? {
         // Names and definitions are fixed migration constants.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
             "ALTER TABLE {table} ADD COLUMN {column} {definition}"
         )))
         .execute(pool)
@@ -78,9 +80,9 @@ pub async fn migrate_snapshot_pipeline(pool: &SqlitePool) -> Result<(), sqlx::Er
             created_at TEXT NOT NULL
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
-    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS cloud_registry_generation_release_identity ON cloud_registry_generation_releases(generation,plugin_id,version,target)")
+    crate::sqlite_driver::query("CREATE UNIQUE INDEX IF NOT EXISTS cloud_registry_generation_release_identity ON cloud_registry_generation_releases(generation,plugin_id,version,target)")
         .execute(pool)
         .await?;
     // The initial local mirror predates immutable publication metadata. Add

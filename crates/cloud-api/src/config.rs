@@ -26,6 +26,7 @@ pub struct Config {
     pub trusted_proxy_cidrs: Vec<IpNet>,
     pub database_url: String,
     pub database_backend: DatabaseBackend,
+    pub turso_auth_token: Option<String>,
     pub auth_secret: String,
     pub origin: String,
     pub google: Option<(String, String)>,
@@ -58,8 +59,9 @@ impl StorageConfig {
     }
 }
 
-/// Filesystem path shared by the rusqlite auth adapter and the sqlx-backed
-/// local repositories. SQLx accepts SQLite URLs; rusqlite accepts plain paths.
+/// Filesystem path shared by the libSQL auth adapter and the compatibility-
+/// backed local repositories. The pool accepts SQLite URLs; the adapter uses
+/// plain paths for embedded databases.
 pub fn sqlite_database_path(database_url: &str) -> Result<String, String> {
     if database_url == "sqlite::memory:" {
         return Ok(":memory:".into());
@@ -155,6 +157,7 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
         let database_url = required("DATABASE_URL")?;
+        let mut turso_auth_token = None;
         let database_backend = if database_url.starts_with("sqlite:") {
             if database_url == "sqlite::memory:" {
                 return Err(
@@ -166,10 +169,33 @@ impl Config {
             DatabaseBackend::Sqlite
         } else {
             let db = Url::parse(&database_url).map_err(|_| "invalid DATABASE_URL")?;
-            if !matches!(db.scheme(), "postgres" | "postgresql") || db.host().is_none() {
-                return Err("DATABASE_URL must be a PostgreSQL URL or a sqlite file URL".into());
+            if db.scheme() == "libsql" && db.host().is_some() {
+                if !db.username().is_empty()
+                    || db.password().is_some()
+                    || db.query().is_some()
+                    || db.fragment().is_some()
+                {
+                    return Err(
+                        "libsql DATABASE_URL must not contain credentials, query parameters, or a fragment; set TURSO_AUTH_TOKEN separately"
+                            .into(),
+                    );
+                }
+                turso_auth_token = get("TURSO_AUTH_TOKEN").filter(|value| !value.trim().is_empty());
+                let local_host = matches!(db.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+                if turso_auth_token.is_none() && !local_host {
+                    return Err(
+                        "TURSO_AUTH_TOKEN is required when DATABASE_URL uses libsql://".into(),
+                    );
+                }
+                DatabaseBackend::Sqlite
+            } else if matches!(db.scheme(), "postgres" | "postgresql") && db.host().is_some() {
+                DatabaseBackend::Postgres
+            } else {
+                return Err(
+                    "DATABASE_URL must be a PostgreSQL URL, a sqlite file URL, or a libsql URL"
+                        .into(),
+                );
             }
-            DatabaseBackend::Postgres
         };
         let auth_secret = required("AUTH_SECRET")?;
         if auth_secret.len() < 32 {
@@ -288,6 +314,7 @@ impl Config {
             trusted_proxy_cidrs,
             database_url,
             database_backend,
+            turso_auth_token,
             auth_secret,
             origin: url.origin().ascii_serialization(),
             google,
@@ -400,6 +427,38 @@ mod tests {
         );
         assert!(config(&[("DATABASE_URL", "sqlite::memory:")]).is_err());
         assert!(config(&[("DATABASE_URL", "sqlite:cloud.db?mode=rwc")]).is_err());
+    }
+
+    #[test]
+    fn libsql_urls_select_sqlite_backend_and_require_a_token() {
+        let missing = config(&[("DATABASE_URL", "libsql://example-org.turso.io")]);
+        assert!(missing.is_err());
+        let remote = config(&[
+            ("DATABASE_URL", "libsql://example-org.turso.io"),
+            ("TURSO_AUTH_TOKEN", "token"),
+        ])
+        .unwrap();
+        assert_eq!(remote.database_backend, DatabaseBackend::Sqlite);
+        assert_eq!(remote.turso_auth_token.as_deref(), Some("token"));
+        // An empty database path is valid for Turso: the database name is part of the host.
+        let empty_path = config(&[
+            ("DATABASE_URL", "libsql://db-example-org.turso.io"),
+            ("TURSO_AUTH_TOKEN", "token"),
+        ]);
+        assert!(empty_path.is_ok());
+        assert!(config(&[
+            ("DATABASE_URL", "libsql://user:secret@example-org.turso.io"),
+            ("TURSO_AUTH_TOKEN", "token"),
+        ])
+        .is_err());
+        assert!(config(&[
+            (
+                "DATABASE_URL",
+                "libsql://db-example-org.turso.io?authToken=hidden",
+            ),
+            ("TURSO_AUTH_TOKEN", "token"),
+        ])
+        .is_err());
     }
 
     #[test]

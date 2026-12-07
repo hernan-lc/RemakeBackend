@@ -4,11 +4,11 @@
 use crate::snapshot_publish::{
     BaseReleaseRow, CandidateReleaseLink, GenerationRef, PublishedGenerationRow, ReadinessRecord,
 };
+use crate::sqlite_driver::SqlitePool;
 use chrono::Utc;
-use sqlx::{Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
-pub type Tx<'a> = sqlx::Transaction<'a, Sqlite>;
+pub type Tx<'a> = crate::sqlite_driver::Transaction<'a>;
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
@@ -29,7 +29,7 @@ pub async fn insert_registry_audit_event(
     generation_id: Uuid,
     action: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(format!("operator:{operator}"))
         .bind(generation_id.to_string())
@@ -45,7 +45,7 @@ pub async fn insert_registry_audit_message(
     operator: &str,
     action: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "INSERT INTO cloud_audit_events(id,actor_user_id,action,created_at) VALUES(?,?,?,?)",
     )
     .bind(Uuid::new_v4().to_string())
@@ -65,7 +65,7 @@ pub async fn insert_registry_promotion_outcome_pool(
     operator: &str,
     reason: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_registry_promotions(id,generation,candidate_id,decision,operator,reason,created_at) VALUES(?,?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_registry_promotions(id,generation,candidate_id,decision,operator,reason,created_at) VALUES(?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(generation)
         .bind(candidate.map(|id| id.to_string()))
@@ -86,7 +86,7 @@ pub async fn insert_registry_promotion_outcome_tx(
     operator: &str,
     reason: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_registry_promotions(id,generation,candidate_id,decision,operator,reason,created_at) VALUES(?,?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_registry_promotions(id,generation,candidate_id,decision,operator,reason,created_at) VALUES(?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(generation)
         .bind(candidate.map(|id| id.to_string()))
@@ -100,7 +100,7 @@ pub async fn insert_registry_promotion_outcome_tx(
 }
 
 pub async fn active_generation_ref(tx: &mut Tx<'_>) -> Result<Option<GenerationRef>, sqlx::Error> {
-    let row: Option<(String, i64)> = sqlx::query_as(
+    let row: Option<(String, i64)> = crate::sqlite_driver::query_as(
         "SELECT id,generation FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
     )
     .fetch_optional(&mut **tx)
@@ -112,7 +112,7 @@ pub async fn active_generation_ref(tx: &mut Tx<'_>) -> Result<Option<GenerationR
 }
 
 pub async fn active_generation_id(tx: &mut Tx<'_>) -> Result<Option<Uuid>, sqlx::Error> {
-    let row: Option<String> = sqlx::query_scalar(
+    let row: Option<String> = crate::sqlite_driver::query_scalar(
         "SELECT id FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1",
     )
     .fetch_optional(&mut **tx)
@@ -124,7 +124,7 @@ pub async fn generation_base_release_rows(
     tx: &mut Tx<'_>,
     generation: i64,
 ) -> Result<Vec<BaseReleaseRow>, sqlx::Error> {
-    let rows = sqlx::query("SELECT r.id AS release_id,r.publisher_id,p.namespace,r.plugin_id,r.version,r.target,r.status AS release_status,u.status AS upload_status,u.expected_sha256,u.expected_size,k.status AS key_status,k.key_id,k.public_key,k.fingerprint,v.status AS verification_status,v.result_class AS verification_result,m.decision AS moderation_decision,(y.release_id IS NOT NULL) AS yanked,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,g.object_key,g.version_id FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE g.generation=?")
+    let rows = crate::sqlite_driver::query("SELECT r.id AS release_id,r.publisher_id,p.namespace,r.plugin_id,r.version,r.target,r.status AS release_status,u.status AS upload_status,u.expected_sha256,u.expected_size,k.status AS key_status,k.key_id,k.public_key,k.fingerprint,v.status AS verification_status,v.result_class AS verification_result,m.decision AS moderation_decision,(y.release_id IS NOT NULL) AS yanked,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,g.object_key,g.version_id FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE g.generation=?")
         .bind(generation).fetch_all(&mut **tx).await?;
     Ok(rows
         .iter()
@@ -160,7 +160,7 @@ pub async fn publisher_is_approved_tx(
     tx: &mut Tx<'_>,
     publisher: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT status='approved' FROM cloud_publishers WHERE id=?")
+    crate::sqlite_driver::query_scalar("SELECT status='approved' FROM cloud_publishers WHERE id=?")
         .bind(publisher.to_string())
         .fetch_one(&mut **tx)
         .await
@@ -170,7 +170,7 @@ pub async fn candidate_release_links(
     tx: &mut Tx<'_>,
     candidate: Uuid,
 ) -> Result<Vec<CandidateReleaseLink>, sqlx::Error> {
-    let rows = sqlx::query("SELECT publication_job_id,prepared_key,prepared_version_id,sha256 FROM cloud_snapshot_candidate_releases WHERE candidate_id=? ORDER BY publication_job_id")
+    let rows = crate::sqlite_driver::query("SELECT publication_job_id,prepared_key,prepared_version_id,sha256 FROM cloud_snapshot_candidate_releases WHERE candidate_id=? ORDER BY publication_job_id")
         .bind(candidate.to_string()).fetch_all(&mut **tx).await?;
     Ok(rows
         .iter()
@@ -184,11 +184,12 @@ pub async fn candidate_release_links(
 }
 
 pub async fn publication_job_release_id(tx: &mut Tx<'_>, job: Uuid) -> Result<Uuid, sqlx::Error> {
-    let value: String =
-        sqlx::query_scalar("SELECT release_id FROM cloud_publication_jobs WHERE id=?")
-            .bind(job.to_string())
-            .fetch_one(&mut **tx)
-            .await?;
+    let value: String = crate::sqlite_driver::query_scalar(
+        "SELECT release_id FROM cloud_publication_jobs WHERE id=?",
+    )
+    .bind(job.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(uuid(value))
 }
 
@@ -196,7 +197,7 @@ pub async fn latest_verified_readiness(
     tx: &mut Tx<'_>,
     candidate: Uuid,
 ) -> Result<Option<ReadinessRecord>, sqlx::Error> {
-    let row = sqlx::query("SELECT id,inventory_sha256,manifest_sha256 FROM cloud_snapshot_promotion_checks WHERE candidate_id=? AND decision='verified' ORDER BY created_at DESC,id DESC LIMIT 1")
+    let row = crate::sqlite_driver::query("SELECT id,inventory_sha256,manifest_sha256 FROM cloud_snapshot_promotion_checks WHERE candidate_id=? AND decision='verified' ORDER BY created_at DESC,id DESC LIMIT 1")
         .bind(candidate.to_string()).fetch_optional(&mut **tx).await?;
     Ok(row.map(|row| ReadinessRecord {
         id: uuid(row.get("id")),
@@ -209,7 +210,7 @@ pub async fn snapshot_candidate_status(
     tx: &mut Tx<'_>,
     candidate: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT status FROM cloud_snapshot_candidates WHERE id=?")
+    crate::sqlite_driver::query_scalar("SELECT status FROM cloud_snapshot_candidates WHERE id=?")
         .bind(candidate.to_string())
         .fetch_optional(&mut **tx)
         .await
@@ -221,7 +222,7 @@ pub async fn matching_active_generation(
     candidate: Uuid,
     inventory_sha256: &str,
 ) -> Result<Option<PublishedGenerationRow>, sqlx::Error> {
-    let row = sqlx::query("SELECT id,generation,manifest_sha256,release_count,file_count FROM cloud_registry_generations WHERE id=? AND status='active' AND candidate_id=? AND inventory_sha256=?")
+    let row = crate::sqlite_driver::query("SELECT id,generation,manifest_sha256,release_count,file_count FROM cloud_registry_generations WHERE id=? AND status='active' AND candidate_id=? AND inventory_sha256=?")
         .bind(active.to_string()).bind(candidate.to_string()).bind(inventory_sha256).fetch_optional(pool).await?;
     Ok(row.map(|row| PublishedGenerationRow {
         id: uuid(row.get("id")),
@@ -237,7 +238,7 @@ pub async fn find_staged_generation(
     candidate: Uuid,
     inventory_sha256: &str,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    let value: Option<String> = sqlx::query_scalar("SELECT id FROM cloud_registry_generations WHERE status='staged' AND candidate_id=? AND inventory_sha256=?")
+    let value: Option<String> = crate::sqlite_driver::query_scalar("SELECT id FROM cloud_registry_generations WHERE status='staged' AND candidate_id=? AND inventory_sha256=?")
         .bind(candidate.to_string()).bind(inventory_sha256).fetch_optional(&mut **tx).await?;
     Ok(value.map(uuid))
 }
@@ -251,24 +252,26 @@ pub async fn insert_staged_generation(
     index_key_id: &str,
     release_count: i32,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_registry_generations(id,generation,candidate_id,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,status,created_at) VALUES(?,COALESCE((SELECT max(generation) FROM cloud_registry_generations),0)+1,?,?,?,?,?,?,0,'staged',?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_registry_generations(id,generation,candidate_id,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,status,created_at) VALUES(?,COALESCE((SELECT max(generation) FROM cloud_registry_generations),0)+1,?,?,?,?,?,?,0,'staged',?)")
         .bind(id.to_string()).bind(candidate.to_string()).bind(inventory_sha256).bind("").bind(root_fingerprint).bind(index_key_id).bind(release_count).bind(now())
         .execute(&mut **tx).await?;
     Ok(())
 }
 
 pub async fn generation_number_by_id_tx(tx: &mut Tx<'_>, id: Uuid) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE id=?")
-        .bind(id.to_string())
-        .fetch_one(&mut **tx)
-        .await
+    crate::sqlite_driver::query_scalar(
+        "SELECT generation FROM cloud_registry_generations WHERE id=?",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut **tx)
+    .await
 }
 
 pub async fn recorded_generation_files(
     pool: &SqlitePool,
     generation_id: Uuid,
 ) -> Result<Vec<(String, String, String)>, sqlx::Error> {
-    let rows = sqlx::query("SELECT path,object_key,version_id FROM cloud_registry_generation_files WHERE generation=(SELECT generation FROM cloud_registry_generations WHERE id=?)")
+    let rows = crate::sqlite_driver::query("SELECT path,object_key,version_id FROM cloud_registry_generation_files WHERE generation=(SELECT generation FROM cloud_registry_generations WHERE id=?)")
         .bind(generation_id.to_string()).fetch_all(pool).await?;
     Ok(rows
         .iter()
@@ -291,7 +294,7 @@ pub async fn insert_generation_file(
     object_key: &str,
     version_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_registry_generation_files(generation,path,sha256,size,object_key,version_id) VALUES((SELECT generation FROM cloud_registry_generations WHERE id=?),?,?,?,?,?) ON CONFLICT(generation,path) DO NOTHING")
+    crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_files(generation,path,sha256,size,object_key,version_id) VALUES((SELECT generation FROM cloud_registry_generations WHERE id=?),?,?,?,?,?) ON CONFLICT(generation,path) DO NOTHING")
         .bind(generation_id.to_string()).bind(path).bind(sha256).bind(size).bind(object_key).bind(version_id).execute(&mut **tx).await?;
     Ok(())
 }
@@ -300,7 +303,7 @@ pub async fn lock_staged_generation_number(
     tx: &mut Tx<'_>,
     generation_id: Uuid,
 ) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
+    crate::sqlite_driver::query_scalar(
         "SELECT generation FROM cloud_registry_generations WHERE id=? AND status='staged'",
     )
     .bind(generation_id.to_string())
@@ -324,7 +327,7 @@ pub async fn insert_generation_release(
     advisory_message: Option<&str>,
     advisory_url: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size,object_key,version_id,advisory_severity,advisory_message,advisory_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(generation,plugin_id,version,target) DO NOTHING")
+    crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size,object_key,version_id,advisory_severity,advisory_message,advisory_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(generation,plugin_id,version,target) DO NOTHING")
         .bind(generation).bind(plugin_id).bind(version).bind(target).bind(release_id.to_string()).bind(sha256).bind(size).bind(object_key).bind(version_id).bind(advisory_severity).bind(advisory_message).bind(advisory_url)
         .execute(&mut **tx).await?;
     Ok(())
@@ -335,10 +338,12 @@ pub async fn mark_publication_jobs_published(
     jobs: &[Uuid],
 ) -> Result<(), sqlx::Error> {
     for job in jobs {
-        sqlx::query("UPDATE cloud_publication_jobs SET status='published' WHERE id=?")
-            .bind(job.to_string())
-            .execute(&mut **tx)
-            .await?;
+        crate::sqlite_driver::query(
+            "UPDATE cloud_publication_jobs SET status='published' WHERE id=?",
+        )
+        .bind(job.to_string())
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }
@@ -349,12 +354,14 @@ pub async fn update_generation_manifest_counts(
     manifest_sha256: &str,
     file_count: i32,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE cloud_registry_generations SET manifest_sha256=?,file_count=? WHERE id=?")
-        .bind(manifest_sha256)
-        .bind(file_count)
-        .bind(generation_id.to_string())
-        .execute(&mut **tx)
-        .await?;
+    crate::sqlite_driver::query(
+        "UPDATE cloud_registry_generations SET manifest_sha256=?,file_count=? WHERE id=?",
+    )
+    .bind(manifest_sha256)
+    .bind(file_count)
+    .bind(generation_id.to_string())
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -363,7 +370,7 @@ pub async fn supersede_generation(
     previous_id: Uuid,
     generation: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "UPDATE cloud_registry_generations SET status='superseded',superseded_by=? WHERE id=?",
     )
     .bind(generation)
@@ -378,7 +385,7 @@ pub async fn activate_generation(
     generation_id: Uuid,
     operator: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE cloud_registry_generations SET status='active',activated_at=?,activated_by=?,superseded_by=NULL WHERE id=?")
+    crate::sqlite_driver::query("UPDATE cloud_registry_generations SET status='active',activated_at=?,activated_by=?,superseded_by=NULL WHERE id=?")
         .bind(now()).bind(operator).bind(generation_id.to_string()).execute(&mut **tx).await?;
     Ok(())
 }
@@ -394,7 +401,7 @@ pub async fn generation_candidate_by_number(
     pool: &SqlitePool,
     generation: i64,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    let value: Option<Option<String>> = sqlx::query_scalar(
+    let value: Option<Option<String>> = crate::sqlite_driver::query_scalar(
         "SELECT candidate_id FROM cloud_registry_generations WHERE generation=?",
     )
     .bind(generation)
@@ -407,7 +414,7 @@ pub async fn generation_target_by_number(
     tx: &mut Tx<'_>,
     generation: i64,
 ) -> Result<Option<GenerationTargetRow>, sqlx::Error> {
-    let row = sqlx::query(
+    let row = crate::sqlite_driver::query(
         "SELECT id,candidate_id,status FROM cloud_registry_generations WHERE generation=?",
     )
     .bind(generation)
@@ -424,7 +431,7 @@ pub async fn rollback_release_rows(
     tx: &mut Tx<'_>,
     generation: i64,
 ) -> Result<Vec<RollbackReleaseRow>, sqlx::Error> {
-    let rows = sqlx::query("SELECT r.id AS release_id,r.publisher_id,p.namespace,r.plugin_id,r.version,r.target,r.status AS release_status,u.status AS upload_status,k.status AS key_status,k.key_id,k.public_key,k.fingerprint,v.status AS verification_status,v.result_class AS verification_result,m.decision AS moderation_decision,(y.release_id IS NOT NULL) AS yanked,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,g.advisory_severity AS stored_severity,g.advisory_message AS stored_message,g.advisory_url AS stored_url,g.sha256,g.size FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE g.generation=?")
+    let rows = crate::sqlite_driver::query("SELECT r.id AS release_id,r.publisher_id,p.namespace,r.plugin_id,r.version,r.target,r.status AS release_status,u.status AS upload_status,k.status AS key_status,k.key_id,k.public_key,k.fingerprint,v.status AS verification_status,v.result_class AS verification_result,m.decision AS moderation_decision,(y.release_id IS NOT NULL) AS yanked,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,g.advisory_severity AS stored_severity,g.advisory_message AS stored_message,g.advisory_url AS stored_url,g.sha256,g.size FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE g.generation=?")
         .bind(generation).fetch_all(&mut **tx).await?;
     Ok(rows
         .iter()
@@ -461,7 +468,7 @@ pub async fn generation_file_entries(
     tx: &mut Tx<'_>,
     generation: i64,
 ) -> Result<Vec<(String, String, i64, String, String)>, sqlx::Error> {
-    let rows = sqlx::query(
+    let rows = crate::sqlite_driver::query(
         "SELECT path,sha256,size,object_key,version_id FROM cloud_registry_generation_files WHERE generation=?",
     )
     .bind(generation)
@@ -482,7 +489,7 @@ pub async fn generation_file_entries(
 }
 
 pub async fn lock_rollback_target(tx: &mut Tx<'_>, target_id: Uuid) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query("SELECT id FROM cloud_registry_generations WHERE id=? AND status IN ('superseded','rolled_back')")
+    let row = crate::sqlite_driver::query("SELECT id FROM cloud_registry_generations WHERE id=? AND status IN ('superseded','rolled_back')")
         .bind(target_id.to_string()).fetch_optional(&mut **tx).await?;
     Ok(row.is_some())
 }
@@ -491,7 +498,7 @@ pub async fn stale_staged_generations(
     tx: &mut Tx<'_>,
     stale_secs: i64,
 ) -> Result<Vec<GenerationRef>, sqlx::Error> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let rows: Vec<(String, i64)> = crate::sqlite_driver::query_as(
         "SELECT id,generation FROM cloud_registry_generations WHERE status='staged' AND created_at<? ORDER BY created_at LIMIT 100",
     )
     .bind(cutoff(stale_secs)).fetch_all(&mut **tx).await?;
@@ -508,7 +515,7 @@ pub async fn generation_file_object_versions(
     tx: &mut Tx<'_>,
     generation: i64,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
+    crate::sqlite_driver::query_as(
         "SELECT object_key,version_id FROM cloud_registry_generation_files WHERE generation=?",
     )
     .bind(generation)
@@ -521,11 +528,13 @@ pub async fn delete_generation_file_version(
     object_key: &str,
     version_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM cloud_registry_generation_files WHERE object_key=? AND version_id=?")
-        .bind(object_key)
-        .bind(version_id)
-        .execute(pool)
-        .await?;
+    crate::sqlite_driver::query(
+        "DELETE FROM cloud_registry_generation_files WHERE object_key=? AND version_id=?",
+    )
+    .bind(object_key)
+    .bind(version_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -533,7 +542,7 @@ pub async fn empty_staged_generation_ids(
     tx: &mut Tx<'_>,
     stale_secs: i64,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    let rows: Vec<String> = crate::sqlite_driver::query_scalar(
         "SELECT g.id FROM cloud_registry_generations g LEFT JOIN cloud_registry_generation_files f ON f.generation=g.generation WHERE g.status='staged' AND g.created_at<? AND f.generation IS NULL",
     )
     .bind(cutoff(stale_secs)).fetch_all(&mut **tx).await?;
@@ -541,15 +550,17 @@ pub async fn empty_staged_generation_ids(
 }
 
 pub async fn delete_staged_generation(tx: &mut Tx<'_>, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM cloud_registry_generations WHERE id=? AND status='staged'")
-        .bind(id.to_string())
-        .execute(&mut **tx)
-        .await?;
+    crate::sqlite_driver::query(
+        "DELETE FROM cloud_registry_generations WHERE id=? AND status='staged'",
+    )
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
 pub async fn promoted_candidate_ids(tx: &mut Tx<'_>) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    let rows: Vec<String> = crate::sqlite_driver::query_scalar(
         "SELECT DISTINCT p.candidate_id FROM cloud_registry_promotions p JOIN cloud_registry_generations g ON g.generation=p.generation WHERE p.decision='promoted' AND p.candidate_id IS NOT NULL AND g.status IN ('active','superseded','rolled_back')",
     )
     .fetch_all(&mut **tx).await?;
@@ -561,7 +572,7 @@ pub async fn candidate_file_object_versions(
     candidate: Uuid,
     limit: i64,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT object_key,version_id FROM cloud_snapshot_candidate_files WHERE candidate_id=? LIMIT ?")
+    crate::sqlite_driver::query_as("SELECT object_key,version_id FROM cloud_snapshot_candidate_files WHERE candidate_id=? LIMIT ?")
         .bind(candidate.to_string()).bind(limit).fetch_all(&mut **tx).await
 }
 
@@ -570,11 +581,13 @@ pub async fn delete_candidate_file_version(
     object_key: &str,
     version_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM cloud_snapshot_candidate_files WHERE object_key=? AND version_id=?")
-        .bind(object_key)
-        .bind(version_id)
-        .execute(pool)
-        .await?;
+    crate::sqlite_driver::query(
+        "DELETE FROM cloud_snapshot_candidate_files WHERE object_key=? AND version_id=?",
+    )
+    .bind(object_key)
+    .bind(version_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -583,7 +596,7 @@ pub async fn published_staged_jobs(
     stale_secs: i64,
     limit: i64,
 ) -> Result<Vec<(Uuid, String, String)>, sqlx::Error> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, String)> = crate::sqlite_driver::query_as(
         "SELECT id,prepared_key,prepared_version_id FROM cloud_publication_jobs WHERE status='published' AND prepared_key IS NOT NULL AND created_at<? LIMIT ?",
     )
     .bind(cutoff(stale_secs)).bind(limit).fetch_all(&mut **tx).await?;
@@ -597,7 +610,7 @@ pub async fn clear_published_job_staging_pointer(
     pool: &SqlitePool,
     job: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE cloud_publication_jobs SET prepared_key=NULL,prepared_version_id=NULL WHERE id=? AND status='published'")
+    crate::sqlite_driver::query("UPDATE cloud_publication_jobs SET prepared_key=NULL,prepared_version_id=NULL WHERE id=? AND status='published'")
         .bind(job.to_string()).execute(pool).await?;
     Ok(())
 }
@@ -606,7 +619,7 @@ pub async fn clear_published_job_staging_pointer(
 mod tests {
     use super::*;
     use crate::registry::RegistryRepository;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -622,7 +635,7 @@ mod tests {
     async fn sqlite_registry_generation_lifecycle_is_unique_and_listed() {
         let pool = pool().await;
         let candidate = Uuid::new_v4();
-        sqlx::query("INSERT INTO cloud_snapshot_candidates(id,status,root_fingerprint,inventory_sha256,release_count,file_count,created_at) VALUES(?,'candidate','root','inventory',1,1,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_snapshot_candidates(id,status,root_fingerprint,inventory_sha256,release_count,file_count,created_at) VALUES(?,'candidate','root','inventory',1,1,?)")
             .bind(candidate.to_string())
             .bind(chrono::Utc::now().to_rfc3339())
             .execute(&pool)

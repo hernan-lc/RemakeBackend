@@ -3,9 +3,9 @@
 //! This is the client-facing consumption projection. The operator publication
 //! pipeline remains a separate write path; rows here are imported or produced
 //! as complete generation snapshots.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::registry::{
@@ -54,7 +54,7 @@ pub async fn migrate_registry_mirror(pool: &SqlitePool) -> Result<(), sqlx::Erro
             PRIMARY KEY(generation,path)
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
@@ -73,7 +73,7 @@ impl SqliteRegistryRepository {
 #[async_trait]
 impl RegistryRepository for SqliteRegistryRepository {
     async fn list_generations(&self) -> Result<Vec<RegistryGenerationRecord>, RegistryStoreError> {
-        let rows = sqlx::query("SELECT id,generation,candidate_id,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,status,created_at,activated_at,activated_by,superseded_by FROM cloud_registry_generations ORDER BY generation DESC LIMIT 100")
+        let rows = crate::sqlite_driver::query("SELECT id,generation,candidate_id,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,status,created_at,activated_at,activated_by,superseded_by FROM cloud_registry_generations ORDER BY generation DESC LIMIT 100")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
@@ -104,7 +104,7 @@ impl RegistryRepository for SqliteRegistryRepository {
     async fn current_generation(
         &self,
     ) -> Result<Option<ActiveRegistryGeneration>, RegistryStoreError> {
-        let row = sqlx::query("SELECT generation,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,activated_at FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1")
+        let row = crate::sqlite_driver::query("SELECT generation,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,activated_at FROM cloud_registry_generations WHERE status='active' ORDER BY generation DESC LIMIT 1")
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|row| ActiveRegistryGeneration {
@@ -124,7 +124,7 @@ impl RegistryRepository for SqliteRegistryRepository {
         generation: i64,
         path: &str,
     ) -> Result<Option<RegistryFilePointer>, RegistryStoreError> {
-        let row = sqlx::query("SELECT object_key,version_id,sha256,size FROM cloud_registry_generation_files WHERE generation=? AND path=?")
+        let row = crate::sqlite_driver::query("SELECT object_key,version_id,sha256,size FROM cloud_registry_generation_files WHERE generation=? AND path=?")
             .bind(generation)
             .bind(path)
             .fetch_optional(&self.pool)
@@ -141,7 +141,7 @@ impl RegistryRepository for SqliteRegistryRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     #[tokio::test]
     async fn sqlite_registry_mirror_lists_current_generation_and_file_pointer() {
@@ -152,7 +152,7 @@ mod tests {
             .unwrap();
         migrate_registry_mirror(&pool).await.unwrap();
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO cloud_registry_generations(id,generation,candidate_id,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,status,created_at,activated_at,activated_by) VALUES(?,1,?,?,?,?,?,2,3,'active','2026-01-01T00:00:00.000000Z','2026-01-01T00:01:00.000000Z','operator')")
+        crate::sqlite_driver::query("INSERT INTO cloud_registry_generations(id,generation,candidate_id,inventory_sha256,manifest_sha256,root_fingerprint,index_key_id,release_count,file_count,status,created_at,activated_at,activated_by) VALUES(?,1,?,?,?,?,?,2,3,'active','2026-01-01T00:00:00.000000Z','2026-01-01T00:01:00.000000Z','operator')")
             .bind(&id)
             .bind(Uuid::new_v4().to_string())
             .bind("a".repeat(64))
@@ -162,7 +162,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_registry_generation_files(generation,path,object_key,version_id,sha256,size) VALUES(1,'index.json','registry/1/index.json','v1',?,10)")
+        crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_files(generation,path,object_key,version_id,sha256,size) VALUES(1,'index.json','registry/1/index.json','v1',?,10)")
             .bind("d".repeat(64))
             .execute(&pool)
             .await

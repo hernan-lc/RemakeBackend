@@ -1,13 +1,13 @@
 //! SQLite schema for the publication pipeline. The tables mirror the
 //! PostgreSQL domain shape using canonical text UUIDs, RFC3339 timestamps,
 //! JSON text and blobs. SQLite single-writer transactions replace row locks.
-use sqlx::sqlite::SqlitePool;
+use crate::sqlite_driver::SqlitePool;
 
 pub async fn migrate_publication_pipeline(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // Upload sessions and plugin releases previously existed only as partial
     // local placeholders before their repositories existed. They could not
     // contain usable pipeline rows, so the migration replaces those shells.
-    sqlx::query("DROP TABLE IF EXISTS cloud_upload_sessions")
+    crate::sqlite_driver::query("DROP TABLE IF EXISTS cloud_upload_sessions")
         .execute(pool)
         .await?;
     // Earlier local-only placeholder mirrors predate the implemented write
@@ -20,9 +20,11 @@ pub async fn migrate_publication_pipeline(pool: &SqlitePool) -> Result<(), sqlx:
         "cloud_release_yanks",
         "cloud_plugin_releases",
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(pool)
-            .await?;
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS {table}"
+        )))
+        .execute(pool)
+        .await?;
     }
     for statement in [
         "CREATE TABLE cloud_upload_sessions(
@@ -98,7 +100,7 @@ pub async fn migrate_publication_pipeline(pool: &SqlitePool) -> Result<(), sqlx:
         )",
         "CREATE INDEX cloud_publication_jobs_claim_idx ON cloud_publication_jobs(created_at,id)",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     for statement in [
         "CREATE TABLE cloud_release_yanks(
@@ -116,7 +118,7 @@ pub async fn migrate_publication_pipeline(pool: &SqlitePool) -> Result<(), sqlx:
             created_at TEXT NOT NULL
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }

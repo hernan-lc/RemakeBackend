@@ -1,7 +1,8 @@
 //! Export private candidate files for offline inspection. This is not deployment.
+use cloud_persistence::sqlite_driver::{SqliteConnection, SqlitePool};
 use cloud_storage::{ObjectVersion, QuarantineStore};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool, SqliteConnection, SqlitePool};
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::BTreeSet,
     error::Error,

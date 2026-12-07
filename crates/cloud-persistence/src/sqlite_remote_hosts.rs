@@ -3,8 +3,8 @@
 //! The transaction ordering and revision rules mirror the PostgreSQL
 //! implementation. `BEGIN IMMEDIATE` supplies the single-writer serialization
 //! that row locks provide in the multi-node backend.
+use crate::sqlite_driver::SqlitePool;
 use chrono::{DateTime, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::remote::RemoteStoreError;
@@ -48,12 +48,14 @@ pub async fn remote_host_status_for_owner(
     owner_user_id: &str,
     host_id: Uuid,
 ) -> Result<Option<String>, RemoteStoreError> {
-    sqlx::query_scalar("SELECT status FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?")
-        .bind(host_id.to_string())
-        .bind(owner_user_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(Into::into)
+    crate::sqlite_driver::query_scalar(
+        "SELECT status FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?",
+    )
+    .bind(host_id.to_string())
+    .bind(owner_user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn create_remote_challenge(
@@ -65,7 +67,7 @@ pub async fn create_remote_challenge(
     binding_sha256: &str,
     expires_at: DateTime<Utc>,
 ) -> Result<(), RemoteStoreError> {
-    sqlx::query("INSERT INTO cloud_remote_challenges(id,owner_user_id,purpose,nonce,binding_sha256,expires_at) VALUES(?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_remote_challenges(id,owner_user_id,purpose,nonce,binding_sha256,expires_at) VALUES(?,?,?,?,?,?)")
         .bind(id.to_string())
         .bind(owner_user_id)
         .bind(purpose)
@@ -78,13 +80,13 @@ pub async fn create_remote_challenge(
 }
 
 pub async fn insert_remote_audit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     actor_user_id: &str,
     host_id: Option<Uuid>,
     action: &str,
     subject_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_remote_audit(id,actor_user_id,host_id,action,subject_id,created_at) VALUES(?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_remote_audit(id,actor_user_id,host_id,action,subject_id,created_at) VALUES(?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor_user_id)
         .bind(host_id.map(|id| id.to_string()))
@@ -116,7 +118,7 @@ where
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(enroll_database)?;
-    let challenge = sqlx::query(
+    let challenge = crate::sqlite_driver::query(
         "SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='enroll' AND consumed_at IS NULL AND expires_at>?",
     )
     .bind(challenge_id.to_string())
@@ -135,12 +137,12 @@ where
         return Err(RemoteEnrollError::Unauthorized);
     }
     if let Some(host) = host_id {
-        sqlx::query("SELECT id FROM cloud_remote_hosts WHERE id=?")
+        crate::sqlite_driver::query("SELECT id FROM cloud_remote_hosts WHERE id=?")
             .bind(host.to_string())
             .fetch_optional(&mut *tx)
             .await
             .map_err(enroll_database)?;
-        let existing: i64 = sqlx::query_scalar(
+        let existing: i64 = crate::sqlite_driver::query_scalar(
             "SELECT count(*) FROM cloud_remote_devices WHERE host_id=? AND kind='host' AND status='active'",
         )
         .bind(host.to_string())
@@ -151,7 +153,7 @@ where
             return Err(RemoteEnrollError::Conflict);
         }
     }
-    let inserted = sqlx::query(
+    let inserted = crate::sqlite_driver::query(
         "INSERT INTO cloud_remote_devices(id,owner_user_id,label,kind,host_id,public_key,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(public_key) DO NOTHING",
     )
     .bind(device_id.to_string())
@@ -167,7 +169,7 @@ where
     if inserted.rows_affected() == 0 {
         return Err(RemoteEnrollError::Conflict);
     }
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
+    crate::sqlite_driver::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
         .bind(now())
         .bind(challenge_id.to_string())
         .execute(&mut *tx)
@@ -191,7 +193,7 @@ pub async fn list_remote_devices(
     owner_user_id: &str,
     limit: i64,
 ) -> Result<Vec<RemoteDeviceRecord>, RemoteStoreError> {
-    let rows = sqlx::query(
+    let rows = crate::sqlite_driver::query(
         "SELECT id,label,kind,host_id,status,created_at FROM cloud_remote_devices WHERE owner_user_id=? ORDER BY id LIMIT ?",
     )
     .bind(owner_user_id)
@@ -220,7 +222,7 @@ pub async fn revoke_remote_device(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(revoke_device_database)?;
-    let found: Option<(String, Option<String>)> = sqlx::query_as(
+    let found: Option<(String, Option<String>)> = crate::sqlite_driver::query_as(
         "SELECT status,host_id FROM cloud_remote_devices WHERE id=? AND owner_user_id=?",
     )
     .bind(device_id.to_string())
@@ -232,13 +234,13 @@ pub async fn revoke_remote_device(
         return Err(RemoteRevokeDeviceError::NotFound);
     };
     let host_id = opt_uuid(host_id);
-    sqlx::query("UPDATE cloud_remote_devices SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE id=?")
+    crate::sqlite_driver::query("UPDATE cloud_remote_devices SET status='revoked',revoked_at=COALESCE(revoked_at,?) WHERE id=?")
         .bind(now())
         .bind(device_id.to_string())
         .execute(&mut *tx)
         .await
         .map_err(revoke_device_database)?;
-    let affected: Vec<String> = sqlx::query_scalar(
+    let affected: Vec<String> = crate::sqlite_driver::query_scalar(
         "UPDATE cloud_remote_grants SET status='revoked',revision=revision+1,confirmed_revision=NULL,updated_at=? WHERE device_id=? AND status<>'revoked' RETURNING host_id",
     )
     .bind(now())
@@ -246,13 +248,13 @@ pub async fn revoke_remote_device(
     .fetch_all(&mut *tx)
     .await
     .map_err(revoke_device_database)?;
-    sqlx::query("UPDATE cloud_remote_sessions SET status='revoked',closed_at=? WHERE device_id=? AND status='active'")
+    crate::sqlite_driver::query("UPDATE cloud_remote_sessions SET status='revoked',closed_at=? WHERE device_id=? AND status='active'")
         .bind(now())
         .bind(device_id.to_string())
         .execute(&mut *tx)
         .await
         .map_err(revoke_device_database)?;
-    sqlx::query(
+    crate::sqlite_driver::query(
         "UPDATE cloud_remote_tickets SET consumed_at=? WHERE device_id=? AND consumed_at IS NULL",
     )
     .bind(now())
@@ -275,7 +277,7 @@ pub async fn create_remote_host(
     protocol_version: i32,
 ) -> Result<(), RemoteStoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("INSERT INTO cloud_remote_hosts(id,owner_user_id,name,protocol_version,created_at,updated_at) VALUES(?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_remote_hosts(id,owner_user_id,name,protocol_version,created_at,updated_at) VALUES(?,?,?,?,?,?)")
         .bind(host_id.to_string())
         .bind(owner_user_id)
         .bind(name)
@@ -301,7 +303,7 @@ pub async fn list_remote_hosts(
     owner_user_id: &str,
     limit: i64,
 ) -> Result<Vec<RemoteHostRecord>, RemoteStoreError> {
-    let rows = sqlx::query("SELECT id,name,status,protocol_version,revision FROM cloud_remote_hosts WHERE owner_user_id=? ORDER BY id LIMIT ?")
+    let rows = crate::sqlite_driver::query("SELECT id,name,status,protocol_version,revision FROM cloud_remote_hosts WHERE owner_user_id=? ORDER BY id LIMIT ?")
         .bind(owner_user_id)
         .bind(limit)
         .fetch_all(pool)
@@ -323,7 +325,7 @@ pub async fn get_remote_host_for_owner(
     owner_user_id: &str,
     host_id: Uuid,
 ) -> Result<Option<RemoteHostDetails>, RemoteStoreError> {
-    let row = sqlx::query("SELECT name,status,protocol_version,revision FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?")
+    let row = crate::sqlite_driver::query("SELECT name,status,protocol_version,revision FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?")
         .bind(host_id.to_string())
         .bind(owner_user_id)
         .fetch_optional(pool)
@@ -348,7 +350,7 @@ pub async fn update_remote_host(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(update_host_database)?;
-    let current = sqlx::query(
+    let current = crate::sqlite_driver::query(
         "SELECT revision,status FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?",
     )
     .bind(host_id.to_string())
@@ -360,7 +362,7 @@ pub async fn update_remote_host(
     if current.get::<i64, _>("revision") != expected_revision {
         return Err(RemoteUpdateHostError::Conflict);
     }
-    let revision: i64 = sqlx::query_scalar(
+    let revision: i64 = crate::sqlite_driver::query_scalar(
         "UPDATE cloud_remote_hosts SET name=COALESCE(?,name),status=COALESCE(?,status),revision=revision+1,updated_at=? WHERE id=? RETURNING revision",
     )
     .bind(name)
@@ -372,13 +374,13 @@ pub async fn update_remote_host(
     .map_err(update_host_database)?;
     let disabled = status == Some("disabled");
     if disabled {
-        sqlx::query("UPDATE cloud_remote_sessions SET status='closed',closed_at=? WHERE host_id=? AND status='active'")
+        crate::sqlite_driver::query("UPDATE cloud_remote_sessions SET status='closed',closed_at=? WHERE host_id=? AND status='active'")
             .bind(now())
             .bind(host_id.to_string())
             .execute(&mut *tx)
             .await
             .map_err(update_host_database)?;
-        sqlx::query(
+        crate::sqlite_driver::query(
             "UPDATE cloud_remote_tickets SET consumed_at=? WHERE host_id=? AND consumed_at IS NULL",
         )
         .bind(now())
@@ -404,10 +406,12 @@ pub async fn remote_host_projection(
     pool: &SqlitePool,
     host_id: Uuid,
 ) -> Result<RemoteHostDetails, RemoteStoreError> {
-    let row = sqlx::query("SELECT name,status,protocol_version FROM cloud_remote_hosts WHERE id=?")
-        .bind(host_id.to_string())
-        .fetch_one(pool)
-        .await?;
+    let row = crate::sqlite_driver::query(
+        "SELECT name,status,protocol_version FROM cloud_remote_hosts WHERE id=?",
+    )
+    .bind(host_id.to_string())
+    .fetch_one(pool)
+    .await?;
     Ok(RemoteHostDetails {
         name: row.get("name"),
         status: row.get("status"),
@@ -421,7 +425,7 @@ pub async fn owned_remote_host(
     owner_user_id: &str,
     host_id: Uuid,
 ) -> Result<Option<(i64, String)>, RemoteStoreError> {
-    let row = sqlx::query(
+    let row = crate::sqlite_driver::query(
         "SELECT revision,status FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?",
     )
     .bind(host_id.to_string())
@@ -434,7 +438,7 @@ pub async fn owned_remote_host(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()

@@ -1,6 +1,6 @@
 //! SQLite implementation of the generation-pinned plugin catalog page.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
-use sqlx::{Row, SqlitePool};
 
 use crate::catalog::{
     CatalogRepository, CatalogStoreError, CatalogVersionRecord, PluginCatalogPageRecord,
@@ -39,12 +39,12 @@ impl CatalogRepository for SqliteCatalogRepository {
     ) -> Result<Option<PluginCatalogPageRecord>, CatalogStoreError> {
         let mut tx = self.pool.begin().await.map_err(err)?;
         let generation: Option<i64> = if let Some(generation) = requested_generation {
-            db(sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE generation=? AND status IN ('active','superseded','rolled_back')")
+            db(crate::sqlite_driver::query_scalar("SELECT generation FROM cloud_registry_generations WHERE generation=? AND status IN ('active','superseded','rolled_back')")
                 .bind(generation)
                 .fetch_optional(&mut *tx)
                 .await)?
         } else {
-            db(sqlx::query_scalar(
+            db(crate::sqlite_driver::query_scalar(
                 "SELECT generation FROM cloud_registry_generations WHERE status='active'",
             )
             .fetch_optional(&mut *tx)
@@ -70,7 +70,8 @@ impl CatalogRepository for SqliteCatalogRepository {
         }
         sql.push_str(" ORDER BY plugin_id LIMIT 51");
         let mut statement =
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(generation);
+            crate::sqlite_driver::query_scalar::<String>(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(generation);
         if let Some(exact_id) = exact_id {
             statement = statement.bind(exact_id);
         }
@@ -98,7 +99,9 @@ impl CatalogRepository for SqliteCatalogRepository {
                 sql.push_str(" AND (g.target=? OR g.target='any')");
             }
             sql.push_str(" ORDER BY g.plugin_id,g.version,g.target");
-            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(generation);
+            let mut statement =
+                crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                    .bind(generation);
             for id in &ids {
                 statement = statement.bind(id);
             }
@@ -136,7 +139,7 @@ impl CatalogRepository for SqliteCatalogRepository {
 mod tests {
     use super::*;
     use crate::migrate_package_support;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -150,21 +153,21 @@ mod tests {
         let publisher = Uuid::new_v4().to_string();
         let key = Uuid::new_v4().to_string();
         let release = Uuid::new_v4().to_string();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_registry_generations(id,generation,status) VALUES(?,1,'active')",
         )
         .bind(Uuid::new_v4().to_string())
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publishers(id,namespace,status) VALUES(?,'example','approved')",
         )
         .bind(&publisher)
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publisher_keys(id,publisher_id,status) VALUES(?,?,'approved')",
         )
         .bind(&key)
@@ -172,7 +175,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_plugin_releases(id,publisher_id,publisher_key_id) VALUES(?,?,?)",
         )
         .bind(&release)
@@ -181,7 +184,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size) VALUES(1,'example.plugin','1.0.0','any',?,?,10)")
+        crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size) VALUES(1,'example.plugin','1.0.0','any',?,?,10)")
             .bind(&release)
             .bind("a".repeat(64))
             .execute(&pool)

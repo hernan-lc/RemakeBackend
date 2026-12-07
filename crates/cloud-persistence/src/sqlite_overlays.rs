@@ -4,10 +4,10 @@
 //! implements with advisory locks. JSONB-only containment queries are replaced
 //! by exact inspection of the small owner-scoped package documents inside the
 //! same transaction, preserving the fail-closed deletion guard.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::overlays::{
@@ -52,7 +52,7 @@ fn normalized_uuid_text(value: &Value) -> Option<String> {
 }
 
 pub async fn migrate_library_documents(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_library_documents(
             id TEXT PRIMARY KEY,
             owner_user_id TEXT NOT NULL,
@@ -68,7 +68,7 @@ pub async fn migrate_library_documents(pool: &SqlitePool) -> Result<(), sqlx::Er
     )
     .execute(pool)
     .await?;
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_library_versions(
             document_id TEXT NOT NULL,
             revision INTEGER NOT NULL CHECK (revision > 0),
@@ -84,7 +84,7 @@ pub async fn migrate_library_documents(pool: &SqlitePool) -> Result<(), sqlx::Er
     )
     .execute(pool)
     .await?;
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE INDEX IF NOT EXISTS cloud_library_owner_kind_idx ON cloud_library_documents(owner_user_id, kind, created_at DESC, id DESC)",
     )
     .execute(pool)
@@ -93,12 +93,12 @@ pub async fn migrate_library_documents(pool: &SqlitePool) -> Result<(), sqlx::Er
 }
 
 async fn assets_owned(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     owner: &str,
     assets: &[Uuid],
 ) -> Result<bool, OverlayStoreError> {
     for asset in assets {
-        let found: Option<String> = db(sqlx::query_scalar(
+        let found: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT id FROM cloud_assets WHERE owner_user_id=? AND id=?",
         )
         .bind(owner)
@@ -113,10 +113,10 @@ async fn assets_owned(
 }
 
 async fn stored_bytes(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     owner: &str,
 ) -> Result<i64, OverlayStoreError> {
-    let rows = db(sqlx::query("SELECT v.document FROM cloud_library_versions v JOIN cloud_library_documents d ON d.id=v.document_id WHERE d.owner_user_id=? AND d.kind='overlay'")
+    let rows = db(crate::sqlite_driver::query("SELECT v.document FROM cloud_library_versions v JOIN cloud_library_documents d ON d.id=v.document_id WHERE d.owner_user_id=? AND d.kind='overlay'")
         .bind(owner)
         .fetch_all(&mut **tx)
         .await)?;
@@ -127,11 +127,11 @@ async fn stored_bytes(
 }
 
 async fn pinned_by_package(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     owner: &str,
     overlay: Uuid,
 ) -> Result<bool, OverlayStoreError> {
-    let rows = db(sqlx::query("SELECT v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind='package'")
+    let rows = db(crate::sqlite_driver::query("SELECT v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind='package'")
         .bind(owner)
         .fetch_all(&mut **tx)
         .await)?;
@@ -169,7 +169,7 @@ impl SqliteOverlayRepository {
 
     async fn begin_immediate(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, OverlayStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, OverlayStoreError> {
         db(self.pool.begin_with("BEGIN IMMEDIATE").await)
     }
 }
@@ -192,7 +192,7 @@ impl OverlayRepository for SqliteOverlayRepository {
         if !assets_owned(&mut tx, owner, &assets).await? {
             return Err(OverlayStoreError::NotFound);
         }
-        let count: i64 = db(sqlx::query_scalar(
+        let count: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=? AND kind='overlay'",
         )
         .bind(owner)
@@ -204,14 +204,14 @@ impl OverlayRepository for SqliteOverlayRepository {
             return Err(OverlayStoreError::QuotaExceeded);
         }
         let now = time_text(Utc::now());
-        db(sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'overlay',?,1,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'overlay',?,1,?)")
             .bind(uuid_text(id))
             .bind(owner)
             .bind(slug)
             .bind(&now)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,?,?,?,'draft',?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,?,?,?,'draft',?)")
             .bind(uuid_text(id))
             .bind(title)
             .bind(document)
@@ -223,7 +223,7 @@ impl OverlayRepository for SqliteOverlayRepository {
     }
 
     async fn read(&self, owner: &str, id: Uuid) -> Result<OverlayRecord, OverlayStoreError> {
-        let row = db(sqlx::query("SELECT d.revision,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=? AND d.kind='overlay'")
+        let row = db(crate::sqlite_driver::query("SELECT d.revision,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=? AND d.kind='overlay'")
             .bind(uuid_text(id))
             .bind(owner)
             .fetch_optional(&self.pool)
@@ -252,7 +252,7 @@ impl OverlayRepository for SqliteOverlayRepository {
         if !assets_owned(&mut tx, owner, &assets).await? {
             return Err(OverlayStoreError::NotFound);
         }
-        let current: i64 = db(sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
+        let current: i64 = db(crate::sqlite_driver::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
             .bind(uuid_text(id))
             .bind(owner)
             .fetch_optional(&mut *tx)
@@ -267,7 +267,7 @@ impl OverlayRepository for SqliteOverlayRepository {
             return Err(OverlayStoreError::QuotaExceeded);
         }
         let next = current + 1;
-        db(sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,?,?,?,?,'draft',?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,?,?,?,?,'draft',?)")
             .bind(uuid_text(id))
             .bind(next)
             .bind(title)
@@ -276,13 +276,13 @@ impl OverlayRepository for SqliteOverlayRepository {
             .bind(time_text(Utc::now()))
             .execute(&mut *tx)
             .await)?;
-        db(
-            sqlx::query("UPDATE cloud_library_documents SET revision=? WHERE id=?")
-                .bind(next)
-                .bind(uuid_text(id))
-                .execute(&mut *tx)
-                .await,
-        )?;
+        db(crate::sqlite_driver::query(
+            "UPDATE cloud_library_documents SET revision=? WHERE id=?",
+        )
+        .bind(next)
+        .bind(uuid_text(id))
+        .execute(&mut *tx)
+        .await)?;
         db(tx.commit().await)?;
         Ok(next)
     }
@@ -295,7 +295,7 @@ impl OverlayRepository for SqliteOverlayRepository {
         limit: i64,
     ) -> Result<Vec<OverlaySummaryRecord>, OverlayStoreError> {
         let rows = if let (Some(after_at), Some(after_id)) = (after_at, after_id) {
-            db(sqlx::query("SELECT d.id,d.created_at,d.revision,v.status,v.title,v.created_at AS updated_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.owner_user_id=? AND d.kind='overlay' AND (d.created_at<? OR (d.created_at=? AND d.id<?)) ORDER BY d.created_at DESC, d.id DESC LIMIT ?")
+            db(crate::sqlite_driver::query("SELECT d.id,d.created_at,d.revision,v.status,v.title,v.created_at AS updated_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.owner_user_id=? AND d.kind='overlay' AND (d.created_at<? OR (d.created_at=? AND d.id<?)) ORDER BY d.created_at DESC, d.id DESC LIMIT ?")
                 .bind(owner)
                 .bind(time_text(after_at))
                 .bind(time_text(after_at))
@@ -304,7 +304,7 @@ impl OverlayRepository for SqliteOverlayRepository {
                 .fetch_all(&self.pool)
                 .await)?
         } else {
-            db(sqlx::query("SELECT d.id,d.created_at,d.revision,v.status,v.title,v.created_at AS updated_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.owner_user_id=? AND d.kind='overlay' ORDER BY d.created_at DESC, d.id DESC LIMIT ?")
+            db(crate::sqlite_driver::query("SELECT d.id,d.created_at,d.revision,v.status,v.title,v.created_at AS updated_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.owner_user_id=? AND d.kind='overlay' ORDER BY d.created_at DESC, d.id DESC LIMIT ?")
                 .bind(owner)
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -336,21 +336,21 @@ impl OverlayRepository for SqliteOverlayRepository {
         before: Option<i64>,
         limit: i64,
     ) -> Result<OverlayRevisionPage, OverlayStoreError> {
-        let current: i64 = db(sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
+        let current: i64 = db(crate::sqlite_driver::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
             .bind(uuid_text(id))
             .bind(owner)
             .fetch_optional(&self.pool)
             .await)?
         .ok_or(OverlayStoreError::NotFound)?;
         let rows = if let Some(before) = before {
-            db(sqlx::query("SELECT revision,status,title,sha256,created_at FROM cloud_library_versions WHERE document_id=? AND revision<? ORDER BY revision DESC LIMIT ?")
+            db(crate::sqlite_driver::query("SELECT revision,status,title,sha256,created_at FROM cloud_library_versions WHERE document_id=? AND revision<? ORDER BY revision DESC LIMIT ?")
                 .bind(uuid_text(id))
                 .bind(before)
                 .bind(limit)
                 .fetch_all(&self.pool)
                 .await)?
         } else {
-            db(sqlx::query("SELECT revision,status,title,sha256,created_at FROM cloud_library_versions WHERE document_id=? ORDER BY revision DESC LIMIT ?")
+            db(crate::sqlite_driver::query("SELECT revision,status,title,sha256,created_at FROM cloud_library_versions WHERE document_id=? ORDER BY revision DESC LIMIT ?")
                 .bind(uuid_text(id))
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -380,7 +380,7 @@ impl OverlayRepository for SqliteOverlayRepository {
         id: Uuid,
         revision: i64,
     ) -> Result<OverlayRevisionRecord, OverlayStoreError> {
-        let row = db(sqlx::query("SELECT d.revision AS current,v.status,v.sha256,v.created_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=? WHERE d.id=? AND d.owner_user_id=? AND d.kind='overlay'")
+        let row = db(crate::sqlite_driver::query("SELECT d.revision AS current,v.status,v.sha256,v.created_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=? WHERE d.id=? AND d.owner_user_id=? AND d.kind='overlay'")
             .bind(revision)
             .bind(uuid_text(id))
             .bind(owner)
@@ -399,7 +399,7 @@ impl OverlayRepository for SqliteOverlayRepository {
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), OverlayStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let exists: Option<String> = db(sqlx::query_scalar("SELECT id FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
+        let exists: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT id FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
             .bind(uuid_text(id))
             .bind(owner)
             .fetch_optional(&mut *tx)
@@ -411,13 +411,13 @@ impl OverlayRepository for SqliteOverlayRepository {
             return Err(OverlayStoreError::Conflict);
         }
         db(
-            sqlx::query("DELETE FROM cloud_library_versions WHERE document_id=?")
+            crate::sqlite_driver::query("DELETE FROM cloud_library_versions WHERE document_id=?")
                 .bind(uuid_text(id))
                 .execute(&mut *tx)
                 .await,
         )?;
         db(
-            sqlx::query("DELETE FROM cloud_library_documents WHERE id=?")
+            crate::sqlite_driver::query("DELETE FROM cloud_library_documents WHERE id=?")
                 .bind(uuid_text(id))
                 .execute(&mut *tx)
                 .await,
@@ -429,9 +429,9 @@ impl OverlayRepository for SqliteOverlayRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{migrate_assets, AssetRepository, AssetUploadOutcome, SqliteAssetRepository};
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -547,14 +547,14 @@ mod tests {
             Err(OverlayStoreError::Conflict)
         ));
         let package = Uuid::new_v4();
-        sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'package','pkg',1,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'package','pkg',1,?)")
             .bind(package.to_string())
             .bind("owner")
             .bind(time_text(Utc::now()))
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,'Package',?,?,'draft',?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,'Package',?,?,'draft',?)")
             .bind(package.to_string())
             .bind(serde_json::json!({"items":[{"kind":"overlay","id":id.to_string()}]}))
             .bind("e".repeat(64))

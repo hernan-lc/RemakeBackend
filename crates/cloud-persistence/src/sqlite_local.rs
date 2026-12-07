@@ -5,7 +5,7 @@
 //! semantics explicit while repository implementations use `BEGIN IMMEDIATE`
 //! for write-critical sections. The pool size can be relaxed later after
 //! contention tests prove the desired read concurrency.
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use crate::sqlite_driver::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::str::FromStr;
 
 use crate::{
@@ -179,14 +179,16 @@ impl SqliteLocalStore {
 }
 
 async fn applied(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_sqlite_migrations WHERE name=?)")
-        .bind(name)
-        .fetch_one(pool)
-        .await
+    crate::sqlite_driver::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM cloud_sqlite_migrations WHERE name=?)",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
 }
 
 async fn mark_applied(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_sqlite_migrations(name) VALUES(?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_sqlite_migrations(name) VALUES(?)")
         .bind(name)
         .execute(pool)
         .await?;
@@ -197,7 +199,7 @@ async fn mark_applied(pool: &SqlitePool, name: &str) -> Result<(), sqlx::Error> 
 /// migration is idempotent; the ledger makes partially initialized databases
 /// observable and gives future migrations a stable ordering point.
 pub async fn migrate_local(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_sqlite_migrations(
             name TEXT PRIMARY KEY,
             applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -287,8 +289,7 @@ pub async fn migrate_local(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         mark_applied(pool, "0018_remote_control").await?;
     }
     if !applied(pool, "0019_remote_rtc_created_at").await? {
-        use sqlx::Row;
-        let rows = sqlx::query("PRAGMA table_info(cloud_remote_rtc_negotiations)")
+        let rows = crate::sqlite_driver::query("PRAGMA table_info(cloud_remote_rtc_negotiations)")
             .fetch_all(pool)
             .await?;
         let columns: Vec<String> = rows
@@ -296,7 +297,7 @@ pub async fn migrate_local(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .map(|row| row.get::<String, _>("name"))
             .collect();
         if !columns.iter().any(|column| column == "created_at") {
-            sqlx::query("ALTER TABLE cloud_remote_rtc_negotiations ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+            crate::sqlite_driver::query("ALTER TABLE cloud_remote_rtc_negotiations ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
                 .execute(pool)
                 .await?;
         }
@@ -309,13 +310,27 @@ pub async fn migrate_local(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Opens and migrates a local SQLite store. `sqlite::memory:` is accepted for
-/// tests; file-backed deployments should use `sqlite:/path/to/cloud.db`.
+/// Opens and migrates the SQLx-shaped SQLite/libSQL store. `sqlite::memory:`
+/// is accepted for tests; file-backed embedded deployments should use
+/// `sqlite:/path/to/cloud.db`, and direct Turso access uses `libsql://`.
 pub async fn connect_local(database_url: &str) -> Result<SqliteLocalStore, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str(database_url)?
+    connect_local_with_auth(database_url, None).await
+}
+
+/// Same as [`connect_local`], with an explicit bearer token for a remote
+/// libSQL/Turso endpoint. Keeping the token in the validated configuration
+/// avoids hidden dependence on process-wide mutable environment state.
+pub async fn connect_local_with_auth(
+    database_url: &str,
+    auth_token: Option<&str>,
+) -> Result<SqliteLocalStore, sqlx::Error> {
+    let mut options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(5));
+    if let Some(token) = auth_token {
+        options = options.auth_token(token);
+    }
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -352,6 +367,64 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a loopback sqld URL in CLOUD_TEST_SQLD_URL"]
+    async fn remote_sqld_runs_migrations_transactions_and_constraint_classification() {
+        let Ok(url) = std::env::var("CLOUD_TEST_SQLD_URL") else {
+            eprintln!("CLOUD_TEST_SQLD_URL is not set; skipping external sqld smoke test");
+            return;
+        };
+        let store = connect_local_with_auth(&url, None).await.unwrap();
+        let migrations: i64 =
+            crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_sqlite_migrations")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(migrations >= 20);
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let parent = format!("cloud_sqld_parent_{suffix}");
+        let child = format!("cloud_sqld_child_{suffix}");
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
+            "CREATE TABLE {parent}(id TEXT PRIMARY KEY)"
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
+            "CREATE TABLE {child}(id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES {parent}(id))"
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let error = crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
+            "INSERT INTO {child}(id,parent_id) VALUES('child','missing')"
+        )))
+        .execute(&mut *tx)
+        .await
+        .expect_err("sqld must enforce foreign keys inside remote transactions");
+        assert!(
+            error
+                .as_database_error()
+                .is_some_and(|error| error.is_foreign_key_violation()),
+            "{error:?}"
+        );
+        tx.rollback().await.unwrap();
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
+            "DROP TABLE {child}"
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
+            "DROP TABLE {parent}"
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn sqlite_publication_pipeline_repositories_enforce_the_release_state_machine() {
         use crate::{
             ModerationRepository, PublicationOutcome, ReleaseRepository, ReleaseSubmissionInput,
@@ -365,20 +438,20 @@ mod tests {
         let owner = "owner-user";
         let moderator = "moderator-user";
         let now = "2026-01-01T00:00:00.000000Z";
-        sqlx::query("INSERT INTO cloud_publishers(id,namespace,status,created_at) VALUES(?,?, 'approved', ?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_publishers(id,namespace,status,created_at) VALUES(?,?, 'approved', ?)")
             .bind(publisher.to_string())
             .bind("example")
             .bind(now)
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,'owner')")
+        crate::sqlite_driver::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,'owner')")
             .bind(publisher.to_string())
             .bind(owner)
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'approved',?,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'approved',?,?)")
             .bind(key.to_string())
             .bind(publisher.to_string())
             .bind("ed25519:test")
@@ -389,11 +462,13 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'moderator')")
-            .bind(moderator)
-            .execute(pool)
-            .await
-            .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'moderator')",
+        )
+        .bind(moderator)
+        .execute(pool)
+        .await
+        .unwrap();
 
         let uploads = store.uploads();
         let reservation = uploads

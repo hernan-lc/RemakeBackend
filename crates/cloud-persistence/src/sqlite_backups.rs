@@ -4,11 +4,11 @@
 //! SQLite read transaction is already a stable snapshot, and restores use
 //! `BEGIN IMMEDIATE` so replacement, upserts and cursor fencing commit or roll
 //! back as one local write.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use cloud_contracts::WorkspaceRecord;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::backups::{
@@ -35,7 +35,7 @@ fn parse_uuid(value: &str) -> Uuid {
     Uuid::parse_str(value).unwrap_or_default()
 }
 
-fn record(row: &sqlx::sqlite::SqliteRow) -> WorkspaceRecord {
+fn record(row: &crate::sqlite_driver::SqliteRow) -> WorkspaceRecord {
     WorkspaceRecord {
         collection: row.get("collection"),
         key: row.get("key"),
@@ -45,7 +45,7 @@ fn record(row: &sqlx::sqlite::SqliteRow) -> WorkspaceRecord {
     }
 }
 
-fn metadata(row: &sqlx::sqlite::SqliteRow) -> StoredBackupMetadata {
+fn metadata(row: &crate::sqlite_driver::SqliteRow) -> StoredBackupMetadata {
     let id: String = row.get("id");
     let created_at: String = row.get("created_at");
     StoredBackupMetadata {
@@ -61,7 +61,7 @@ fn metadata(row: &sqlx::sqlite::SqliteRow) -> StoredBackupMetadata {
 }
 
 pub async fn migrate_backups(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_backups(
             id TEXT PRIMARY KEY,
             owner_user_id TEXT NOT NULL,
@@ -77,7 +77,7 @@ pub async fn migrate_backups(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE INDEX IF NOT EXISTS cloud_backups_owner_idx ON cloud_backups(owner_user_id, created_at DESC, id DESC)",
     )
     .execute(pool)
@@ -104,7 +104,7 @@ impl BackupRepository for SqliteBackupRepository {
         max_records: i64,
     ) -> Result<BackupManifestParts, BackupStoreError> {
         let mut tx = db(self.pool.begin().await)?;
-        let legacy_rows = db(sqlx::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=? ORDER BY collection,key LIMIT ?")
+        let legacy_rows = db(crate::sqlite_driver::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=? ORDER BY collection,key LIMIT ?")
             .bind(owner)
             .bind(max_records + 1)
             .fetch_all(&mut *tx)
@@ -114,7 +114,7 @@ impl BackupRepository for SqliteBackupRepository {
         }
         let legacy_records = legacy_rows.iter().map(record).collect();
 
-        let media_rows_raw = db(sqlx::query("SELECT d.id,d.kind,d.slug,d.revision,d.published_revision,d.fork_of_document,d.fork_of_revision,v.revision AS v_revision,v.title,v.document,v.sha256,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind IN ('overlay','package') ORDER BY d.id,v.revision LIMIT ?")
+        let media_rows_raw = db(crate::sqlite_driver::query("SELECT d.id,d.kind,d.slug,d.revision,d.published_revision,d.fork_of_document,d.fork_of_revision,v.revision AS v_revision,v.title,v.document,v.sha256,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind IN ('overlay','package') ORDER BY d.id,v.revision LIMIT ?")
             .bind(owner)
             .bind(max_records + 1)
             .fetch_all(&mut *tx)
@@ -146,7 +146,7 @@ impl BackupRepository for SqliteBackupRepository {
             })
             .collect();
 
-        let asset_rows = db(sqlx::query("SELECT id,sha256,mime,width,height,size,label,created_at,content FROM cloud_assets WHERE owner_user_id=? ORDER BY created_at,id LIMIT ?")
+        let asset_rows = db(crate::sqlite_driver::query("SELECT id,sha256,mime,width,height,size,label,created_at,content FROM cloud_assets WHERE owner_user_id=? ORDER BY created_at,id LIMIT ?")
             .bind(owner)
             .bind(max_records + 1)
             .fetch_all(&mut *tx)
@@ -187,26 +187,26 @@ impl BackupRepository for SqliteBackupRepository {
         input: BackupRestoreInput,
     ) -> Result<(), BackupStoreError> {
         let mut tx = db(self.pool.begin_with("BEGIN IMMEDIATE").await)?;
-        db(sqlx::query("INSERT INTO cloud_workspace_cursors(user_id,cursor) VALUES(?,0) ON CONFLICT DO NOTHING")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_workspace_cursors(user_id,cursor) VALUES(?,0) ON CONFLICT DO NOTHING")
             .bind(owner)
             .execute(&mut *tx)
             .await)?;
         if replace {
             db(
-                sqlx::query("DELETE FROM cloud_workspace_records WHERE user_id=?")
+                crate::sqlite_driver::query("DELETE FROM cloud_workspace_records WHERE user_id=?")
                     .bind(owner)
                     .execute(&mut *tx)
                     .await,
             )?;
             db(
-                sqlx::query("DELETE FROM cloud_sync_records WHERE user_id=?")
+                crate::sqlite_driver::query("DELETE FROM cloud_sync_records WHERE user_id=?")
                     .bind(owner)
                     .execute(&mut *tx)
                     .await,
             )?;
         }
         for record in &input.workspace_records {
-            db(sqlx::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
                 .bind(owner)
                 .bind(&record.collection)
                 .bind(&record.key)
@@ -217,7 +217,7 @@ impl BackupRepository for SqliteBackupRepository {
                 .await)?;
         }
         for record in &input.legacy_records {
-            db(sqlx::query("INSERT INTO cloud_sync_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_sync_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
                 .bind(owner)
                 .bind(&record.collection)
                 .bind(&record.key)
@@ -227,16 +227,16 @@ impl BackupRepository for SqliteBackupRepository {
                 .execute(&mut *tx)
                 .await)?;
         }
-        db(
-            sqlx::query("UPDATE cloud_workspace_cursors SET cursor=max(cursor,?) WHERE user_id=?")
-                .bind(input.workspace_cursor)
-                .bind(owner)
-                .execute(&mut *tx)
-                .await,
-        )?;
+        db(crate::sqlite_driver::query(
+            "UPDATE cloud_workspace_cursors SET cursor=max(cursor,?) WHERE user_id=?",
+        )
+        .bind(input.workspace_cursor)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await)?;
 
         for document in &input.library_documents {
-            db(sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
                 .bind(document.id.to_string())
                 .bind(owner)
                 .bind(&document.kind)
@@ -246,7 +246,7 @@ impl BackupRepository for SqliteBackupRepository {
                 .execute(&mut *tx)
                 .await)?;
             for version in &document.versions {
-                db(sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(document_id,revision) DO NOTHING")
+                db(crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(document_id,revision) DO NOTHING")
                     .bind(document.id.to_string())
                     .bind(version.revision)
                     .bind(&version.title)
@@ -259,7 +259,7 @@ impl BackupRepository for SqliteBackupRepository {
             }
         }
         for document in &input.media_documents {
-            db(sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
                 .bind(document.id.to_string())
                 .bind(owner)
                 .bind(&document.kind)
@@ -268,7 +268,7 @@ impl BackupRepository for SqliteBackupRepository {
                 .bind(time_text(Utc::now()))
                 .execute(&mut *tx)
                 .await)?;
-            db(sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,?,?,?,?,'draft',?) ON CONFLICT(document_id,revision) DO NOTHING")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,?,?,?,?,'draft',?) ON CONFLICT(document_id,revision) DO NOTHING")
                 .bind(document.id.to_string())
                 .bind(document.version.revision)
                 .bind(&document.version.title)
@@ -279,7 +279,7 @@ impl BackupRepository for SqliteBackupRepository {
                 .await)?;
         }
         for asset in &input.assets {
-            db(sqlx::query("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,label,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,label,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
                 .bind(asset.id.to_string())
                 .bind(owner)
                 .bind(&asset.sha256)
@@ -297,7 +297,7 @@ impl BackupRepository for SqliteBackupRepository {
     }
 
     async fn list(&self, owner: &str) -> Result<Vec<StoredBackupMetadata>, BackupStoreError> {
-        let rows = db(sqlx::query("SELECT id,name,created_at,size_bytes,workspace_records,library_documents,media_documents,assets FROM cloud_backups WHERE owner_user_id=? ORDER BY created_at DESC,id DESC LIMIT 100")
+        let rows = db(crate::sqlite_driver::query("SELECT id,name,created_at,size_bytes,workspace_records,library_documents,media_documents,assets FROM cloud_backups WHERE owner_user_id=? ORDER BY created_at DESC,id DESC LIMIT 100")
             .bind(owner)
             .fetch_all(&self.pool)
             .await)?;
@@ -305,13 +305,13 @@ impl BackupRepository for SqliteBackupRepository {
     }
 
     async fn usage(&self, owner: &str) -> Result<BackupUsage, BackupStoreError> {
-        let count: i64 = db(sqlx::query_scalar(
+        let count: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT count(*) FROM cloud_backups WHERE owner_user_id=?",
         )
         .bind(owner)
         .fetch_one(&self.pool)
         .await)?;
-        let total_bytes: i64 = db(sqlx::query_scalar(
+        let total_bytes: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT COALESCE(sum(size_bytes),0) FROM cloud_backups WHERE owner_user_id=?",
         )
         .bind(owner)
@@ -329,7 +329,7 @@ impl BackupRepository for SqliteBackupRepository {
         size_bytes: i64,
         counts: BackupSectionCounts,
     ) -> Result<StoredBackupMetadata, BackupStoreError> {
-        db(sqlx::query("INSERT INTO cloud_backups(id,owner_user_id,name,manifest,size_bytes,workspace_records,library_documents,media_documents,assets,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_backups(id,owner_user_id,name,manifest,size_bytes,workspace_records,library_documents,media_documents,assets,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
             .bind(id.to_string())
             .bind(owner)
             .bind(name)
@@ -342,7 +342,7 @@ impl BackupRepository for SqliteBackupRepository {
             .bind(time_text(Utc::now()))
             .execute(&self.pool)
             .await)?;
-        let row = db(sqlx::query("SELECT id,name,created_at,size_bytes,workspace_records,library_documents,media_documents,assets FROM cloud_backups WHERE id=? AND owner_user_id=?")
+        let row = db(crate::sqlite_driver::query("SELECT id,name,created_at,size_bytes,workspace_records,library_documents,media_documents,assets FROM cloud_backups WHERE id=? AND owner_user_id=?")
             .bind(id.to_string())
             .bind(owner)
             .fetch_one(&self.pool)
@@ -351,7 +351,7 @@ impl BackupRepository for SqliteBackupRepository {
     }
 
     async fn manifest(&self, owner: &str, id: Uuid) -> Result<Value, BackupStoreError> {
-        let row = db(sqlx::query(
+        let row = db(crate::sqlite_driver::query(
             "SELECT manifest FROM cloud_backups WHERE id=? AND owner_user_id=?",
         )
         .bind(id.to_string())
@@ -363,13 +363,13 @@ impl BackupRepository for SqliteBackupRepository {
     }
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), BackupStoreError> {
-        let result = db(
-            sqlx::query("DELETE FROM cloud_backups WHERE id=? AND owner_user_id=?")
-                .bind(id.to_string())
-                .bind(owner)
-                .execute(&self.pool)
-                .await,
-        )?;
+        let result = db(crate::sqlite_driver::query(
+            "DELETE FROM cloud_backups WHERE id=? AND owner_user_id=?",
+        )
+        .bind(id.to_string())
+        .bind(owner)
+        .execute(&self.pool)
+        .await)?;
         if result.rows_affected() == 0 {
             return Err(BackupStoreError::NotFound);
         }
@@ -380,12 +380,12 @@ impl BackupRepository for SqliteBackupRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{
         migrate_assets, migrate_legacy_sync, migrate_library_documents, migrate_workspace,
         RestoreAsset, RestoreLibraryDocument, RestoreLibraryVersion, RestoreMediaDocument,
     };
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -482,11 +482,12 @@ mod tests {
         assert_eq!(parts.media_rows.len(), 1);
         assert_eq!(parts.assets.len(), 1);
         assert_eq!(parts.media_rows[0].version.status, "draft");
-        let cursor: i64 =
-            sqlx::query_scalar("SELECT cursor FROM cloud_workspace_cursors WHERE user_id='owner'")
-                .fetch_one(&repo.pool)
-                .await
-                .unwrap();
+        let cursor: i64 = crate::sqlite_driver::query_scalar(
+            "SELECT cursor FROM cloud_workspace_cursors WHERE user_id='owner'",
+        )
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
         assert_eq!(cursor, 7);
     }
 

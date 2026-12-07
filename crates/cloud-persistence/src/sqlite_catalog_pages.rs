@@ -1,6 +1,6 @@
 //! SQLite implementation of bounded catalog traversal.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
-use sqlx::{Row, SqlitePool};
 
 use crate::catalog_pages::{
     CatalogPageRepository, CatalogPageStoreError, CatalogSummaryReleaseRow, CatalogSummaryRows,
@@ -12,16 +12,16 @@ fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, CatalogPageStoreError> {
 }
 
 async fn resolve_generation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     requested: Option<i64>,
 ) -> Result<Option<i64>, CatalogPageStoreError> {
     let result = if let Some(id) = requested {
-        db(sqlx::query_scalar("SELECT generation FROM cloud_registry_generations WHERE generation=? AND status IN ('active','superseded','rolled_back')")
+        db(crate::sqlite_driver::query_scalar("SELECT generation FROM cloud_registry_generations WHERE generation=? AND status IN ('active','superseded','rolled_back')")
             .bind(id)
             .fetch_optional(&mut **tx)
             .await)?
     } else {
-        db(sqlx::query_scalar(
+        db(crate::sqlite_driver::query_scalar(
             "SELECT generation FROM cloud_registry_generations WHERE status='active'",
         )
         .fetch_optional(&mut **tx)
@@ -75,7 +75,8 @@ impl CatalogPageRepository for SqliteCatalogPageRepository {
         }
         sql.push_str(" ORDER BY plugin_id LIMIT ?");
         let mut statement =
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(generation);
+            crate::sqlite_driver::query_scalar::<String>(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(generation);
         if let Some(after) = after {
             statement = statement.bind(after);
         }
@@ -102,7 +103,9 @@ impl CatalogPageRepository for SqliteCatalogPageRepository {
                 sql.push_str(" AND (g.target=? OR g.target='any')");
             }
             sql.push_str(" LIMIT 10001");
-            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(generation);
+            let mut statement =
+                crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                    .bind(generation);
             for id in &page_ids {
                 statement = statement.bind(id);
             }
@@ -146,9 +149,11 @@ impl CatalogPageRepository for SqliteCatalogPageRepository {
             exists_sql.push_str(" AND (target=? OR target='any')");
         }
         exists_sql.push(')');
-        let mut exists_statement = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(exists_sql))
-            .bind(generation)
-            .bind(plugin_id);
+        let mut exists_statement = crate::sqlite_driver::query_scalar::<i64>(
+            crate::sqlite_driver::AssertSqlSafe(exists_sql),
+        )
+        .bind(generation)
+        .bind(plugin_id);
         if let Some(target) = target.clone() {
             exists_statement = exists_statement.bind(target);
         }
@@ -164,7 +169,7 @@ impl CatalogPageRepository for SqliteCatalogPageRepository {
             sql.push_str(" AND (g.version,g.target)>(?,?)");
         }
         sql.push_str(" ORDER BY g.version,g.target LIMIT ?");
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let mut statement = crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
             .bind(generation)
             .bind(plugin_id);
         if let Some(target) = target {
@@ -209,7 +214,7 @@ impl CatalogPageRepository for SqliteCatalogPageRepository {
 mod tests {
     use super::*;
     use crate::migrate_package_support;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use uuid::Uuid;
 
     async fn fixture() -> SqlitePool {
@@ -222,21 +227,21 @@ mod tests {
         let publisher = Uuid::new_v4().to_string();
         let key = Uuid::new_v4().to_string();
         let release = Uuid::new_v4().to_string();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_registry_generations(id,generation,status) VALUES(?,1,'active')",
         )
         .bind(Uuid::new_v4().to_string())
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publishers(id,namespace,status) VALUES(?,'example','approved')",
         )
         .bind(&publisher)
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publisher_keys(id,publisher_id,status) VALUES(?,?,'approved')",
         )
         .bind(&key)
@@ -244,7 +249,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_plugin_releases(id,publisher_id,publisher_key_id) VALUES(?,?,?)",
         )
         .bind(&release)
@@ -253,7 +258,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size) VALUES(1,'example.plugin','1.0.0','any',?,?,10)")
+        crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size) VALUES(1,'example.plugin','1.0.0','any',?,?,10)")
             .bind(&release)
             .bind("a".repeat(64))
             .execute(&pool)

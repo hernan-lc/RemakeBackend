@@ -4,9 +4,9 @@
 //! idempotent insertion, reference checks, renames, and deletes remain atomic
 //! without PostgreSQL advisory locks. UUIDs and timestamps use canonical text
 //! forms so ordering matches the PostgreSQL keyset contract.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::assets::{
@@ -27,7 +27,7 @@ fn parse_time(value: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-fn record(row: &sqlx::sqlite::SqliteRow) -> AssetRecord {
+fn record(row: &crate::sqlite_driver::SqliteRow) -> AssetRecord {
     let id: String = row.get("id");
     let created_at: String = row.get("created_at");
     AssetRecord {
@@ -53,7 +53,7 @@ fn normalized_uuid_text(value: &serde_json::Value) -> Option<String> {
 }
 
 pub async fn migrate_assets(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_assets (
             id TEXT PRIMARY KEY,
             owner_user_id TEXT NOT NULL,
@@ -70,7 +70,7 @@ pub async fn migrate_assets(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE INDEX IF NOT EXISTS cloud_assets_owner_recent_idx ON cloud_assets(owner_user_id, created_at DESC, id DESC)",
     )
     .execute(pool)
@@ -79,11 +79,11 @@ pub async fn migrate_assets(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 async fn asset_referenced_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     owner: &str,
     asset: Uuid,
 ) -> Result<bool, AssetStoreError> {
-    let rows = db(sqlx::query(
+    let rows = db(crate::sqlite_driver::query(
         "SELECT v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind='overlay'",
     )
     .bind(owner)
@@ -122,7 +122,7 @@ impl SqliteAssetRepository {
 
     async fn begin_immediate(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, AssetStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, AssetStoreError> {
         db(self.pool.begin_with("BEGIN IMMEDIATE").await)
     }
 }
@@ -142,7 +142,7 @@ impl AssetRepository for SqliteAssetRepository {
         max_asset_bytes: i64,
     ) -> Result<AssetUploadOutcome, AssetStoreError> {
         let mut tx = self.begin_immediate().await?;
-        if let Some(existing) = db(sqlx::query("SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE owner_user_id=? AND sha256=?")
+        if let Some(existing) = db(crate::sqlite_driver::query("SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE owner_user_id=? AND sha256=?")
             .bind(owner)
             .bind(sha256)
             .fetch_optional(&mut *tx)
@@ -150,7 +150,7 @@ impl AssetRepository for SqliteAssetRepository {
             db(tx.commit().await)?;
             return Ok(AssetUploadOutcome::Existing(record(&existing)));
         }
-        let totals = db(sqlx::query("SELECT count(*) AS n, COALESCE(sum(size),0) AS bytes FROM cloud_assets WHERE owner_user_id=?")
+        let totals = db(crate::sqlite_driver::query("SELECT count(*) AS n, COALESCE(sum(size),0) AS bytes FROM cloud_assets WHERE owner_user_id=?")
             .bind(owner)
             .fetch_one(&mut *tx)
             .await)?;
@@ -161,7 +161,7 @@ impl AssetRepository for SqliteAssetRepository {
         }
         let id = Uuid::new_v4();
         let created_at = time_text(Utc::now());
-        db(sqlx::query("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,label,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,label,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
             .bind(id.to_string())
             .bind(owner)
             .bind(sha256)
@@ -174,7 +174,7 @@ impl AssetRepository for SqliteAssetRepository {
             .bind(&created_at)
             .execute(&mut *tx)
             .await)?;
-        let created = db(sqlx::query(
+        let created = db(crate::sqlite_driver::query(
             "SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE id=?",
         )
         .bind(id.to_string())
@@ -192,7 +192,7 @@ impl AssetRepository for SqliteAssetRepository {
         limit: i64,
     ) -> Result<Vec<AssetRecord>, AssetStoreError> {
         let rows = if let (Some(after_at), Some(after_id)) = (after_at, after_id) {
-            db(sqlx::query("SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE owner_user_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC, id DESC LIMIT ?")
+            db(crate::sqlite_driver::query("SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE owner_user_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC, id DESC LIMIT ?")
                 .bind(owner)
                 .bind(time_text(after_at))
                 .bind(time_text(after_at))
@@ -201,7 +201,7 @@ impl AssetRepository for SqliteAssetRepository {
                 .fetch_all(&self.pool)
                 .await)?
         } else {
-            db(sqlx::query("SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE owner_user_id=? ORDER BY created_at DESC, id DESC LIMIT ?")
+            db(crate::sqlite_driver::query("SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE owner_user_id=? ORDER BY created_at DESC, id DESC LIMIT ?")
                 .bind(owner)
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -211,7 +211,7 @@ impl AssetRepository for SqliteAssetRepository {
     }
 
     async fn read(&self, owner: &str, id: Uuid) -> Result<AssetContentRecord, AssetStoreError> {
-        let row = db(sqlx::query(
+        let row = db(crate::sqlite_driver::query(
             "SELECT mime,content FROM cloud_assets WHERE id=? AND owner_user_id=?",
         )
         .bind(id.to_string())
@@ -231,7 +231,7 @@ impl AssetRepository for SqliteAssetRepository {
         id: Uuid,
         label: Option<String>,
     ) -> Result<AssetRecord, AssetStoreError> {
-        let changed = db(sqlx::query(
+        let changed = db(crate::sqlite_driver::query(
             "UPDATE cloud_assets SET label=? WHERE id=? AND owner_user_id=?",
         )
         .bind(&label)
@@ -242,7 +242,7 @@ impl AssetRepository for SqliteAssetRepository {
         if changed.rows_affected() != 1 {
             return Err(AssetStoreError::NotFound);
         }
-        let row = db(sqlx::query(
+        let row = db(crate::sqlite_driver::query(
             "SELECT id,sha256,mime,width,height,size,label,created_at FROM cloud_assets WHERE id=?",
         )
         .bind(id.to_string())
@@ -253,7 +253,7 @@ impl AssetRepository for SqliteAssetRepository {
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), AssetStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let exists: Option<String> = db(sqlx::query_scalar(
+        let exists: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT id FROM cloud_assets WHERE id=? AND owner_user_id=?",
         )
         .bind(id.to_string())
@@ -266,10 +266,12 @@ impl AssetRepository for SqliteAssetRepository {
         if asset_referenced_tx(&mut tx, owner, id).await? {
             return Err(AssetStoreError::Conflict);
         }
-        db(sqlx::query("DELETE FROM cloud_assets WHERE id=?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await)?;
+        db(
+            crate::sqlite_driver::query("DELETE FROM cloud_assets WHERE id=?")
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await,
+        )?;
         db(tx.commit().await)
     }
 }
@@ -277,7 +279,7 @@ impl AssetRepository for SqliteAssetRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     async fn repository() -> SqliteAssetRepository {
         let pool = SqlitePoolOptions::new()
@@ -286,9 +288,9 @@ mod tests {
             .await
             .unwrap();
         migrate_assets(&pool).await.unwrap();
-        sqlx::query("CREATE TABLE cloud_library_documents(id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, kind TEXT NOT NULL)")
+        crate::sqlite_driver::query("CREATE TABLE cloud_library_documents(id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, kind TEXT NOT NULL)")
             .execute(&pool).await.unwrap();
-        sqlx::query("CREATE TABLE cloud_library_versions(document_id TEXT NOT NULL, revision INTEGER NOT NULL, document TEXT NOT NULL)")
+        crate::sqlite_driver::query("CREATE TABLE cloud_library_versions(document_id TEXT NOT NULL, revision INTEGER NOT NULL, document TEXT NOT NULL)")
             .execute(&pool).await.unwrap();
         SqliteAssetRepository::new(pool)
     }
@@ -335,9 +337,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renamed.label.as_deref(), Some("renamed"));
-        sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind) VALUES('doc','owner','overlay')")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind) VALUES('doc','owner','overlay')")
             .execute(&repo.pool).await.unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_library_versions(document_id,revision,document) VALUES('doc',1,?)",
         )
         .bind(serde_json::json!({"elements":[{"assetId":asset.id.to_string()}]}))

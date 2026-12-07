@@ -3,10 +3,10 @@
 //! `BEGIN IMMEDIATE` serializes cursor allocation with validation, mutation,
 //! feed insertion, and retention. That preserves the v1 atomicity contract in
 //! a local SQLite deployment without PostgreSQL row-lock syntax.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use cloud_contracts::WorkspaceRecord as Record;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 
 use crate::legacy_sync::{
     allowed_collection, automation_library_downgrade, complete_feed_page, valid_collection_key,
@@ -19,7 +19,7 @@ fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, LegacySyncStoreError> {
     result.map_err(LegacySyncStoreError::Database)
 }
 
-fn row_record(row: &sqlx::sqlite::SqliteRow) -> Record {
+fn row_record(row: &crate::sqlite_driver::SqliteRow) -> Record {
     Record {
         collection: row.get("collection"),
         key: row.get("key"),
@@ -56,7 +56,7 @@ pub async fn migrate_legacy_sync(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             CHECK ((deleted AND value IS NULL) OR (NOT deleted AND value IS NOT NULL))
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
@@ -73,7 +73,7 @@ impl SqliteLegacySyncRepository {
 
     async fn begin_immediate(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, LegacySyncStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, LegacySyncStoreError> {
         db(self.pool.begin_with("BEGIN IMMEDIATE").await)
     }
 }
@@ -85,13 +85,13 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
         user: &str,
     ) -> Result<LegacySyncSnapshot, LegacySyncStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let cursor: i64 = db(sqlx::query_scalar(
+        let cursor: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT COALESCE((SELECT cursor FROM cloud_sync_cursors WHERE user_id=?), 0)",
         )
         .bind(user)
         .fetch_one(&mut *tx)
         .await)?;
-        let rows = db(sqlx::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=? ORDER BY collection,key LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=? ORDER BY collection,key LIMIT ?")
             .bind(user)
             .bind(MAX_RECORDS + 1)
             .fetch_all(&mut *tx)
@@ -114,7 +114,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
         after: Option<String>,
         limit: i64,
     ) -> Result<Vec<LegacyObservedRecord>, LegacySyncStoreError> {
-        let rows = db(sqlx::query("SELECT r.collection, r.key, r.revision, r.deleted, r.value, COALESCE(c.cursor,0) AS observed_cursor FROM cloud_sync_records r LEFT JOIN cloud_sync_cursors c ON c.user_id=r.user_id WHERE r.user_id=? AND r.collection=? AND r.key>? ORDER BY r.key LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT r.collection, r.key, r.revision, r.deleted, r.value, COALESCE(c.cursor,0) AS observed_cursor FROM cloud_sync_records r LEFT JOIN cloud_sync_cursors c ON c.user_id=r.user_id WHERE r.user_id=? AND r.collection=? AND r.key>? ORDER BY r.key LIMIT ?")
             .bind(user)
             .bind(collection)
             .bind(after.unwrap_or_default())
@@ -137,7 +137,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
     }
 
     async fn head(&self, user: &str) -> Result<i64, LegacySyncStoreError> {
-        db(sqlx::query_scalar(
+        db(crate::sqlite_driver::query_scalar(
             "SELECT COALESCE((SELECT cursor FROM cloud_sync_cursors WHERE user_id=?), 0)",
         )
         .bind(user)
@@ -152,7 +152,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
         limit: i64,
     ) -> Result<LegacySyncChangesPage, LegacySyncStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let current: Option<i64> = db(sqlx::query_scalar(
+        let current: Option<i64> = db(crate::sqlite_driver::query_scalar(
             "SELECT cursor FROM cloud_sync_cursors WHERE user_id=?",
         )
         .bind(user)
@@ -174,7 +174,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
         if cursor < current.saturating_sub(MAX_CHANGES) {
             return Err(LegacySyncStoreError::Gone);
         }
-        let rows = db(sqlx::query("SELECT collection, key, cursor AS revision, deleted, value FROM cloud_sync_changes WHERE user_id=? AND cursor>? ORDER BY cursor LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT collection, key, cursor AS revision, deleted, value FROM cloud_sync_changes WHERE user_id=? AND cursor>? ORDER BY cursor LIMIT ?")
             .bind(user)
             .bind(cursor)
             .bind(limit + 1)
@@ -215,19 +215,19 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
             return Err(LegacySyncStoreError::BadRequest);
         }
         let mut tx = self.begin_immediate().await?;
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "INSERT INTO cloud_sync_cursors (user_id) VALUES (?) ON CONFLICT DO NOTHING",
         )
         .bind(user)
         .execute(&mut *tx)
         .await)?;
-        let current_cursor: i64 = db(sqlx::query_scalar(
+        let current_cursor: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT cursor FROM cloud_sync_cursors WHERE user_id=?",
         )
         .bind(user)
         .fetch_one(&mut *tx)
         .await)?;
-        let existing = db(sqlx::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=? AND collection=? AND key=?")
+        let existing = db(crate::sqlite_driver::query("SELECT collection,key,revision,deleted,value FROM cloud_sync_records WHERE user_id=? AND collection=? AND key=?")
             .bind(user)
             .bind(&collection)
             .bind(&key)
@@ -252,7 +252,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
             return Err(LegacySyncStoreError::Conflict);
         }
         if existing.is_none() {
-            let count: i64 = db(sqlx::query_scalar(
+            let count: i64 = db(crate::sqlite_driver::query_scalar(
                 "SELECT count(*) FROM cloud_sync_records WHERE user_id=?",
             )
             .bind(user)
@@ -262,14 +262,14 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
                 return Err(LegacySyncStoreError::InsufficientStorage);
             }
         }
-        let revision: i64 = db(sqlx::query_scalar(
+        let revision: i64 = db(crate::sqlite_driver::query_scalar(
             "UPDATE cloud_sync_cursors SET cursor=cursor+1 WHERE user_id=? RETURNING cursor",
         )
         .bind(user)
         .fetch_one(&mut *tx)
         .await)?;
         let deleted = value.is_none();
-        db(sqlx::query("INSERT INTO cloud_sync_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_sync_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
             .bind(user)
             .bind(&collection)
             .bind(&key)
@@ -278,7 +278,7 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
             .bind(deleted)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("INSERT INTO cloud_sync_changes(user_id,cursor,collection,key,value,deleted) VALUES(?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_sync_changes(user_id,cursor,collection,key,value,deleted) VALUES(?,?,?,?,?,?)")
             .bind(user)
             .bind(revision)
             .bind(&collection)
@@ -287,13 +287,13 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
             .bind(deleted)
             .execute(&mut *tx)
             .await)?;
-        db(
-            sqlx::query("DELETE FROM cloud_sync_changes WHERE user_id=? AND cursor<=?")
-                .bind(user)
-                .bind(revision.saturating_sub(MAX_CHANGES))
-                .execute(&mut *tx)
-                .await,
-        )?;
+        db(crate::sqlite_driver::query(
+            "DELETE FROM cloud_sync_changes WHERE user_id=? AND cursor<=?",
+        )
+        .bind(user)
+        .bind(revision.saturating_sub(MAX_CHANGES))
+        .execute(&mut *tx)
+        .await)?;
         db(tx.commit().await)?;
         let record = Record {
             collection,
@@ -313,8 +313,8 @@ impl LegacySyncRepository for SqliteLegacySyncRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn repository() -> SqliteLegacySyncRepository {
         let pool = SqlitePoolOptions::new()

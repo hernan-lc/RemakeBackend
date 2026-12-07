@@ -215,11 +215,20 @@ placing the same SQLite file on shared storage.
 
 ## Turso operational posture
 
-Turso support is currently an experimental driver spike behind repositories.
-Do not use Turso Cloud sync as a disaster-recovery mechanism yet. Any future
-deployment must first document and test schema-version compatibility,
-`push`/`pull` conflict behavior, token custody, replica bootstrap, offline
-write ordering and restore-from-remote procedures.
+Runtime persistence can use a direct remote Turso/libSQL primary through the
+SQLx-shaped libSQL compatibility driver. This is not the older experimental
+`turso` crate spike and it is not embedded-replica sync: statements execute on
+the remote primary. Keep one migrator and one API replica until multi-replica
+worker and relay behavior has been explicitly tested.
+
+Store the database token only in `TURSO_AUTH_TOKEN`; never embed it in the URL.
+File-oriented `backup-local`/`restore-local` intentionally fail for remote
+libSQL databases. Use Turso-native backup/export or point-in-time recovery for
+database bytes, coordinate the object volume separately, and verify restore
+lineage before cutover. Remote sqld smoke coverage validates migrations,
+immediate transactions and constraint classification, but each real Turso
+deployment still needs its own migration, readiness, write/read and auth smoke
+test after credentials are installed.
 
 ## Minimum verification evidence for a recovery drill
 

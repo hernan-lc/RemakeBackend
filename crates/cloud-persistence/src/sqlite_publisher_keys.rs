@@ -1,7 +1,7 @@
 //! SQLite implementation of publisher signing-key enrollment and review.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::publisher_keys::{
@@ -31,7 +31,7 @@ fn time_text(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-type Tx<'a> = sqlx::Transaction<'a, sqlx::Sqlite>;
+type Tx<'a> = crate::sqlite_driver::Transaction<'a>;
 
 async fn publisher(
     tx: &mut Tx<'_>,
@@ -40,13 +40,13 @@ async fn publisher(
     manage: bool,
     require_approved: bool,
 ) -> Result<(), PublisherKeyStoreError> {
-    let status: Option<String> = db(sqlx::query_scalar(
+    let status: Option<String> = db(crate::sqlite_driver::query_scalar(
         "SELECT status FROM cloud_publishers WHERE id=?",
     )
     .bind(id.to_string())
     .fetch_optional(&mut **tx)
     .await)?;
-    let role: Option<String> = db(sqlx::query_scalar(
+    let role: Option<String> = db(crate::sqlite_driver::query_scalar(
         "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
     )
     .bind(id.to_string())
@@ -66,7 +66,7 @@ async fn publisher(
 }
 
 async fn admin(tx: &mut Tx<'_>, id: Uuid, actor: &str) -> Result<(), PublisherKeyStoreError> {
-    let role: Option<String> = db(sqlx::query_scalar(
+    let role: Option<String> = db(crate::sqlite_driver::query_scalar(
         "SELECT role FROM cloud_account_roles WHERE user_id=? AND role='admin'",
     )
     .bind(actor)
@@ -75,7 +75,7 @@ async fn admin(tx: &mut Tx<'_>, id: Uuid, actor: &str) -> Result<(), PublisherKe
     if role.is_none() {
         return Err(PublisherKeyStoreError::Forbidden);
     }
-    let status: Option<String> = db(sqlx::query_scalar(
+    let status: Option<String> = db(crate::sqlite_driver::query_scalar(
         "SELECT status FROM cloud_publishers WHERE id=?",
     )
     .bind(id.to_string())
@@ -84,7 +84,7 @@ async fn admin(tx: &mut Tx<'_>, id: Uuid, actor: &str) -> Result<(), PublisherKe
     if status.is_none() {
         return Err(PublisherKeyStoreError::NotFound);
     }
-    let member: bool = db(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?)")
+    let member: bool = db(crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?)")
         .bind(id.to_string())
         .bind(actor)
         .fetch_one(&mut **tx)
@@ -102,7 +102,7 @@ async fn audit(
     key: Uuid,
     action: &str,
 ) -> Result<(), PublisherKeyStoreError> {
-    db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,subject_id,action,created_at) VALUES(?,?,?,?,?,?)")
+    db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,subject_id,action,created_at) VALUES(?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor)
         .bind(publisher.to_string())
@@ -114,7 +114,7 @@ async fn audit(
     Ok(())
 }
 
-fn record(row: &sqlx::sqlite::SqliteRow) -> PublisherKeyRecord {
+fn record(row: &crate::sqlite_driver::SqliteRow) -> PublisherKeyRecord {
     PublisherKeyRecord {
         id: Uuid::parse_str(row.get::<String, _>("id").as_str()).unwrap_or_default(),
         key_id: row.get("key_id"),
@@ -128,7 +128,7 @@ async fn key_list(
     tx: &mut Tx<'_>,
     id: Uuid,
 ) -> Result<Vec<PublisherKeyRecord>, PublisherKeyStoreError> {
-    let rows = db(sqlx::query("SELECT id,key_id,public_key,fingerprint,status FROM cloud_publisher_keys WHERE publisher_id=? ORDER BY created_at,id")
+    let rows = db(crate::sqlite_driver::query("SELECT id,key_id,public_key,fingerprint,status FROM cloud_publisher_keys WHERE publisher_id=? ORDER BY created_at,id")
         .bind(id.to_string())
         .fetch_all(&mut **tx)
         .await)?;
@@ -165,7 +165,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
             .await
             .map_err(step_up)?;
         publisher(&mut tx, publisher_id, actor_user_id, true, true).await?;
-        let count: i64 = db(sqlx::query_scalar("SELECT count(*) FROM cloud_publisher_key_challenges WHERE publisher_id=? AND actor_user_id=? AND consumed_at IS NULL AND expires_at>?")
+        let count: i64 = db(crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_publisher_key_challenges WHERE publisher_id=? AND actor_user_id=? AND consumed_at IS NULL AND expires_at>?")
             .bind(publisher_id.to_string())
             .bind(actor_user_id)
             .bind(time_text(Utc::now()))
@@ -177,7 +177,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
         let challenge_id = Uuid::new_v4();
         let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let now = Utc::now();
-        db(sqlx::query("INSERT INTO cloud_publisher_key_challenges(id,publisher_id,actor_user_id,nonce,expires_at,created_at) VALUES(?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_publisher_key_challenges(id,publisher_id,actor_user_id,nonce,expires_at,created_at) VALUES(?,?,?,?,?,?)")
             .bind(challenge_id.to_string())
             .bind(publisher_id.to_string())
             .bind(actor_user_id)
@@ -204,7 +204,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
     ) -> Result<PublisherKeyRecord, PublisherKeyStoreError> {
         let mut tx = self.begin().await?;
         publisher(&mut tx, publisher_id, actor_user_id, true, true).await?;
-        let row = db(sqlx::query("SELECT nonce FROM cloud_publisher_key_challenges WHERE id=? AND publisher_id=? AND actor_user_id=? AND consumed_at IS NULL AND expires_at>?")
+        let row = db(crate::sqlite_driver::query("SELECT nonce FROM cloud_publisher_key_challenges WHERE id=? AND publisher_id=? AND actor_user_id=? AND consumed_at IS NULL AND expires_at>?")
             .bind(input.challenge_id.to_string())
             .bind(publisher_id.to_string())
             .bind(actor_user_id)
@@ -224,7 +224,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
             .key
             .verify(message.as_bytes(), &input.signature)
             .map_err(|_| PublisherKeyStoreError::BadRequest)?;
-        let count: i64 = db(sqlx::query_scalar(
+        let count: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT count(*) FROM cloud_publisher_keys WHERE publisher_id=? AND status<>'revoked'",
         )
         .bind(publisher_id.to_string())
@@ -242,7 +242,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
         )
         .await
         .map_err(step_up)?;
-        let duplicate: bool = db(sqlx::query_scalar(
+        let duplicate: bool = db(crate::sqlite_driver::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM cloud_publisher_keys WHERE key_id=? OR fingerprint=?)",
         )
         .bind(&input.key_id)
@@ -253,7 +253,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
             return Err(PublisherKeyStoreError::Conflict);
         }
         let key_row = Uuid::new_v4();
-        db(sqlx::query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'pending',?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'pending',?,?)")
             .bind(key_row.to_string())
             .bind(publisher_id.to_string())
             .bind(&input.key_id)
@@ -263,13 +263,13 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
             .bind(time_text(Utc::now()))
             .execute(&mut *tx)
             .await)?;
-        db(
-            sqlx::query("UPDATE cloud_publisher_key_challenges SET consumed_at=? WHERE id=?")
-                .bind(time_text(Utc::now()))
-                .bind(input.challenge_id.to_string())
-                .execute(&mut *tx)
-                .await,
-        )?;
+        db(crate::sqlite_driver::query(
+            "UPDATE cloud_publisher_key_challenges SET consumed_at=? WHERE id=?",
+        )
+        .bind(time_text(Utc::now()))
+        .bind(input.challenge_id.to_string())
+        .execute(&mut *tx)
+        .await)?;
         audit(
             &mut tx,
             actor_user_id,
@@ -329,7 +329,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
         } else {
             publisher(&mut tx, publisher_id, actor_user_id, true, false).await?;
         }
-        let row = db(sqlx::query(
+        let row = db(crate::sqlite_driver::query(
             "SELECT status,requested_by FROM cloud_publisher_keys WHERE id=? AND publisher_id=?",
         )
         .bind(key_id.to_string())
@@ -339,7 +339,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
         .ok_or(PublisherKeyStoreError::NotFound)?;
         let status: String = row.get("status");
         if approve {
-            let publisher_status: String = db(sqlx::query_scalar(
+            let publisher_status: String = db(crate::sqlite_driver::query_scalar(
                 "SELECT status FROM cloud_publishers WHERE id=?",
             )
             .bind(publisher_id.to_string())
@@ -362,7 +362,7 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
         }
         let new_status = if approve { "approved" } else { "revoked" };
         db(
-            sqlx::query("UPDATE cloud_publisher_keys SET status=? WHERE id=?")
+            crate::sqlite_driver::query("UPDATE cloud_publisher_keys SET status=? WHERE id=?")
                 .bind(new_status)
                 .bind(key_id.to_string())
                 .execute(&mut *tx)
@@ -388,10 +388,10 @@ impl PublisherKeyRepository for SqlitePublisherKeyRepository {
 mod tests {
     use super::*;
     use crate::publishers::PublisherRepository;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::sqlite_step_up::SqliteStepUpRepository;
     use crate::step_up::{StepUpRepository, ACTION_ENROLL};
     use crate::{migrate_publishers, SqlitePublisherRepository};
-    use sqlx::sqlite::SqlitePoolOptions;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tiktools_plugin_package::{KeyId, SigningKey};
 
@@ -403,44 +403,50 @@ mod tests {
             .unwrap();
         migrate_publishers(&pool).await.unwrap();
         for user in ["owner", "other", "admin"] {
-            sqlx::query("INSERT INTO \"user\"(id) VALUES(?)")
+            crate::sqlite_driver::query("INSERT INTO \"user\"(id) VALUES(?)")
                 .bind(user)
                 .execute(&pool)
                 .await
                 .unwrap();
         }
-        sqlx::query("INSERT INTO session(id,user_id,expires_at) VALUES('session','owner',?)")
-            .bind(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    + 300,
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO session(id,user_id,expires_at) VALUES('admin-session','other',?)")
-            .bind(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    + 300,
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES('admin','admin')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO session(id,user_id,expires_at) VALUES('session','owner',?)",
+        )
+        .bind(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 300,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO session(id,user_id,expires_at) VALUES('admin-session','other',?)",
+        )
+        .bind(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 300,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_account_roles(user_id,role) VALUES('admin','admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let publisher = SqlitePublisherRepository::new(pool.clone())
             .create_pending("owner", "keys")
             .await
             .unwrap()
             .id;
-        sqlx::query("UPDATE cloud_publishers SET status='approved' WHERE id=?")
+        crate::sqlite_driver::query("UPDATE cloud_publishers SET status='approved' WHERE id=?")
             .bind(publisher.to_string())
             .execute(&pool)
             .await

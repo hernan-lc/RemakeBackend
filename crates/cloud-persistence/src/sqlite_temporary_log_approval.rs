@@ -1,7 +1,7 @@
 //! SQLite implementation of temporary operator approvals.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::temporary_log_approval::{
@@ -23,7 +23,7 @@ fn same_digest(a: &str, b: &str) -> bool {
 }
 
 pub async fn migrate_temporary_log_approvals(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_temporary_log_approvals(
             id TEXT PRIMARY KEY,
             actor_user_id TEXT NOT NULL,
@@ -54,20 +54,21 @@ impl SqliteTemporaryLogApprovalRepository {
 
     async fn begin(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, TemporaryLogApprovalStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, TemporaryLogApprovalStoreError> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 }
 
 async fn admin(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     user: &str,
 ) -> TemporaryLogApprovalResult<()> {
-    let role: Option<String> =
-        sqlx::query_scalar("SELECT role FROM cloud_account_roles WHERE user_id=? AND role='admin'")
-            .bind(user)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let role: Option<String> = crate::sqlite_driver::query_scalar(
+        "SELECT role FROM cloud_account_roles WHERE user_id=? AND role='admin'",
+    )
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
     if role.is_none() {
         return Err(TemporaryLogApprovalStoreError::Forbidden);
     }
@@ -89,18 +90,20 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
     ) -> TemporaryLogApprovalResult<TemporaryApprovalStarted> {
         let mut tx = self.begin().await?;
         admin(&mut tx, &input.actor_user_id).await?;
-        sqlx::query("DELETE FROM cloud_temporary_log_approvals WHERE expires_at < ?")
-            .bind(time_text(Utc::now() - Duration::days(1)))
-            .execute(&mut *tx)
-            .await?;
+        crate::sqlite_driver::query(
+            "DELETE FROM cloud_temporary_log_approvals WHERE expires_at < ?",
+        )
+        .bind(time_text(Utc::now() - Duration::days(1)))
+        .execute(&mut *tx)
+        .await?;
         let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=?")
+            crate::sqlite_driver::query_scalar("SELECT status FROM cloud_publishers WHERE id=?")
                 .bind(input.publisher_id.to_string())
                 .fetch_optional(&mut *tx)
                 .await?;
         let status = status.ok_or(TemporaryLogApprovalStoreError::NotFound)?;
         let fingerprint = if let Some(key) = input.key_id {
-            let row = sqlx::query(
+            let row = crate::sqlite_driver::query(
                 "SELECT fingerprint,status FROM cloud_publisher_keys WHERE id=? AND publisher_id=?",
             )
             .bind(key.to_string())
@@ -119,7 +122,7 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
             None
         };
         let now = Utc::now();
-        sqlx::query("INSERT INTO cloud_temporary_log_approvals(id,actor_user_id,session_id,publisher_id,key_id,code_digest,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_temporary_log_approvals(id,actor_user_id,session_id,publisher_id,key_id,code_digest,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)")
             .bind(input.challenge_id.to_string())
             .bind(&input.actor_user_id)
             .bind(&input.session_id)
@@ -143,7 +146,7 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
     ) -> TemporaryLogApprovalResult<()> {
         let mut tx = self.begin().await?;
         admin(&mut tx, actor_user_id).await?;
-        let row = sqlx::query("SELECT publisher_id,key_id,code_digest,attempts,consumed_at,expires_at FROM cloud_temporary_log_approvals WHERE id=? AND actor_user_id=? AND session_id=?")
+        let row = crate::sqlite_driver::query("SELECT publisher_id,key_id,code_digest,attempts,consumed_at,expires_at FROM cloud_temporary_log_approvals WHERE id=? AND actor_user_id=? AND session_id=?")
             .bind(challenge_id.to_string())
             .bind(actor_user_id)
             .bind(session_id)
@@ -158,17 +161,19 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
         }
         let expected: String = row.get("code_digest");
         if !same_digest(&expected, presented_digest) {
-            sqlx::query("UPDATE cloud_temporary_log_approvals SET attempts=attempts+1 WHERE id=?")
-                .bind(challenge_id.to_string())
-                .execute(&mut *tx)
-                .await?;
+            crate::sqlite_driver::query(
+                "UPDATE cloud_temporary_log_approvals SET attempts=attempts+1 WHERE id=?",
+            )
+            .bind(challenge_id.to_string())
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             return Err(TemporaryLogApprovalStoreError::InvalidCode);
         }
         let publisher: String = row.get("publisher_id");
         let key: Option<String> = row.get("key_id");
         let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=?")
+            crate::sqlite_driver::query_scalar("SELECT status FROM cloud_publishers WHERE id=?")
                 .bind(&publisher)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -176,7 +181,7 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
             if status.as_deref() != Some("approved") {
                 return Err(TemporaryLogApprovalStoreError::Conflict);
             }
-            let result = sqlx::query("UPDATE cloud_publisher_keys SET status='approved' WHERE id=? AND publisher_id=? AND status='pending'")
+            let result = crate::sqlite_driver::query("UPDATE cloud_publisher_keys SET status='approved' WHERE id=? AND publisher_id=? AND status='pending'")
                 .bind(&key)
                 .bind(&publisher)
                 .execute(&mut *tx)
@@ -189,18 +194,20 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
             if status.as_deref() != Some("pending") {
                 return Err(TemporaryLogApprovalStoreError::Conflict);
             }
-            sqlx::query("UPDATE cloud_publishers SET status='approved' WHERE id=?")
+            crate::sqlite_driver::query("UPDATE cloud_publishers SET status='approved' WHERE id=?")
                 .bind(&publisher)
                 .execute(&mut *tx)
                 .await?;
             "publisher.temporary_operator_approved"
         };
-        sqlx::query("UPDATE cloud_temporary_log_approvals SET consumed_at=? WHERE id=?")
-            .bind(time_text(Utc::now()))
-            .bind(challenge_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,subject_id,action,created_at) VALUES(?,?,?,?,?,?)")
+        crate::sqlite_driver::query(
+            "UPDATE cloud_temporary_log_approvals SET consumed_at=? WHERE id=?",
+        )
+        .bind(time_text(Utc::now()))
+        .bind(challenge_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,subject_id,action,created_at) VALUES(?,?,?,?,?,?)")
             .bind(Uuid::new_v4().to_string())
             .bind(actor_user_id)
             .bind(&publisher)
@@ -217,10 +224,10 @@ impl TemporaryLogApprovalRepository for SqliteTemporaryLogApprovalRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{
         migrate_library_support, migrate_package_support, migrate_temporary_log_approvals,
     };
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn fixture() -> (SqlitePool, Uuid) {
         let pool = SqlitePoolOptions::new()
@@ -231,12 +238,14 @@ mod tests {
         migrate_library_support(&pool).await.unwrap();
         migrate_package_support(&pool).await.unwrap();
         migrate_temporary_log_approvals(&pool).await.unwrap();
-        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES('admin','admin')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_account_roles(user_id,role) VALUES('admin','admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let publisher = Uuid::new_v4();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publishers(id,namespace,status) VALUES(?,'example','pending')",
         )
         .bind(publisher.to_string())
@@ -274,13 +283,14 @@ mod tests {
                 .await,
             Err(TemporaryLogApprovalStoreError::ExpiredOrUsed)
         ));
-        let status: String = sqlx::query_scalar("SELECT status FROM cloud_publishers WHERE id=?")
-            .bind(publisher.to_string())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let status: String =
+            crate::sqlite_driver::query_scalar("SELECT status FROM cloud_publishers WHERE id=?")
+                .bind(publisher.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(status, "approved");
-        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_audit_events WHERE action='publisher.temporary_operator_approved'")
+        let audits: i64 = crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_audit_events WHERE action='publisher.temporary_operator_approved'")
             .fetch_one(&pool)
             .await
             .unwrap();

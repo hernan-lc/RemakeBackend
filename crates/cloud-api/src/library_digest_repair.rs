@@ -1,9 +1,10 @@
 //! Operator-only audit and compare-and-swap repair of derived JSONB digests.
 //! No HTTP route invokes these helpers; migration never rewrites old rows.
 use crate::{library, portable};
+use cloud_persistence::sqlite_driver::SqlitePool;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgPool, SqlitePool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -296,6 +297,9 @@ pub async fn repair_sqlite(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cloud_persistence::sqlite_driver::{
+        query as sqlite_query, query_scalar as sqlite_query_scalar,
+    };
     use cloud_persistence::LibraryRepository as _;
     use serde_json::json;
 
@@ -304,7 +308,7 @@ mod tests {
         let store = cloud_persistence::connect_local("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("INSERT INTO \"user\"(id) VALUES('owner')")
+        sqlite_query("INSERT INTO \"user\"(id) VALUES('owner')")
             .execute(store.pool())
             .await
             .unwrap();
@@ -342,7 +346,7 @@ mod tests {
         let second_page = audit_sqlite(store.pool(), Some(cursor), 1).await.unwrap();
         assert!(second_page.next_after.is_none());
         let zero = "0".repeat(64);
-        sqlx::query(
+        sqlite_query(
             "UPDATE cloud_library_versions SET sha256=? WHERE document_id=? AND revision=1",
         )
         .bind(&zero)
@@ -385,7 +389,7 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.normalized_sha256, normalized);
 
-        let stored: String = sqlx::query_scalar(
+        let stored: String = sqlite_query_scalar(
             "SELECT sha256 FROM cloud_library_versions WHERE document_id=? AND revision=1",
         )
         .bind(created.id.to_string())
@@ -393,7 +397,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored, normalized);
-        let evidence: i64 = sqlx::query_scalar(
+        let evidence: i64 = sqlite_query_scalar(
             "SELECT count(*) FROM cloud_library_digest_repairs WHERE document_id=? AND revision=1 AND operator='operator'",
         )
         .bind(created.id.to_string())

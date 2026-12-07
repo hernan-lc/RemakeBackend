@@ -21,10 +21,11 @@ use axum::{
     response::Response,
     Extension, Json,
 };
+use cloud_persistence::sqlite_driver::Transaction as SqliteTransaction;
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Sqlite, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use std::{
     collections::HashMap,
     sync::{
@@ -92,12 +93,12 @@ pub struct Hub {
     state: Mutex<HubState>,
     next_connection: AtomicU64,
     local_only: bool,
-    sqlite_pool: Option<sqlx::SqlitePool>,
+    sqlite_pool: Option<cloud_persistence::sqlite_driver::SqlitePool>,
 }
 
 pub(super) enum RelayTx<'a> {
     Postgres(Transaction<'a, Postgres>),
-    Sqlite(Transaction<'a, Sqlite>),
+    Sqlite(SqliteTransaction<'a>),
 }
 
 impl<'a> RelayTx<'a> {
@@ -513,7 +514,10 @@ impl Hub {
 
     /// Single-process mode for the embedded SQLite backend: if a link is not
     /// in memory it is offline, because there is no peer API node that can own it.
-    pub fn new_local(node: impl Into<String>, sqlite_pool: sqlx::SqlitePool) -> Self {
+    pub fn new_local(
+        node: impl Into<String>,
+        sqlite_pool: cloud_persistence::sqlite_driver::SqlitePool,
+    ) -> Self {
         let mut hub = Self::new(node);
         hub.local_only = true;
         hub.sqlite_pool = Some(sqlite_pool);
@@ -1775,7 +1779,10 @@ pub fn spawn_background(pool: PgPool, hub: std::sync::Arc<Hub>) {
 /// Background maintenance for embedded single-node SQLite mode. There is no
 /// cross-node drain loop because remote ownership is impossible, but leases
 /// still renew/fence and stale command receipts still expire.
-pub fn spawn_background_sqlite(pool: sqlx::SqlitePool, hub: std::sync::Arc<Hub>) {
+pub fn spawn_background_sqlite(
+    pool: cloud_persistence::sqlite_driver::SqlitePool,
+    hub: std::sync::Arc<Hub>,
+) {
     tokio::spawn(async move {
         let mut renew = tokio::time::interval(cluster::RENEW_EVERY);
         let mut reap = tokio::time::interval(Duration::from_secs(60));
@@ -1791,7 +1798,10 @@ pub fn spawn_background_sqlite(pool: sqlx::SqlitePool, hub: std::sync::Arc<Hub>)
     });
 }
 
-async fn expire_stale_sqlite(pool: &sqlx::SqlitePool, hub: &Hub) -> u64 {
+async fn expire_stale_sqlite(
+    pool: &cloud_persistence::sqlite_driver::SqlitePool,
+    hub: &Hub,
+) -> u64 {
     cloud_persistence::sqlite_remote_relay::cleanup_remote_relay_runtime_rows(pool).await;
     let rows = cloud_persistence::sqlite_remote_relay::expire_accepted_remote_commands(pool)
         .await

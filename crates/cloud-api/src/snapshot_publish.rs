@@ -13,9 +13,10 @@
 //! promotion for the same candidate resumes the staged generation instead of
 //! duplicating it, and interrupted runs leave enumerable staged rows for GC.
 use crate::{snapshot_export, snapshot_verify, snapshot_worker};
+use cloud_persistence::sqlite_driver::{SqlitePool, Transaction as SqliteTransaction};
 use cloud_persistence::RegistryRepository;
 use cloud_storage::{ObjectVersion, QuarantineStore};
-use sqlx::{PgConnection, PgPool, SqlitePool};
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -903,7 +904,7 @@ async fn publish_inner(
     })
 }
 
-async fn try_lock_sqlite(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+async fn try_lock_sqlite(tx: &mut SqliteTransaction<'_>) -> Result<()> {
     let locked =
         cloud_persistence::sqlite_snapshot_publish::try_registry_advisory_lock(tx, REGISTRY_LOCK)
             .await?;
@@ -915,7 +916,7 @@ async fn try_lock_sqlite(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result
 }
 
 async fn audit_sqlite(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteTransaction<'_>,
     operator: &str,
     generation: Uuid,
     action: &str,
@@ -929,7 +930,7 @@ async fn audit_sqlite(
 
 async fn begin_sqlite_registry_tx(
     pool: &SqlitePool,
-) -> std::result::Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+) -> std::result::Result<SqliteTransaction<'static>, sqlx::Error> {
     pool.begin_with("BEGIN IMMEDIATE").await
 }
 
@@ -950,7 +951,7 @@ async fn record_outcome_sqlite(
 }
 
 async fn merged_inventory_sqlite(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteTransaction<'_>,
     candidate_id: Uuid,
 ) -> Result<(
     Vec<(SnapshotItem, Option<AdvisorySnapshot>)>,
@@ -1097,7 +1098,7 @@ async fn merged_inventory_sqlite(
 }
 
 async fn latest_verified_sqlite(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteTransaction<'_>,
     candidate_id: Uuid,
 ) -> Result<Readiness> {
     let row =

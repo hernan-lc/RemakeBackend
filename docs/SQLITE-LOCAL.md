@@ -7,12 +7,15 @@ mechanisms when embedded SQLite is selected.
 
 ## Driver and transaction model
 
-The SQLite-local implementation uses SQLx SQLite in
-`cloud-persistence::sqlite_*` modules. `connect_local` opens the database with
-foreign keys enabled, a bounded busy timeout and a single-connection pool. That
-serialization is deliberate: SQLite allows only one writer at a time, and the
-local backend makes transaction order explicit while concurrency behavior is
-validated.
+The SQLite-local implementation uses a small SQLx-shaped compatibility driver
+in `cloud-persistence::sqlite_driver`. The driver is backed by `libsql` rather
+than SQLx SQLite, so the same repository SQL can run against an embedded SQLite
+file or a direct remote Turso/libSQL endpoint. `connect_local` opens the
+database with foreign keys requested, a bounded busy timeout and a
+single-connection pool. That serialization is deliberate: SQLite allows only
+one writer at a time, and the backend makes transaction order explicit while
+concurrency behavior is validated. The facade is internal infrastructure, not a
+general SQLx replacement; PostgreSQL continues to use real SQLx.
 
 PostgreSQL row locks and advisory locks are not translated syntactically.
 Instead, every write-critical SQLite transaction uses `BEGIN IMMEDIATE`. The
@@ -72,15 +75,25 @@ provided by the SQLite transaction snapshot.
 - `postgres://...` or `postgresql://...` keeps the existing explicitly migrated
   PostgreSQL deployment;
 - `sqlite:/path/to/cloud.db` or `sqlite:///absolute/cloud.db` starts embedded
-  SQLite local mode.
+  SQLite local mode;
+- `libsql://<database>-<organization>.turso.io` selects the same SQLite SQL
+  dialect through a direct remote Turso/libSQL connection. Put the bearer token
+  in `TURSO_AUTH_TOKEN`; do not put credentials or `authToken` query parameters
+  in `DATABASE_URL`.
 
-SQLite mode is intentionally file-backed. `sqlite::memory:` is rejected at
-startup because Better Auth uses rusqlite while the repositories use SQLx;
-two independent in-memory connections would not see the same database. In file
-mode both engines share the same file. Startup applies the pinned Better Auth
+Embedded SQLite mode is intentionally file-backed. `sqlite::memory:` is rejected
+at startup because the Better Auth adapter and the repository pool are separate
+clients; two independent in-memory databases would not share state. In file
+mode both clients share the same file. Startup applies the pinned Better Auth
 SQLite migration first and then runs the versioned `cloud_sqlite_migrations`
 ledger. This ordering matters: Better Auth owns the complete `"user"` table,
 while the local bounded contexts only project its columns.
+
+Remote Turso mode uses the same migration ledger and Better Auth schema over
+the Hrana HTTP protocol. A non-local `libsql://` URL is invalid without
+`TURSO_AUTH_TOKEN`. The token is passed explicitly to both clients and is
+redacted from connection-option debug output. Direct remote mode is not an
+embedded replica: every statement is executed by the remote primary.
 
 The runtime repository factory wires the implemented SQLite bounded contexts
 into the same trait objects used by PostgreSQL mode. Workspace/library/sync,
@@ -92,11 +105,13 @@ implementations. There is no longer a route availability boundary: registered
 HTTP routes reach authentication and their real backend implementations in both
 modes. SQLite mode does not fall through to a PostgreSQL pool.
 
-The first implementation keeps a serialized one-connection SQLx pool and a
-separate short-lived rusqlite auth connection. That is appropriate for an
-embedded single-operator deployment, but cross-engine lock contention remains
-a known scale limit. It must be measured before relaxing the pool size or
-claiming multi-writer local concurrency.
+The implementation keeps a serialized one-connection repository pool and a
+separate libSQL auth connection. That is appropriate for an embedded
+single-operator deployment and is conservative for a remote SQLite primary. It
+must be measured before relaxing the pool size or claiming multi-process write
+concurrency. Remote `BEGIN IMMEDIATE` transactions are real server-side
+transactions, but multi-replica application behavior still requires the normal
+staging verification described below.
 
 Smoke-tested behavior:
 
@@ -122,9 +137,13 @@ mechanism is deliberately local rather than an emulation of a cluster:
   than PostgreSQL `SKIP LOCKED` multi-worker competition;
 - advisory locks become database-write serialization.
 
-These differences change deployment topology, not route availability. A SQLite
-deployment must not pretend to provide multi-node failover; moving to multiple
-API replicas requires PostgreSQL.
+These differences change deployment topology, not route availability. Embedded
+SQLite deployments must not pretend to provide multi-node failover; moving an
+embedded database to multiple API replicas requires PostgreSQL or a carefully
+verified remote libSQL deployment. Remote Turso makes shared access technically
+possible, but it does not by itself prove that every worker, relay-routing or
+maintenance path is safe for multiple API replicas. Keep Railway at one API
+replica unless that topology has been explicitly tested.
 
 ## Operator maintenance
 
@@ -148,10 +167,20 @@ target and parent directory, and runs `PRAGMA integrity_check` before success.
 Filesystem object copies may still require operator cleanup after a failed
 restore, just as in PostgreSQL mode.
 
-`audit-library-digests` and `repair-library-digest` also run on SQLite. Repair
-uses a `BEGIN IMMEDIATE` transaction, compare-and-swap hash validation and the
-same metadata-only `cloud_library_digest_repairs` evidence shape; it never
-rewrites document content.
+`audit-library-digests` and `repair-library-digest` also run on SQLite/libSQL.
+Repair uses a `BEGIN IMMEDIATE` transaction, compare-and-swap hash validation
+and the same metadata-only `cloud_library_digest_repairs` evidence shape; it
+never rewrites document content.
+
+The file-oriented backup commands do **not** support a remote `libsql://`
+database. `VACUUM INTO`, direct database-file copying, WAL sidecar inspection
+and `PRAGMA integrity_check` are meaningless for a remote primary, so
+`backup-local` and `restore-local` fail closed for that URL shape. Use
+Turso-native backup, export or point-in-time recovery for database bytes and
+coordinate those bytes with the object-volume backup procedure. Remote sqld
+smoke coverage currently verifies migrations, remote `BEGIN IMMEDIATE`
+transactions and SQLx-compatible unique/foreign-key error classification; it
+is not a full production Turso soak test.
 
 ## Migration rules
 
@@ -167,28 +196,32 @@ rewrites document content.
 - Tests must exercise queries that reuse bind values. Compilation does not
   detect SQLite anonymous-placeholder count mismatches.
 
-## Turso driver evaluation
+## Turso/libSQL driver status
 
-Turso is the preferred upstream Rust embedded path when local-first sync or
-MVCC concurrent writes are required. The repository boundary is the correct
-integration point: callers must continue to use the existing repository traits
-rather than driver-specific types.
+The production SQLite/libSQL path uses `libsql` 0.10 through the compatibility
+facade described above. It is separate from the older experimental `turso`
+0.8 crate and `TursoPlanRepository` feature spike, which remain feature-gated
+and are not the runtime implementation.
 
-An initial `TursoPlanRepository` implements `PlanRepository` through the Turso
-async driver behind the `turso` cargo feature. It uses the same SQL schema
-shape, validates `BEGIN IMMEDIATE` semantics for the admin-check/upsert
-transaction, and serves as the driver spike for broader migration. It is not
-yet a complete replacement for `SqliteLocalStore`.
+Current validated coverage:
 
-Before expanding the Turso path, each ported repository must keep:
+- all local SQLite persistence and cloud-api tests run through the libSQL
+  compatibility pool;
+- the real binary applies migrations and serves `/health/ready` with a
+  file-backed embedded database;
+- a loopback sqld Hrana smoke test applies the migration ledger and verifies
+  remote immediate transactions and constraint-error classification;
+- Better Auth uses its upstream libSQL adapter for both local and remote
+  configurations.
 
-- the same trait and error taxonomy;
-- immediate transaction boundaries for read-check-write sequences;
-- canonical UUID/timestamp/JSON representation;
-- single-use consumption and fencing behavior;
-- migration compatibility with the SQLite-local schema;
-- explicit rollback on every early return. Turso cannot roll back async transactions in `Drop` the way SQLx can, so error paths must finish the transaction before returning.
+Remaining operational caveats:
 
-Turso sync (`push`/`pull`) is intentionally separate from local repository
-correctness. Sync conflict policy, schema versioning across replicas and cloud
-credentials require a separate operational design.
+- remote Turso behavior must still be smoke-tested against the actual Turso
+  database after credentials are deployed;
+- pure remote connections cannot reliably treat ordinary `PRAGMA` statements
+  as persistent connection state because Hrana streams are server-managed;
+  current sqld smoke coverage confirms foreign-key enforcement inside a remote
+  transaction, but this remains a provider behavior to verify in staging;
+- file-oriented backup/restore is intentionally rejected for remote libSQL;
+- schema migrations are idempotent but not yet wrapped in one cross-process
+  migration lease, so run only one migrator at a time.

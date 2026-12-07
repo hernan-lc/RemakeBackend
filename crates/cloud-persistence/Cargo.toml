@@ -16,10 +16,14 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 futures-util = { workspace = true }
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "uuid", "chrono", "json"] }
+libsql = { version = "0.10", default-features = false, features = ["core", "remote", "tls"] }
+hyper = { version = "0.14", features = ["client", "tcp", "http1"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "chrono", "json"] }
+url = { workspace = true }
 thiserror = { workspace = true }
 tiktools-plugin-api = { workspace = true }
 tiktools-plugin-package = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
 turso = { version = "=0.8.4", optional = true, default-features = false }

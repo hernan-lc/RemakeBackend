@@ -454,9 +454,13 @@ Better Auth user projections, publication/moderation/worker queues, registry
 promotion and remote-control leases have SQLite implementations with focused
 tests. Local backup/restore and library digest audit/repair are backend-aware;
 SQLite uses `VACUUM INTO`, database-kind-checked restore and `BEGIN IMMEDIATE`
-repair transactions rather than PostgreSQL client tools or row locks. An
-experimental feature-gated Turso plan repository is the first driver spike,
-not yet a full local-store replacement.
+repair transactions rather than PostgreSQL client tools or row locks. The
+runtime implementation now uses a libSQL-backed SQLx-shaped compatibility
+driver for both embedded SQLite files and direct remote Turso/libSQL endpoints;
+the older experimental feature-gated Turso plan repository remains a driver
+spike and is not the production path. File-oriented backup/restore fails closed
+for remote libSQL URLs and Turso-native database recovery must be coordinated
+with object-volume recovery.
 ## Operational procedure consolidation
 
 `docs/OPERATIONAL-PROCEDURES.md` now consolidates migration, backup,

@@ -3,9 +3,9 @@
 //! `BEGIN IMMEDIATE` replaces the PostgreSQL user/publisher row locks. The
 //! checks and writes remain inside one transaction, so rate limits, ownership
 //! transitions and audit rows preserve the same atomicity locally.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::publishers::{
@@ -57,12 +57,12 @@ pub async fn migrate_publishers(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             publisher_id TEXT NOT NULL
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
 
-type Tx<'a> = sqlx::Transaction<'a, sqlx::Sqlite>;
+type Tx<'a> = crate::sqlite_driver::Transaction<'a>;
 
 async fn lock_publisher(
     tx: &mut Tx<'_>,
@@ -70,7 +70,7 @@ async fn lock_publisher(
     actor: &str,
     owner_only: bool,
 ) -> Result<(), PublisherStoreError> {
-    let exists: Option<String> = db(sqlx::query_scalar(
+    let exists: Option<String> = db(crate::sqlite_driver::query_scalar(
         "SELECT id FROM cloud_publishers WHERE id=?",
     )
     .bind(id.to_string())
@@ -79,7 +79,7 @@ async fn lock_publisher(
     if exists.is_none() {
         return Err(PublisherStoreError::NotFound);
     }
-    let role: Option<String> = db(sqlx::query_scalar(
+    let role: Option<String> = db(crate::sqlite_driver::query_scalar(
         "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
     )
     .bind(id.to_string())
@@ -102,7 +102,7 @@ async fn audit_member(
     old: Option<&str>,
     new: Option<&str>,
 ) -> Result<(), PublisherStoreError> {
-    db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,old_role,new_role,created_at) VALUES(?,?,?,?,?,?,?,?)")
+    db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,old_role,new_role,created_at) VALUES(?,?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor)
         .bind(publisher.to_string())
@@ -124,7 +124,7 @@ async fn audit_transfer(
     target: &str,
     subject: Uuid,
 ) -> Result<(), PublisherStoreError> {
-    db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,subject_id,created_at) VALUES(?,?,?,?,?,?,?)")
+    db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,target_user_id,subject_id,created_at) VALUES(?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor)
         .bind(publisher.to_string())
@@ -139,14 +139,14 @@ async fn audit_transfer(
 
 async fn user_exists(tx: &mut Tx<'_>, user: &str) -> Result<bool, PublisherStoreError> {
     db(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id=?)")
+        crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id=?)")
             .bind(user)
             .fetch_one(&mut **tx)
             .await,
     )
 }
 
-fn transfer_record(row: &sqlx::sqlite::SqliteRow) -> PublisherTransferRecord {
+fn transfer_record(row: &crate::sqlite_driver::SqliteRow) -> PublisherTransferRecord {
     PublisherTransferRecord {
         id: Uuid::parse_str(row.get::<String, _>("id").as_str()).unwrap_or_default(),
         offered_by: row.get("offered_by"),
@@ -180,14 +180,14 @@ impl PublisherRepository for SqlitePublisherRepository {
         if !user_exists(&mut tx, actor_user_id).await? {
             return Err(PublisherStoreError::Unauthorized);
         }
-        let pending: i64 = db(sqlx::query_scalar("SELECT count(*) FROM cloud_publisher_memberships m JOIN cloud_publishers p ON p.id=m.publisher_id WHERE m.user_id=? AND m.role='owner' AND p.status='pending'")
+        let pending: i64 = db(crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_publisher_memberships m JOIN cloud_publishers p ON p.id=m.publisher_id WHERE m.user_id=? AND m.role='owner' AND p.status='pending'")
             .bind(actor_user_id)
             .fetch_one(&mut *tx)
             .await)?;
         if pending >= 10 {
             return Err(PublisherStoreError::TooManyRequests);
         }
-        let duplicate: bool = db(sqlx::query_scalar(
+        let duplicate: bool = db(crate::sqlite_driver::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM cloud_publishers WHERE namespace=?)",
         )
         .bind(namespace)
@@ -197,7 +197,7 @@ impl PublisherRepository for SqlitePublisherRepository {
             return Err(PublisherStoreError::Conflict);
         }
         let id = Uuid::new_v4();
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "INSERT INTO cloud_publishers(id,namespace,status,created_at) VALUES(?,?,'pending',?)",
         )
         .bind(id.to_string())
@@ -205,12 +205,12 @@ impl PublisherRepository for SqlitePublisherRepository {
         .bind(time_text(Utc::now()))
         .execute(&mut *tx)
         .await)?;
-        db(sqlx::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,'owner')")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,'owner')")
             .bind(id.to_string())
             .bind(actor_user_id)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,created_at) VALUES(?,?,?,'publisher.requested',?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,action,created_at) VALUES(?,?,?,'publisher.requested',?)")
             .bind(Uuid::new_v4().to_string())
             .bind(actor_user_id)
             .bind(id.to_string())
@@ -230,7 +230,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         &self,
         user_id: &str,
     ) -> Result<Vec<PublisherRecord>, PublisherStoreError> {
-        let rows = db(sqlx::query("SELECT p.id,p.namespace,p.status,m.role FROM cloud_publishers p JOIN cloud_publisher_memberships m ON m.publisher_id=p.id WHERE m.user_id=? ORDER BY p.namespace")
+        let rows = db(crate::sqlite_driver::query("SELECT p.id,p.namespace,p.status,m.role FROM cloud_publishers p JOIN cloud_publisher_memberships m ON m.publisher_id=p.id WHERE m.user_id=? ORDER BY p.namespace")
             .bind(user_id)
             .fetch_all(&self.pool)
             .await)?;
@@ -268,7 +268,10 @@ impl PublisherRepository for SqlitePublisherRepository {
             } else {
                 format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?)")
             };
-            let mut query = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql)).bind(&id);
+            let mut query = crate::sqlite_driver::query_scalar::<bool>(
+                crate::sqlite_driver::AssertSqlSafe(sql),
+            )
+            .bind(&id);
             if compare_user {
                 query = query.bind(actor_user_id);
             }
@@ -276,28 +279,30 @@ impl PublisherRepository for SqlitePublisherRepository {
                 return Err(PublisherStoreError::Conflict);
             }
         }
-        db(sqlx::query("UPDATE cloud_audit_events SET deleted_publisher_id=publisher_id,publisher_id=NULL WHERE publisher_id=?")
+        db(crate::sqlite_driver::query("UPDATE cloud_audit_events SET deleted_publisher_id=publisher_id,publisher_id=NULL WHERE publisher_id=?")
             .bind(&id)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,deleted_publisher_id,action,created_at) VALUES(?,?,NULL,?,'publisher.deleted',?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,deleted_publisher_id,action,created_at) VALUES(?,?,NULL,?,'publisher.deleted',?)")
             .bind(Uuid::new_v4().to_string())
             .bind(actor_user_id)
             .bind(&id)
             .bind(time_text(Utc::now()))
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "DELETE FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
         .bind(actor_user_id)
         .execute(&mut *tx)
         .await)?;
-        db(sqlx::query("DELETE FROM cloud_publishers WHERE id=?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await)?;
+        db(
+            crate::sqlite_driver::query("DELETE FROM cloud_publishers WHERE id=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await,
+        )?;
         db(tx.commit().await)
     }
 
@@ -308,7 +313,7 @@ impl PublisherRepository for SqlitePublisherRepository {
     ) -> Result<Vec<PublisherMemberRecord>, PublisherStoreError> {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, false).await?;
-        let rows = db(sqlx::query("SELECT user_id,role FROM cloud_publisher_memberships WHERE publisher_id=? ORDER BY user_id")
+        let rows = db(crate::sqlite_driver::query("SELECT user_id,role FROM cloud_publisher_memberships WHERE publisher_id=? ORDER BY user_id")
             .bind(publisher_id.to_string())
             .fetch_all(&mut *tx)
             .await)?;
@@ -332,7 +337,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, true).await?;
         let id = publisher_id.to_string();
-        let old: Option<String> = db(sqlx::query_scalar(
+        let old: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
@@ -343,7 +348,7 @@ impl PublisherRepository for SqlitePublisherRepository {
             return Err(PublisherStoreError::Conflict);
         }
         if old.is_none() {
-            let count: i64 = db(sqlx::query_scalar(
+            let count: i64 = db(crate::sqlite_driver::query_scalar(
                 "SELECT count(*) FROM cloud_publisher_memberships WHERE publisher_id=?",
             )
             .bind(&id)
@@ -357,7 +362,7 @@ impl PublisherRepository for SqlitePublisherRepository {
             return Err(PublisherStoreError::NotFound);
         }
         if old.as_deref() != Some(role) {
-            db(sqlx::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,?) ON CONFLICT(publisher_id,user_id) DO UPDATE SET role=excluded.role")
+            db(crate::sqlite_driver::query("INSERT INTO cloud_publisher_memberships(publisher_id,user_id,role) VALUES(?,?,?) ON CONFLICT(publisher_id,user_id) DO UPDATE SET role=excluded.role")
                 .bind(&id)
                 .bind(user_id)
                 .bind(role)
@@ -385,7 +390,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, true).await?;
         let id = publisher_id.to_string();
-        let old: Option<String> = db(sqlx::query_scalar(
+        let old: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
@@ -396,7 +401,7 @@ impl PublisherRepository for SqlitePublisherRepository {
             return Err(PublisherStoreError::Conflict);
         }
         if let Some(old) = old {
-            db(sqlx::query(
+            db(crate::sqlite_driver::query(
                 "DELETE FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
             )
             .bind(&id)
@@ -424,7 +429,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, false).await?;
         let id = publisher_id.to_string();
-        let role: String = db(sqlx::query_scalar(
+        let role: String = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
@@ -435,7 +440,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         if role == "owner" {
             return Err(PublisherStoreError::Conflict);
         }
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "DELETE FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
@@ -463,7 +468,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, true).await?;
         let id = publisher_id.to_string();
-        let role: Option<String> = db(sqlx::query_scalar(
+        let role: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
@@ -478,7 +483,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         }
         let now = Utc::now();
         let transfer_id = Uuid::new_v4();
-        db(sqlx::query("INSERT INTO cloud_publisher_transfers(publisher_id,id,offered_by,recipient,created_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(publisher_id) DO UPDATE SET id=excluded.id,offered_by=excluded.offered_by,recipient=excluded.recipient,created_at=excluded.created_at,expires_at=excluded.expires_at")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_publisher_transfers(publisher_id,id,offered_by,recipient,created_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(publisher_id) DO UPDATE SET id=excluded.id,offered_by=excluded.offered_by,recipient=excluded.recipient,created_at=excluded.created_at,expires_at=excluded.expires_at")
             .bind(&id)
             .bind(transfer_id.to_string())
             .bind(actor_user_id)
@@ -511,7 +516,7 @@ impl PublisherRepository for SqlitePublisherRepository {
     ) -> Result<PublisherTransferRecord, PublisherStoreError> {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, false).await?;
-        let row = db(sqlx::query("SELECT id,offered_by,recipient FROM cloud_publisher_transfers WHERE publisher_id=? AND expires_at>? AND (offered_by=? OR recipient=?)")
+        let row = db(crate::sqlite_driver::query("SELECT id,offered_by,recipient FROM cloud_publisher_transfers WHERE publisher_id=? AND expires_at>? AND (offered_by=? OR recipient=?)")
             .bind(publisher_id.to_string())
             .bind(time_text(Utc::now()))
             .bind(actor_user_id)
@@ -532,7 +537,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, true).await?;
         let id = publisher_id.to_string();
-        let row = db(sqlx::query(
+        let row = db(crate::sqlite_driver::query(
             "SELECT id,offered_by,recipient FROM cloud_publisher_transfers WHERE publisher_id=?",
         )
         .bind(&id)
@@ -540,12 +545,12 @@ impl PublisherRepository for SqlitePublisherRepository {
         .await)?;
         if let Some(row) = row {
             let record = transfer_record(&row);
-            db(
-                sqlx::query("DELETE FROM cloud_publisher_transfers WHERE publisher_id=?")
-                    .bind(&id)
-                    .execute(&mut *tx)
-                    .await,
-            )?;
+            db(crate::sqlite_driver::query(
+                "DELETE FROM cloud_publisher_transfers WHERE publisher_id=?",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await)?;
             audit_transfer(
                 &mut tx,
                 publisher_id,
@@ -568,7 +573,7 @@ impl PublisherRepository for SqlitePublisherRepository {
         let mut tx = self.begin().await?;
         lock_publisher(&mut tx, publisher_id, actor_user_id, false).await?;
         let id = publisher_id.to_string();
-        let row = db(sqlx::query("SELECT id,offered_by,recipient FROM cloud_publisher_transfers WHERE publisher_id=? AND id=? AND recipient=? AND expires_at>?")
+        let row = db(crate::sqlite_driver::query("SELECT id,offered_by,recipient FROM cloud_publisher_transfers WHERE publisher_id=? AND id=? AND recipient=? AND expires_at>?")
             .bind(&id)
             .bind(transfer_id.to_string())
             .bind(actor_user_id)
@@ -577,14 +582,14 @@ impl PublisherRepository for SqlitePublisherRepository {
             .await)?
         .ok_or(PublisherStoreError::NotFound)?;
         let transfer = transfer_record(&row);
-        let issuer_role: Option<String> = db(sqlx::query_scalar(
+        let issuer_role: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
         .bind(&transfer.offered_by)
         .fetch_optional(&mut *tx)
         .await)?;
-        let recipient_role: Option<String> = db(sqlx::query_scalar(
+        let recipient_role: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?",
         )
         .bind(&id)
@@ -596,23 +601,23 @@ impl PublisherRepository for SqlitePublisherRepository {
         {
             return Err(PublisherStoreError::Conflict);
         }
-        db(sqlx::query("UPDATE cloud_publisher_memberships SET role='admin' WHERE publisher_id=? AND user_id=?")
+        db(crate::sqlite_driver::query("UPDATE cloud_publisher_memberships SET role='admin' WHERE publisher_id=? AND user_id=?")
             .bind(&id)
             .bind(&transfer.offered_by)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("UPDATE cloud_publisher_memberships SET role='owner' WHERE publisher_id=? AND user_id=?")
+        db(crate::sqlite_driver::query("UPDATE cloud_publisher_memberships SET role='owner' WHERE publisher_id=? AND user_id=?")
             .bind(&id)
             .bind(actor_user_id)
             .execute(&mut *tx)
             .await)?;
-        db(
-            sqlx::query("DELETE FROM cloud_publisher_transfers WHERE publisher_id=? AND id=?")
-                .bind(&id)
-                .bind(transfer_id.to_string())
-                .execute(&mut *tx)
-                .await,
-        )?;
+        db(crate::sqlite_driver::query(
+            "DELETE FROM cloud_publisher_transfers WHERE publisher_id=? AND id=?",
+        )
+        .bind(&id)
+        .bind(transfer_id.to_string())
+        .execute(&mut *tx)
+        .await)?;
         audit_member(
             &mut tx,
             publisher_id,
@@ -647,7 +652,7 @@ impl PublisherRepository for SqlitePublisherRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -657,7 +662,7 @@ mod tests {
             .unwrap();
         migrate_publishers(&pool).await.unwrap();
         for user in ["owner", "member", "third"] {
-            sqlx::query("INSERT INTO \"user\"(id) VALUES(?)")
+            crate::sqlite_driver::query("INSERT INTO \"user\"(id) VALUES(?)")
                 .bind(user)
                 .execute(&pool)
                 .await
@@ -720,7 +725,7 @@ mod tests {
         assert!(members
             .iter()
             .any(|m| m.user_id == "owner" && m.role == "admin"));
-        let audits: i64 = sqlx::query_scalar(
+        let audits: i64 = crate::sqlite_driver::query_scalar(
             "SELECT count(*) FROM cloud_audit_events WHERE action='publisher.transfer_accepted'",
         )
         .fetch_one(&pool)

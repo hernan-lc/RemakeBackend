@@ -1,5 +1,6 @@
 //! Persistence primitives for operator-only library digest audit and repair.
-use sqlx::{PgPool, Postgres, Sqlite, SqlitePool};
+use crate::sqlite_driver::{query as sqlite_query, SqlitePool as CompatSqlitePool};
+use sqlx::{PgPool, Postgres};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,8 +102,10 @@ pub async fn insert_library_digest_repair(
 /// Creates the metadata-only digest repair evidence table for SQLite. Like
 /// PostgreSQL, this table intentionally has no document foreign key because
 /// evidence is retained after account or document deletion.
-pub async fn migrate_sqlite_library_digest_repairs(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn migrate_sqlite_library_digest_repairs(
+    pool: &CompatSqlitePool,
+) -> Result<(), sqlx::Error> {
+    sqlite_query(
         "CREATE TABLE IF NOT EXISTS cloud_library_digest_repairs(
             id TEXT PRIMARY KEY,
             document_id TEXT NOT NULL,
@@ -116,7 +119,7 @@ pub async fn migrate_sqlite_library_digest_repairs(pool: &SqlitePool) -> Result<
     )
     .execute(pool)
     .await?;
-    sqlx::query(
+    sqlite_query(
         "CREATE INDEX IF NOT EXISTS cloud_library_digest_repairs_document
          ON cloud_library_digest_repairs(document_id, revision, repaired_at)",
     )
@@ -126,14 +129,13 @@ pub async fn migrate_sqlite_library_digest_repairs(pool: &SqlitePool) -> Result<
 }
 
 pub async fn sqlite_library_digest_audit_rows(
-    pool: &SqlitePool,
+    pool: &CompatSqlitePool,
     after_document_id: Option<Uuid>,
     after_revision: i64,
     limit_plus_one: i64,
 ) -> Result<Vec<LibraryDigestAuditRow>, sqlx::Error> {
-    use sqlx::Row;
     let after = after_document_id.map(|id| id.to_string());
-    let rows = sqlx::query(
+    let rows = sqlite_query(
         "SELECT d.id,d.kind,v.revision,v.status,v.document,v.sha256
          FROM cloud_library_documents d
          JOIN cloud_library_versions v ON v.document_id=d.id
@@ -167,12 +169,11 @@ pub async fn sqlite_library_digest_audit_rows(
 /// SQLite serializes writers at the transaction boundary, so there is no
 /// separate row-lock primitive equivalent to PostgreSQL's `FOR UPDATE`.
 pub async fn sqlite_lock_library_digest_row(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     document_id: Uuid,
     revision: i64,
 ) -> Result<Option<LibraryDigestLockedRow>, sqlx::Error> {
-    use sqlx::Row;
-    let row = sqlx::query(
+    let row = sqlite_query(
         "SELECT d.kind,v.document,v.sha256
          FROM cloud_library_documents d
          JOIN cloud_library_versions v ON v.document_id=d.id
@@ -190,12 +191,12 @@ pub async fn sqlite_lock_library_digest_row(
 }
 
 pub async fn sqlite_update_library_digest(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     document_id: Uuid,
     revision: i64,
     normalized_sha256: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE cloud_library_versions SET sha256=? WHERE document_id=? AND revision=?")
+    sqlite_query("UPDATE cloud_library_versions SET sha256=? WHERE document_id=? AND revision=?")
         .bind(normalized_sha256)
         .bind(document_id.to_string())
         .bind(revision)
@@ -205,14 +206,14 @@ pub async fn sqlite_update_library_digest(
 }
 
 pub async fn sqlite_insert_library_digest_repair(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     document_id: Uuid,
     revision: i64,
     old_sha256: &str,
     normalized_sha256: &str,
     operator: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_library_digest_repairs(id,document_id,revision,old_sha256,normalized_sha256,operator,repaired_at) VALUES(?,?,?,?,?,?,?)")
+    sqlite_query("INSERT INTO cloud_library_digest_repairs(id,document_id,revision,old_sha256,normalized_sha256,operator,repaired_at) VALUES(?,?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(document_id.to_string())
         .bind(revision)

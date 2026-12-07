@@ -1,14 +1,17 @@
 //! Focused runtime tests for the embedded SQLite backend. They use a real
-//! file because Better Auth (rusqlite) and the repositories (sqlx) must see
-//! one shared database across independent connections.
+//! file because Better Auth (libsql) and the repositories must see one shared
+//! database across independent connections.
 use super::*;
 use axum::{
     body::Body,
     http::{header, HeaderMap, Request},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use better_auth::database::{SqliteDbAdapter, SqliteSecondaryStorage};
+use better_auth::database::LibSqlDbAdapter;
 use better_auth_core::options::{AuthOptions, BaseUrl};
+use cloud_persistence::sqlite_driver::{
+    query as sqlite_query, query_as as sqlite_query_as, query_scalar as sqlite_query_scalar,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -28,8 +31,8 @@ async fn fixture() -> SqliteFixture {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cloud.db");
     let database_url = format!("sqlite:{}", path.display());
-    let adapter = Arc::new(SqliteDbAdapter::open(&path).unwrap());
-    let storage = Arc::new(SqliteSecondaryStorage::open(&path).unwrap());
+    let adapter = Arc::new(LibSqlDbAdapter::local(&path).await.unwrap());
+    let storage = Arc::new(adapter.secondary_storage());
     let context = AuthContext::new(
         AuthOptions {
             password_hash: crate::test_support::password_hash(),
@@ -49,7 +52,7 @@ async fn fixture() -> SqliteFixture {
         .apply_migrations(&context.migration_plan())
         .await
         .unwrap();
-    storage.migrate().unwrap();
+    storage.migrate().await.unwrap();
     let store = cloud_persistence::connect_local(&database_url)
         .await
         .unwrap();
@@ -104,7 +107,7 @@ async fn sqlite_auth_and_repositories_share_one_file_database() {
     let row = cloud_persistence::sqlite_load_user_row(fixture.store.pool(), &user_id)
         .await
         .unwrap()
-        .expect("auth user is visible through the sqlx SQLite pool");
+        .expect("auth user is visible through the SQLite repository pool");
     assert_eq!(row.0, user_id);
     assert!(row.1.ends_with("@example.test"));
 }
@@ -629,7 +632,7 @@ async fn sqlite_remote_control_and_login_code_complete_their_websocket_lifecycle
         "conflict"
     );
 
-    let email: String = sqlx::query_scalar("SELECT email FROM \"user\" WHERE id=?")
+    let email: String = sqlite_query_scalar("SELECT email FROM \"user\" WHERE id=?")
         .bind(&owner_id)
         .fetch_one(fixture.store.pool())
         .await
@@ -810,7 +813,7 @@ async fn sqlite_peer_endpoints_and_webrtc_signaling_follow_scoped_ordering() {
 
     let grant = uuid::Uuid::new_v4();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    sqlx::query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,role,policy,status,revision,confirmed_revision,created_at,updated_at) VALUES(?,?,?,?,?,?, 'active',1,1,?,?)")
+    sqlite_query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,role,policy,status,revision,confirmed_revision,created_at,updated_at) VALUES(?,?,?,?,?,?, 'active',1,1,?,?)")
         .bind(grant.to_string())
         .bind(&host_id)
         .bind(&controller_id)
@@ -912,7 +915,7 @@ async fn sqlite_peer_endpoints_and_webrtc_signaling_follow_scoped_ordering() {
         sqlite_next_frame(&mut controller_ws, "error").await["code"],
         "forbidden"
     );
-    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_remote_rtc_negotiations")
+    let stored: i64 = sqlite_query_scalar("SELECT count(*) FROM cloud_remote_rtc_negotiations")
         .fetch_one(fixture.store.pool())
         .await
         .unwrap();
@@ -1081,7 +1084,7 @@ async fn sqlite_opaque_relay_tunnel_preserves_scope_sequence_and_fencing() {
 
     let grant = uuid::Uuid::new_v4();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    sqlx::query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,role,policy,status,revision,confirmed_revision,created_at,updated_at) VALUES(?,?,?,?,?,?, 'active',1,1,?,?)")
+    sqlite_query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,role,policy,status,revision,confirmed_revision,created_at,updated_at) VALUES(?,?,?,?,?,?, 'active',1,1,?,?)")
         .bind(grant.to_string())
         .bind(&host_id)
         .bind(&controller_id)
@@ -1133,7 +1136,7 @@ async fn sqlite_opaque_relay_tunnel_preserves_scope_sequence_and_fencing() {
         sqlite_next_frame(&mut controller_ws, "error").await["code"],
         "forbidden"
     );
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_remote_relay_tunnels")
+    let count: i64 = sqlite_query_scalar("SELECT count(*) FROM cloud_remote_relay_tunnels")
         .fetch_one(fixture.store.pool())
         .await
         .unwrap();
@@ -1161,7 +1164,7 @@ async fn sqlite_opaque_relay_tunnel_preserves_scope_sequence_and_fencing() {
         "stale"
     );
 
-    let stored_tunnels: i64 = sqlx::query_scalar(
+    let stored_tunnels: i64 = sqlite_query_scalar(
         "SELECT count(*) FROM cloud_remote_relay_tunnels WHERE id=? AND NOT answered AND NOT closed",
     )
     .bind(tunnel.id.to_string())
@@ -1209,7 +1212,7 @@ async fn sqlite_opaque_relay_tunnel_preserves_scope_sequence_and_fencing() {
         "stale"
     );
 
-    let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_remote_commands")
+    let commands: i64 = sqlite_query_scalar("SELECT count(*) FROM cloud_remote_commands")
         .fetch_one(fixture.store.pool())
         .await
         .unwrap();
@@ -1331,12 +1334,12 @@ async fn sqlite_publication_pipeline_releases_moderate_and_prepare_through_route
     let publisher_id = publisher["id"].as_str().unwrap().to_owned();
     assert_eq!(publisher["status"], "pending");
 
-    sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'admin')")
+    sqlite_query("INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'admin')")
         .bind(&_admin_id)
         .execute(fixture.store.pool())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'moderator')")
+    sqlite_query("INSERT INTO cloud_account_roles(user_id,role) VALUES(?,'moderator')")
         .bind(&moderator_id)
         .execute(fixture.store.pool())
         .await
@@ -1364,7 +1367,7 @@ async fn sqlite_publication_pipeline_releases_moderate_and_prepare_through_route
     .unwrap();
     let key_row = uuid::Uuid::new_v4();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    sqlx::query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'approved',?,?)")
+    sqlite_query("INSERT INTO cloud_publisher_keys(id,publisher_id,key_id,public_key,fingerprint,status,requested_by,created_at) VALUES(?,?,?,?,?,'approved',?,?)")
         .bind(key_row.to_string())
         .bind(&publisher_id)
         .bind(signing.public_key().key_id.as_str())
@@ -1550,7 +1553,7 @@ async fn sqlite_publication_pipeline_releases_moderate_and_prepare_through_route
     .await
     .unwrap());
     let (job_status, result_class, prepared_key, prepared_version): (String, Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT status,result_class,prepared_key,prepared_version_id FROM cloud_publication_jobs WHERE id=?")
+        sqlite_query_as("SELECT status,result_class,prepared_key,prepared_version_id FROM cloud_publication_jobs WHERE id=?")
             .bind(&job_id)
             .fetch_one(fixture.store.pool())
             .await
@@ -1621,7 +1624,7 @@ async fn sqlite_publication_pipeline_releases_moderate_and_prepare_through_route
     assert_eq!(published.release_count, 1);
 
     let direct_current = fixture.store.registry().current_generation().await.unwrap();
-    let generation_rows: Vec<(i64, String)> = sqlx::query_as(
+    let generation_rows: Vec<(i64, String)> = sqlite_query_as(
         "SELECT generation,status FROM cloud_registry_generations ORDER BY generation",
     )
     .fetch_all(fixture.store.pool())
@@ -1637,7 +1640,7 @@ async fn sqlite_publication_pipeline_releases_moderate_and_prepare_through_route
     assert_eq!(current["releaseCount"], 1);
     assert_eq!(current["manifestSha256"], published.manifest_sha256);
 
-    let package_path: String = sqlx::query_scalar(
+    let package_path: String = sqlite_query_scalar(
         "SELECT path FROM cloud_registry_generation_files WHERE generation=1 AND path LIKE 'packages/%' ORDER BY path LIMIT 1",
     )
     .fetch_one(fixture.store.pool())

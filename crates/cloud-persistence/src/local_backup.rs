@@ -3,8 +3,12 @@
 //! The operator command coordinates a repeatable-read database snapshot with
 //! `pg_dump` and a local object-volume copy. These primitives keep PostgreSQL
 //! snapshot syntax and object-reference inventory outside the CLI workflow.
+use crate::sqlite_driver::{
+    query as sqlite_query, query_scalar as sqlite_query_scalar, AssertSqlSafe,
+    SqliteConnection as CompatSqliteConnection, SqlitePool as CompatSqlitePool,
+};
 use futures_util::TryStreamExt;
-use sqlx::{PgConnection, PgPool, Postgres, Row, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalBackupStoreError {
@@ -68,30 +72,33 @@ pub async fn referenced_objects(
 /// backed up. The SQL union intentionally matches PostgreSQL because the local
 /// publication and registry schemas preserve the same contract columns.
 pub async fn sqlite_referenced_objects(
-    conn: &mut SqliteConnection,
+    conn: &mut CompatSqliteConnection,
     max_objects: usize,
 ) -> LocalBackupResult<Vec<LocalBackupObjectReference>> {
-    let mut rows = sqlx::query(REFERENCED_OBJECTS_SQL).fetch(&mut *conn);
-    let mut objects = Vec::new();
-    while let Some(row) = rows.try_next().await? {
-        objects.push(LocalBackupObjectReference {
-            object_key: row.try_get("object_key")?,
-            version_id: row.try_get("version_id")?,
-            size: row.try_get("size")?,
-            sha256: row.try_get("sha256")?,
-        });
-        if objects.len() > max_objects {
-            return Err(LocalBackupStoreError::TooManyObjects);
-        }
+    let rows = sqlite_query(AssertSqlSafe(format!("{REFERENCED_OBJECTS_SQL} LIMIT ?")))
+        .bind(max_objects as i64 + 1)
+        .fetch_all(&mut *conn)
+        .await?;
+    if rows.len() > max_objects {
+        return Err(LocalBackupStoreError::TooManyObjects);
     }
-    Ok(objects)
+    rows.iter()
+        .map(|row| {
+            Ok(LocalBackupObjectReference {
+                object_key: row.try_get("object_key")?,
+                version_id: row.try_get("version_id")?,
+                size: row.try_get("size")?,
+                sha256: row.try_get("sha256")?,
+            })
+        })
+        .collect()
 }
 
 /// True when a SQLite target contains any user schema object. SQLite creates
 /// zero-byte files for new databases; those files are valid empty restore
 /// targets, while every migrated or otherwise occupied database is refused.
-pub async fn sqlite_database_is_occupied(pool: &SqlitePool) -> LocalBackupResult<bool> {
-    sqlx::query_scalar(
+pub async fn sqlite_database_is_occupied(pool: &CompatSqlitePool) -> LocalBackupResult<bool> {
+    sqlite_query_scalar(
         r"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','index','view','trigger') AND name NOT LIKE 'sqlite\_%' ESCAPE '\')",
     )
     .fetch_one(pool)

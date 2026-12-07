@@ -13,11 +13,13 @@ export default defineRailway((ctx) => {
     source: github(repo, { branch: process.env.RAILWAY_SOURCE_BRANCH ?? "master" }),
     env: {
       DATABASE_URL: preserve(),
+      TURSO_AUTH_TOKEN: preserve(),
       AUTH_SECRET: preserve(),
       APP_ORIGIN: preserve(),
       PORT: preserve(),
+      TEMPORARY_LOG_APPROVALS: preserve(),
     },
-    // Server start. Never applies migrations.
+    // Server start. PostgreSQL migrations remain owned by the pre-deploy command.
     start: "bash /usr/local/bin/start-cloud",
     // One-shot migration before the new container starts. A failure stops the deployment.
     preDeploy: "cloud-api migrate",

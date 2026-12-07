@@ -4,10 +4,10 @@
 //! SQLite backend uses `BEGIN IMMEDIATE` for owner serialization and stores
 //! JSON as canonical serde text; identity hashes are still calculated from the
 //! stored representation before commit, preserving the portable contract.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::SecondsFormat;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::library::{
@@ -50,7 +50,10 @@ fn json_bytes(value: &Value) -> i64 {
     serde_json::to_vec(value).map_or(i64::MAX, |bytes| bytes.len() as i64)
 }
 
-fn document_record(row: &sqlx::sqlite::SqliteRow, provenance: bool) -> LibraryDocumentRecord {
+fn document_record(
+    row: &crate::sqlite_driver::SqliteRow,
+    provenance: bool,
+) -> LibraryDocumentRecord {
     let id: String = row.get("id");
     let fork: Option<String> = row.get("fork_of_document");
     LibraryDocumentRecord {
@@ -98,13 +101,13 @@ pub async fn migrate_library_support(pool: &SqlitePool) -> Result<(), sqlx::Erro
             created_at TEXT NOT NULL
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
 
 async fn insert_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     id: Uuid,
     revision: i64,
     kind: &str,
@@ -113,7 +116,7 @@ async fn insert_version(
     // Insert first and read back the stored value before hashing. This mirrors
     // the PostgreSQL/JSONB sequence even though SQLite JSON text is normally
     // already in serde's canonical representation.
-    db(sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,created_at) VALUES(?,?,?,?,?,?)")
+    db(crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,created_at) VALUES(?,?,?,?,?,?)")
         .bind(id.to_string())
         .bind(revision)
         .bind(title(kind, document))
@@ -122,7 +125,7 @@ async fn insert_version(
         .bind(now_text())
         .execute(&mut **tx)
         .await)?;
-    let stored: Value = db(sqlx::query_scalar(
+    let stored: Value = db(crate::sqlite_driver::query_scalar(
         "SELECT document FROM cloud_library_versions WHERE document_id=? AND revision=?",
     )
     .bind(id.to_string())
@@ -132,7 +135,7 @@ async fn insert_version(
     if !cloud_contracts::portable::document(kind, &stored) {
         return Err(LibraryStoreError::BadRequest);
     }
-    db(sqlx::query(
+    db(crate::sqlite_driver::query(
         "UPDATE cloud_library_versions SET sha256=? WHERE document_id=? AND revision=?",
     )
     .bind(portable_digest(&stored))
@@ -144,15 +147,15 @@ async fn insert_version(
 }
 
 async fn owner_lock(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     user: &str,
 ) -> Result<(), LibraryStoreError> {
-    let exists: bool = db(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id=?)")
-            .bind(user)
-            .fetch_one(&mut **tx)
-            .await,
-    )?;
+    let exists: bool = db(crate::sqlite_driver::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM \"user\" WHERE id=?)",
+    )
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await)?;
     if !exists {
         return Err(LibraryStoreError::Unauthorized);
     }
@@ -160,11 +163,11 @@ async fn owner_lock(
 }
 
 async fn quota(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     user: &str,
     document: &Value,
 ) -> Result<(), LibraryStoreError> {
-    let rows = db(sqlx::query("SELECT v.document FROM cloud_library_versions v JOIN cloud_library_documents d ON d.id=v.document_id WHERE d.owner_user_id=? AND d.kind IN ('template','profile')")
+    let rows = db(crate::sqlite_driver::query("SELECT v.document FROM cloud_library_versions v JOIN cloud_library_documents d ON d.id=v.document_id WHERE d.owner_user_id=? AND d.kind IN ('template','profile')")
         .bind(user)
         .fetch_all(&mut **tx)
         .await)?;
@@ -179,12 +182,12 @@ async fn quota(
 }
 
 async fn audit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     actor: &str,
     id: Uuid,
     action: &str,
 ) -> Result<(), LibraryStoreError> {
-    db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
+    db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor)
         .bind(id.to_string())
@@ -196,10 +199,10 @@ async fn audit(
 }
 
 async fn require_reviewer(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
     user: &str,
 ) -> Result<(), LibraryStoreError> {
-    let role: Option<String> = db(sqlx::query_scalar("SELECT role FROM cloud_account_roles WHERE user_id=? AND role IN ('admin','moderator') ORDER BY role")
+    let role: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT role FROM cloud_account_roles WHERE user_id=? AND role IN ('admin','moderator') ORDER BY role")
         .bind(user)
         .fetch_optional(&mut **tx)
         .await)?;
@@ -229,7 +232,7 @@ impl SqliteLibraryRepository {
 
     async fn begin_immediate(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, LibraryStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, LibraryStoreError> {
         db(self.pool.begin_with("BEGIN IMMEDIATE").await)
     }
 
@@ -242,16 +245,18 @@ impl SqliteLibraryRepository {
         q: Option<String>,
     ) -> Result<Vec<LibraryDocumentRecord>, LibraryStoreError> {
         let after = after.map(|id| id.to_string());
-        let rows = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(user)
-            .bind(after.clone())
-            .bind(after)
-            .bind(kind.clone())
-            .bind(kind)
-            .bind(q.clone())
-            .bind(q)
-            .fetch_all(&self.pool)
-            .await)?;
+        let rows = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(user)
+                .bind(after.clone())
+                .bind(after)
+                .bind(kind.clone())
+                .bind(kind)
+                .bind(q.clone())
+                .bind(q)
+                .fetch_all(&self.pool)
+                .await,
+        )?;
         Ok(rows.iter().map(|row| document_record(row, true)).collect())
     }
 }
@@ -269,7 +274,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         }
         let mut tx = self.begin_immediate().await?;
         owner_lock(&mut tx, user).await?;
-        let count: i64 = db(sqlx::query_scalar("SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=? AND kind IN ('template','profile')")
+        let count: i64 = db(crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=? AND kind IN ('template','profile')")
             .bind(user)
             .fetch_one(&mut *tx)
             .await)?;
@@ -281,7 +286,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         let slug = document["id"]
             .as_str()
             .ok_or(LibraryStoreError::BadRequest)?;
-        let created = db(sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?,?,?,1,?) ON CONFLICT(owner_user_id,kind,slug) DO NOTHING")
+        let created = db(crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?,?,?,1,?) ON CONFLICT(owner_user_id,kind,slug) DO NOTHING")
             .bind(id.to_string())
             .bind(user)
             .bind(kind)
@@ -319,11 +324,13 @@ impl LibraryRepository for SqliteLibraryRepository {
         id: Uuid,
     ) -> Result<LibraryDocumentRecord, LibraryStoreError> {
         let sql = format!("{} AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=? AND d.kind IN ('template','profile')", private_select());
-        let row = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.to_string())
-            .bind(user)
-            .fetch_optional(&self.pool)
-            .await)?
+        let row = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(id.to_string())
+                .bind(user)
+                .fetch_optional(&self.pool)
+                .await,
+        )?
         .ok_or(LibraryStoreError::NotFound)?;
         Ok(document_record(&row, true))
     }
@@ -337,7 +344,7 @@ impl LibraryRepository for SqliteLibraryRepository {
     ) -> Result<LibraryWriteResult, LibraryStoreError> {
         let mut tx = self.begin_immediate().await?;
         owner_lock(&mut tx, user).await?;
-        let row = db(sqlx::query("SELECT kind,slug,revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind IN ('template','profile')")
+        let row = db(crate::sqlite_driver::query("SELECT kind,slug,revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind IN ('template','profile')")
             .bind(id.to_string())
             .bind(user)
             .fetch_optional(&mut *tx)
@@ -359,13 +366,13 @@ impl LibraryRepository for SqliteLibraryRepository {
         quota(&mut tx, user, &document).await?;
         let revision = revision + 1;
         insert_version(&mut tx, id, revision, &kind, &document).await?;
-        db(
-            sqlx::query("UPDATE cloud_library_documents SET revision=? WHERE id=?")
-                .bind(revision)
-                .bind(id.to_string())
-                .execute(&mut *tx)
-                .await,
-        )?;
+        db(crate::sqlite_driver::query(
+            "UPDATE cloud_library_documents SET revision=? WHERE id=?",
+        )
+        .bind(revision)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await)?;
         audit(&mut tx, user, id, "library.updated").await?;
         db(tx.commit().await)?;
         Ok(LibraryWriteResult {
@@ -379,7 +386,7 @@ impl LibraryRepository for SqliteLibraryRepository {
     async fn delete(&self, user: &str, id: Uuid, expected: i64) -> Result<(), LibraryStoreError> {
         let mut tx = self.begin_immediate().await?;
         owner_lock(&mut tx, user).await?;
-        let revision: i64 = db(sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind IN ('template','profile')")
+        let revision: i64 = db(crate::sqlite_driver::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind IN ('template','profile')")
             .bind(id.to_string())
             .bind(user)
             .fetch_optional(&mut *tx)
@@ -389,13 +396,13 @@ impl LibraryRepository for SqliteLibraryRepository {
             return Err(LibraryStoreError::Conflict);
         }
         db(
-            sqlx::query("DELETE FROM cloud_library_versions WHERE document_id=?")
+            crate::sqlite_driver::query("DELETE FROM cloud_library_versions WHERE document_id=?")
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await,
         )?;
         db(
-            sqlx::query("DELETE FROM cloud_library_documents WHERE id=?")
+            crate::sqlite_driver::query("DELETE FROM cloud_library_documents WHERE id=?")
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await,
@@ -405,7 +412,7 @@ impl LibraryRepository for SqliteLibraryRepository {
     }
 
     async fn owned(&self, user: &str, id: Uuid) -> Result<bool, LibraryStoreError> {
-        db(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind IN ('template','profile'))")
+        db(crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind IN ('template','profile'))")
             .bind(id.to_string())
             .bind(user)
             .fetch_one(&self.pool)
@@ -422,12 +429,14 @@ impl LibraryRepository for SqliteLibraryRepository {
             "{} WHERE d.id=? AND d.owner_user_id=? AND v.revision>? ORDER BY v.revision LIMIT 51",
             private_select()
         );
-        let rows = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.to_string())
-            .bind(user)
-            .bind(after)
-            .fetch_all(&self.pool)
-            .await)?;
+        let rows = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(id.to_string())
+                .bind(user)
+                .bind(after)
+                .fetch_all(&self.pool)
+                .await,
+        )?;
         Ok(rows.iter().map(|row| document_record(row, true)).collect())
     }
 
@@ -438,19 +447,21 @@ impl LibraryRepository for SqliteLibraryRepository {
         revision: i64,
     ) -> Result<LibraryDocumentRecord, LibraryStoreError> {
         let sql = format!("{} WHERE d.id=? AND d.owner_user_id=? AND d.kind IN ('template','profile') AND v.revision=?", private_select());
-        let row = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.to_string())
-            .bind(user)
-            .bind(revision)
-            .fetch_optional(&self.pool)
-            .await)?
+        let row = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(id.to_string())
+                .bind(user)
+                .bind(revision)
+                .fetch_optional(&self.pool)
+                .await,
+        )?
         .ok_or(LibraryStoreError::NotFound)?;
         Ok(document_record(&row, true))
     }
 
     async fn submit(&self, user: &str, id: Uuid, revision: i64) -> Result<bool, LibraryStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let row = db(sqlx::query("SELECT d.kind,v.status,v.sha256,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.owner_user_id=? AND d.kind IN ('template','profile') AND v.revision=?")
+        let row = db(crate::sqlite_driver::query("SELECT d.kind,v.status,v.sha256,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.owner_user_id=? AND d.kind IN ('template','profile') AND v.revision=?")
             .bind(id.to_string())
             .bind(user)
             .bind(revision)
@@ -469,7 +480,7 @@ impl LibraryRepository for SqliteLibraryRepository {
             "draft" => (),
             _ => return Err(LibraryStoreError::Conflict),
         }
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "UPDATE cloud_library_versions SET status='pending' WHERE document_id=? AND revision=?",
         )
         .bind(id.to_string())
@@ -487,15 +498,17 @@ impl LibraryRepository for SqliteLibraryRepository {
     ) -> Result<Vec<LibraryDocumentRecord>, LibraryStoreError> {
         let sql = format!("{} AND v.revision=d.published_revision WHERE v.status='published' AND (? IS NULL OR d.id>?) AND (? IS NULL OR d.kind=?) AND (? IS NULL OR instr(lower(v.title),lower(?))>0) ORDER BY d.id LIMIT 51", public_select());
         let after = page.after.map(|id| id.to_string());
-        let rows = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(after.clone())
-            .bind(after)
-            .bind(page.kind.clone())
-            .bind(page.kind)
-            .bind(page.q.clone())
-            .bind(page.q)
-            .fetch_all(&self.pool)
-            .await)?;
+        let rows = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(after.clone())
+                .bind(after)
+                .bind(page.kind.clone())
+                .bind(page.kind)
+                .bind(page.q.clone())
+                .bind(page.q)
+                .fetch_all(&self.pool)
+                .await,
+        )?;
         Ok(rows.iter().map(|row| document_record(row, false)).collect())
     }
 
@@ -504,10 +517,12 @@ impl LibraryRepository for SqliteLibraryRepository {
             "{} AND v.revision=d.published_revision WHERE d.id=? AND v.status='published'",
             public_select()
         );
-        let row = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await)?
+        let row = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await,
+        )?
         .ok_or(LibraryStoreError::NotFound)?;
         Ok(document_record(&row, false))
     }
@@ -521,11 +536,13 @@ impl LibraryRepository for SqliteLibraryRepository {
             "{} WHERE d.id=? AND v.revision=? AND v.status='published'",
             public_select()
         );
-        let row = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.to_string())
-            .bind(revision)
-            .fetch_optional(&self.pool)
-            .await)?
+        let row = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(id.to_string())
+                .bind(revision)
+                .fetch_optional(&self.pool)
+                .await,
+        )?
         .ok_or(LibraryStoreError::NotFound)?;
         Ok(document_record(&row, false))
     }
@@ -539,13 +556,13 @@ impl LibraryRepository for SqliteLibraryRepository {
         let mut tx = self.begin_immediate().await?;
         owner_lock(&mut tx, user).await?;
         let source = if let Some(revision) = revision {
-            db(sqlx::query("SELECT d.kind,d.slug,v.revision,v.sha256,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=? WHERE d.id=? AND d.kind IN ('template','profile') AND v.status='published'")
+            db(crate::sqlite_driver::query("SELECT d.kind,d.slug,v.revision,v.sha256,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=? WHERE d.id=? AND d.kind IN ('template','profile') AND v.status='published'")
                 .bind(revision)
                 .bind(source_id.to_string())
                 .fetch_optional(&mut *tx)
                 .await)?
         } else {
-            db(sqlx::query("SELECT d.kind,d.slug,v.revision,v.sha256,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=? AND d.kind IN ('template','profile') AND v.status='published'")
+            db(crate::sqlite_driver::query("SELECT d.kind,d.slug,v.revision,v.sha256,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=? AND d.kind IN ('template','profile') AND v.status='published'")
                 .bind(source_id.to_string())
                 .fetch_optional(&mut *tx)
                 .await)?
@@ -558,7 +575,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         if !valid_identity(&kind, &source.get::<String, _>("sha256"), &document) {
             return Err(LibraryStoreError::CorruptIdentity);
         }
-        let count: i64 = db(sqlx::query_scalar("SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=? AND kind IN ('template','profile')")
+        let count: i64 = db(crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_library_documents WHERE owner_user_id=? AND kind IN ('template','profile')")
             .bind(user)
             .fetch_one(&mut *tx)
             .await)?;
@@ -567,7 +584,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         }
         quota(&mut tx, user, &document).await?;
         let fork = Uuid::new_v4();
-        let created = db(sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,fork_of_document,fork_of_revision,created_at) VALUES(?,?,?,?,1,?,?,?) ON CONFLICT(owner_user_id,kind,slug) DO NOTHING")
+        let created = db(crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,fork_of_document,fork_of_revision,created_at) VALUES(?,?,?,?,1,?,?,?) ON CONFLICT(owner_user_id,kind,slug) DO NOTHING")
             .bind(fork.to_string())
             .bind(user)
             .bind(&kind)
@@ -600,16 +617,18 @@ impl LibraryRepository for SqliteLibraryRepository {
         require_reviewer(&mut tx, reviewer).await?;
         let sql = "SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document,NULL AS fork_of_document,NULL AS fork_of_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE v.status='pending' AND d.owner_user_id<>? AND (? IS NULL OR d.id>?) AND (? IS NULL OR d.kind=?) AND (? IS NULL OR instr(lower(v.title),lower(?))>0) ORDER BY d.id,v.revision";
         let after = page.after.map(|id| id.to_string());
-        let rows = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(reviewer)
-            .bind(after.clone())
-            .bind(after)
-            .bind(page.kind.clone())
-            .bind(page.kind)
-            .bind(page.q.clone())
-            .bind(page.q)
-            .fetch_all(&mut *tx)
-            .await)?;
+        let rows = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(reviewer)
+                .bind(after.clone())
+                .bind(after)
+                .bind(page.kind.clone())
+                .bind(page.kind)
+                .bind(page.q.clone())
+                .bind(page.q)
+                .fetch_all(&mut *tx)
+                .await,
+        )?;
         db(tx.commit().await)?;
         let mut seen = std::collections::HashSet::new();
         Ok(rows
@@ -630,7 +649,7 @@ impl LibraryRepository for SqliteLibraryRepository {
     ) -> Result<(), LibraryStoreError> {
         let mut tx = self.begin_immediate().await?;
         require_reviewer(&mut tx, reviewer).await?;
-        let row = db(sqlx::query("SELECT d.owner_user_id,v.status,v.document,v.sha256,d.kind,d.published_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND v.revision=?")
+        let row = db(crate::sqlite_driver::query("SELECT d.owner_user_id,v.status,v.document,v.sha256,d.kind,d.published_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND v.revision=?")
             .bind(id.to_string())
             .bind(revision)
             .fetch_optional(&mut *tx)
@@ -650,7 +669,7 @@ impl LibraryRepository for SqliteLibraryRepository {
             return Err(LibraryStoreError::CorruptIdentity);
         }
         let status = if approve { "published" } else { "rejected" };
-        db(sqlx::query("UPDATE cloud_library_versions SET status=?,reviewed_by=?,reason=? WHERE document_id=? AND revision=?")
+        db(crate::sqlite_driver::query("UPDATE cloud_library_versions SET status=?,reviewed_by=?,reason=? WHERE document_id=? AND revision=?")
             .bind(status)
             .bind(reviewer)
             .bind(reason)
@@ -663,13 +682,13 @@ impl LibraryRepository for SqliteLibraryRepository {
                 .get::<Option<i64>, _>("published_revision")
                 .is_none_or(|current| revision > current)
         {
-            db(
-                sqlx::query("UPDATE cloud_library_documents SET published_revision=? WHERE id=?")
-                    .bind(revision)
-                    .bind(id.to_string())
-                    .execute(&mut *tx)
-                    .await,
-            )?;
+            db(crate::sqlite_driver::query(
+                "UPDATE cloud_library_documents SET published_revision=? WHERE id=?",
+            )
+            .bind(revision)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await)?;
         }
         audit(
             &mut tx,
@@ -697,7 +716,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         if moderator {
             require_reviewer(&mut tx, user).await?;
         }
-        let row = db(sqlx::query("SELECT d.owner_user_id,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.kind IN ('template','profile') AND v.revision=?")
+        let row = db(crate::sqlite_driver::query("SELECT d.owner_user_id,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.kind IN ('template','profile') AND v.revision=?")
             .bind(id.to_string())
             .bind(revision)
             .fetch_optional(&mut *tx)
@@ -707,13 +726,13 @@ impl LibraryRepository for SqliteLibraryRepository {
             return Err(LibraryStoreError::NotFound);
         }
         if row.get::<String, _>("status") != "withdrawn" {
-            db(sqlx::query("UPDATE cloud_library_versions SET status='withdrawn',reason=? WHERE document_id=? AND revision=?")
+            db(crate::sqlite_driver::query("UPDATE cloud_library_versions SET status='withdrawn',reason=? WHERE document_id=? AND revision=?")
                 .bind(reason)
                 .bind(id.to_string())
                 .bind(revision)
                 .execute(&mut *tx)
                 .await)?;
-            db(sqlx::query("UPDATE cloud_library_documents SET published_revision=NULL WHERE id=? AND published_revision=?")
+            db(crate::sqlite_driver::query("UPDATE cloud_library_documents SET published_revision=NULL WHERE id=? AND published_revision=?")
                 .bind(id.to_string())
                 .bind(revision)
                 .execute(&mut *tx)
@@ -726,10 +745,12 @@ impl LibraryRepository for SqliteLibraryRepository {
     async fn export(&self, user: &str) -> Result<Vec<LibraryDocumentRecord>, LibraryStoreError> {
         let mut tx = db(self.pool.begin().await)?;
         let sql = format!("{} WHERE d.owner_user_id=? AND d.kind IN ('template','profile') ORDER BY d.id,v.revision LIMIT 10001", private_select());
-        let rows = db(sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(user)
-            .fetch_all(&mut *tx)
-            .await)?;
+        let rows = db(
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(user)
+                .fetch_all(&mut *tx)
+                .await,
+        )?;
         if rows.len() > 10000 {
             return Err(LibraryStoreError::PayloadTooLarge);
         }
@@ -741,9 +762,9 @@ impl LibraryRepository for SqliteLibraryRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{migrate_library_documents, migrate_library_support};
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -754,16 +775,18 @@ mod tests {
         migrate_library_documents(&pool).await.unwrap();
         migrate_library_support(&pool).await.unwrap();
         for user in ["owner", "other", "reviewer"] {
-            sqlx::query("INSERT INTO \"user\"(id) VALUES(?)")
+            crate::sqlite_driver::query("INSERT INTO \"user\"(id) VALUES(?)")
                 .bind(user)
                 .execute(&pool)
                 .await
                 .unwrap();
         }
-        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES('reviewer','moderator')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_account_roles(user_id,role) VALUES('reviewer','moderator')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
 

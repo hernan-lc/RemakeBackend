@@ -1,6 +1,6 @@
 //! SQLite remote-control persistence primitives.
+use crate::sqlite_driver::SqlitePool;
 use chrono::{DateTime, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::remote::{
@@ -47,7 +47,7 @@ pub async fn active_session_ids_for_owner(
     owner_user_id: &str,
     limit: i64,
 ) -> Result<Vec<Uuid>, RemoteStoreError> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    let rows: Vec<String> = crate::sqlite_driver::query_scalar(
         "SELECT s.id FROM cloud_remote_sessions s JOIN cloud_remote_hosts h ON h.id=s.host_id WHERE h.owner_user_id=? AND s.status='active' ORDER BY s.opened_at DESC LIMIT ?",
     )
     .bind(owner_user_id)
@@ -62,7 +62,7 @@ pub async fn search_remote_people(
     pattern: &str,
     exclude_user_id: &str,
 ) -> Result<Vec<RemotePersonSearchRow>, RemoteStoreError> {
-    let rows = sqlx::query(
+    let rows = crate::sqlite_driver::query(
         "SELECT * FROM (SELECT id,substr(substr(email,1,instr(email,'@')-1),1,128) AS nickname,count(*) OVER (PARTITION BY lower(substr(email,1,instr(email,'@')-1)))>1 AS ambiguous FROM \"user\" WHERE lower(substr(email,1,instr(email,'@')-1)) LIKE ?) candidates WHERE id<>? ORDER BY lower(nickname),id LIMIT 10",
     )
     .bind(pattern)
@@ -81,7 +81,7 @@ pub async fn search_remote_people(
 
 async fn begin_read_consistent(
     pool: &SqlitePool,
-) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, RemoteStoreError> {
+) -> Result<crate::sqlite_driver::Transaction<'static>, RemoteStoreError> {
     Ok(pool.begin().await?)
 }
 
@@ -91,7 +91,7 @@ pub async fn peer_memberships_snapshot(
     device_id: Uuid,
 ) -> Result<Option<Vec<RemotePeerMembershipRow>>, RemoteStoreError> {
     let mut tx = begin_read_consistent(pool).await?;
-    let owned: Option<String> = sqlx::query_scalar("SELECT id FROM cloud_remote_devices WHERE id=? AND owner_user_id=? AND kind='controller' AND status='active'")
+    let owned: Option<String> = crate::sqlite_driver::query_scalar("SELECT id FROM cloud_remote_devices WHERE id=? AND owner_user_id=? AND kind='controller' AND status='active'")
         .bind(device_id.to_string())
         .bind(owner_user_id)
         .fetch_optional(&mut *tx)
@@ -99,7 +99,7 @@ pub async fn peer_memberships_snapshot(
     if owned.is_none() {
         return Ok(None);
     }
-    let rows = sqlx::query("SELECT h.id,h.name,g.role,g.policy,substr(substr(u.email,1,instr(u.email,'@')-1),1,128) AS owner_nickname FROM cloud_remote_grants g JOIN cloud_remote_hosts h ON h.id=g.host_id JOIN \"user\" u ON u.id=h.owner_user_id WHERE g.device_id=? AND g.status='active' AND g.confirmed_revision=g.revision AND h.status='active' ORDER BY h.id LIMIT 65")
+    let rows = crate::sqlite_driver::query("SELECT h.id,h.name,g.role,g.policy,substr(substr(u.email,1,instr(u.email,'@')-1),1,128) AS owner_nickname FROM cloud_remote_grants g JOIN cloud_remote_hosts h ON h.id=g.host_id JOIN \"user\" u ON u.id=h.owner_user_id WHERE g.device_id=? AND g.status='active' AND g.confirmed_revision=g.revision AND h.status='active' ORDER BY h.id LIMIT 65")
         .bind(device_id.to_string())
         .fetch_all(&mut *tx)
         .await?;
@@ -123,16 +123,17 @@ pub async fn peer_authorizations_snapshot(
     host_id: Uuid,
 ) -> Result<Option<(String, Vec<RemotePeerAuthorizationRow>)>, RemoteStoreError> {
     let mut tx = begin_read_consistent(pool).await?;
-    let host_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?")
-            .bind(host_id.to_string())
-            .bind(owner_user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let host_status: Option<String> = crate::sqlite_driver::query_scalar(
+        "SELECT status FROM cloud_remote_hosts WHERE id=? AND owner_user_id=?",
+    )
+    .bind(host_id.to_string())
+    .bind(owner_user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some(host_status) = host_status else {
         return Ok(None);
     };
-    let rows = sqlx::query("SELECT g.id,g.device_id,g.role,g.policy,g.status,g.revision,g.confirmed_revision,d.label,d.status AS device_status,p.endpoint_id FROM cloud_remote_grants g JOIN cloud_remote_devices d ON d.id=g.device_id LEFT JOIN cloud_remote_peer_endpoints p ON p.device_id=d.id WHERE g.host_id=? ORDER BY g.id LIMIT 257")
+    let rows = crate::sqlite_driver::query("SELECT g.id,g.device_id,g.role,g.policy,g.status,g.revision,g.confirmed_revision,d.label,d.status AS device_status,p.endpoint_id FROM cloud_remote_grants g JOIN cloud_remote_devices d ON d.id=g.device_id LEFT JOIN cloud_remote_peer_endpoints p ON p.device_id=d.id WHERE g.host_id=? ORDER BY g.id LIMIT 257")
         .bind(host_id.to_string())
         .fetch_all(&mut *tx)
         .await?;
@@ -163,7 +164,7 @@ pub async fn peer_grant_binding_exists(
     device_id: Uuid,
     revision: i64,
 ) -> Result<bool, RemoteStoreError> {
-    let found: Option<String> = sqlx::query_scalar("SELECT g.id FROM cloud_remote_grants g JOIN cloud_remote_hosts h ON h.id=g.host_id JOIN cloud_remote_devices d ON d.host_id=h.id WHERE g.id=? AND h.id=? AND h.owner_user_id=? AND h.status='active' AND d.id=? AND d.owner_user_id=? AND d.kind='host' AND d.status='active' AND g.revision=? AND g.status IN ('pendingHost','active')")
+    let found: Option<String> = crate::sqlite_driver::query_scalar("SELECT g.id FROM cloud_remote_grants g JOIN cloud_remote_hosts h ON h.id=g.host_id JOIN cloud_remote_devices d ON d.host_id=h.id WHERE g.id=? AND h.id=? AND h.owner_user_id=? AND h.status='active' AND d.id=? AND d.owner_user_id=? AND d.kind='host' AND d.status='active' AND g.revision=? AND g.status IN ('pendingHost','active')")
         .bind(grant_id.to_string())
         .bind(host_id.to_string())
         .bind(owner_user_id)
@@ -194,7 +195,7 @@ where
         PeerGrantConfirmError::Database
     };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(database)?;
-    let device = sqlx::query("SELECT d.public_key FROM cloud_remote_devices d JOIN cloud_remote_hosts h ON h.id=d.host_id WHERE h.id=? AND h.owner_user_id=? AND h.status='active' AND d.id=? AND d.owner_user_id=? AND d.kind='host' AND d.status='active'")
+    let device = crate::sqlite_driver::query("SELECT d.public_key FROM cloud_remote_devices d JOIN cloud_remote_hosts h ON h.id=d.host_id WHERE h.id=? AND h.owner_user_id=? AND h.status='active' AND d.id=? AND d.owner_user_id=? AND d.kind='host' AND d.status='active'")
         .bind(host_id.to_string())
         .bind(owner_user_id)
         .bind(device_id.to_string())
@@ -202,7 +203,7 @@ where
         .await
         .map_err(database)?
         .ok_or(PeerGrantConfirmError::NotFound)?;
-    let challenge = sqlx::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='peer-grant' AND consumed_at IS NULL AND expires_at>?")
+    let challenge = crate::sqlite_driver::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='peer-grant' AND consumed_at IS NULL AND expires_at>?")
         .bind(challenge_id.to_string())
         .bind(owner_user_id)
         .bind(now())
@@ -221,7 +222,7 @@ where
     ) {
         return Err(PeerGrantConfirmError::Unauthorized);
     }
-    let updated = sqlx::query("UPDATE cloud_remote_grants SET status='active',confirmed_revision=revision,updated_at=? WHERE id=? AND host_id=? AND revision=? AND status IN ('pendingHost','active')")
+    let updated = crate::sqlite_driver::query("UPDATE cloud_remote_grants SET status='active',confirmed_revision=revision,updated_at=? WHERE id=? AND host_id=? AND revision=? AND status IN ('pendingHost','active')")
         .bind(now())
         .bind(grant_id.to_string())
         .bind(host_id.to_string())
@@ -232,7 +233,7 @@ where
     if updated.rows_affected() != 1 {
         return Err(PeerGrantConfirmError::Conflict);
     }
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
+    crate::sqlite_driver::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
         .bind(now())
         .bind(challenge_id.to_string())
         .execute(&mut *tx)
@@ -249,7 +250,7 @@ pub async fn check_remote_ticket_binding(
     device_id: Uuid,
     role: &str,
 ) -> Result<(), RemoteTicketBindingError> {
-    let device = sqlx::query(
+    let device = crate::sqlite_driver::query(
         "SELECT kind,host_id,status FROM cloud_remote_devices WHERE id=? AND owner_user_id=?",
     )
     .bind(device_id.to_string())
@@ -261,12 +262,14 @@ pub async fn check_remote_ticket_binding(
     if device.get::<String, _>("status") != "active" {
         return Err(RemoteTicketBindingError::Forbidden);
     }
-    let host = sqlx::query("SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=?")
-        .bind(host_id.to_string())
-        .fetch_optional(pool)
-        .await
-        .map_err(ticket_binding_database)?
-        .ok_or(RemoteTicketBindingError::NotFound)?;
+    let host = crate::sqlite_driver::query(
+        "SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=?",
+    )
+    .bind(host_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(ticket_binding_database)?
+    .ok_or(RemoteTicketBindingError::NotFound)?;
     if role == "host" && host.get::<String, _>("owner_user_id") != owner_user_id {
         return Err(RemoteTicketBindingError::NotFound);
     }
@@ -285,7 +288,7 @@ pub async fn check_remote_ticket_binding(
             if device.get::<String, _>("kind") != "controller" {
                 return Err(RemoteTicketBindingError::Forbidden);
             }
-            let grant: Option<String> = sqlx::query_scalar("SELECT id FROM cloud_remote_grants WHERE host_id=? AND device_id=? AND status='active' AND requester_user_id=?")
+            let grant: Option<String> = crate::sqlite_driver::query_scalar("SELECT id FROM cloud_remote_grants WHERE host_id=? AND device_id=? AND status='active' AND requester_user_id=?")
                 .bind(host_id.to_string())
                 .bind(device_id.to_string())
                 .bind(owner_user_id)
@@ -321,7 +324,7 @@ where
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(ticket_issue_database)?;
-    let challenge = sqlx::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='ticket' AND consumed_at IS NULL AND expires_at>?")
+    let challenge = crate::sqlite_driver::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='ticket' AND consumed_at IS NULL AND expires_at>?")
         .bind(challenge_id.to_string())
         .bind(owner_user_id)
         .bind(now())
@@ -334,7 +337,7 @@ where
     if stored != expected_binding_digest {
         return Err(RemoteTicketIssueError::InvalidRequest);
     }
-    let device = sqlx::query("SELECT kind,host_id,status,public_key FROM cloud_remote_devices WHERE id=? AND owner_user_id=?")
+    let device = crate::sqlite_driver::query("SELECT kind,host_id,status,public_key FROM cloud_remote_devices WHERE id=? AND owner_user_id=?")
         .bind(device_id.to_string())
         .bind(owner_user_id)
         .fetch_optional(&mut *tx)
@@ -344,12 +347,14 @@ where
     if device.get::<String, _>("status") != "active" {
         return Err(RemoteTicketIssueError::Forbidden);
     }
-    let host = sqlx::query("SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=?")
-        .bind(host_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(ticket_issue_database)?
-        .ok_or(RemoteTicketIssueError::NotFound)?;
+    let host = crate::sqlite_driver::query(
+        "SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=?",
+    )
+    .bind(host_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ticket_issue_database)?
+    .ok_or(RemoteTicketIssueError::NotFound)?;
     if role == "host" && host.get::<String, _>("owner_user_id") != owner_user_id {
         return Err(RemoteTicketIssueError::NotFound);
     }
@@ -372,7 +377,7 @@ where
             if device.get::<String, _>("kind") != "controller" {
                 return Err(RemoteTicketIssueError::Forbidden);
             }
-            let grant = sqlx::query("SELECT id,revision FROM cloud_remote_grants WHERE host_id=? AND device_id=? AND status='active' AND requester_user_id=?")
+            let grant = crate::sqlite_driver::query("SELECT id,revision FROM cloud_remote_grants WHERE host_id=? AND device_id=? AND status='active' AND requester_user_id=?")
                 .bind(host_id.to_string())
                 .bind(device_id.to_string())
                 .bind(owner_user_id)
@@ -386,7 +391,7 @@ where
             )
         }
     };
-    sqlx::query("INSERT INTO cloud_remote_tickets(id,token_sha256,role,owner_user_id,host_id,device_id,grant_id,grant_revision,expires_at) VALUES(?,?,?,?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_remote_tickets(id,token_sha256,role,owner_user_id,host_id,device_id,grant_id,grant_revision,expires_at) VALUES(?,?,?,?,?,?,?,?,?)")
         .bind(ticket_id.to_string())
         .bind(token_sha256)
         .bind(role)
@@ -399,7 +404,7 @@ where
         .execute(&mut *tx)
         .await
         .map_err(ticket_issue_database)?;
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
+    crate::sqlite_driver::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
         .bind(now())
         .bind(challenge_id.to_string())
         .execute(&mut *tx)
@@ -418,7 +423,7 @@ pub async fn peer_device_binding_exists(
     owner_user_id: &str,
     device_id: Uuid,
 ) -> Result<bool, RemoteStoreError> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_remote_devices d LEFT JOIN cloud_remote_hosts h ON h.id=d.host_id WHERE d.id=? AND d.owner_user_id=? AND d.status='active' AND (d.kind='controller' OR h.status='active'))")
+    crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_remote_devices d LEFT JOIN cloud_remote_hosts h ON h.id=d.host_id WHERE d.id=? AND d.owner_user_id=? AND d.status='active' AND (d.kind='controller' OR h.status='active'))")
         .bind(device_id.to_string())
         .bind(owner_user_id)
         .fetch_one(pool)
@@ -426,7 +431,7 @@ pub async fn peer_device_binding_exists(
         .map_err(Into::into)
 }
 
-fn peer_endpoint_row(row: &sqlx::sqlite::SqliteRow) -> RemotePeerEndpointRow {
+fn peer_endpoint_row(row: &crate::sqlite_driver::SqliteRow) -> RemotePeerEndpointRow {
     RemotePeerEndpointRow {
         device_id: uuid(row.get("device_id")),
         endpoint_id: row.get("endpoint_id"),
@@ -443,7 +448,7 @@ pub async fn own_peer_endpoint(
     owner_user_id: &str,
     device_id: Uuid,
 ) -> Result<Option<RemotePeerEndpointRow>, RemoteStoreError> {
-    let row = sqlx::query("SELECT p.device_id,p.endpoint_id,p.addresses,p.relay_urls,p.revision,p.expires_at,d.kind FROM cloud_remote_peer_endpoints p JOIN cloud_remote_devices d ON d.id=p.device_id WHERE d.id=? AND d.owner_user_id=? AND d.status='active'")
+    let row = crate::sqlite_driver::query("SELECT p.device_id,p.endpoint_id,p.addresses,p.relay_urls,p.revision,p.expires_at,d.kind FROM cloud_remote_peer_endpoints p JOIN cloud_remote_devices d ON d.id=p.device_id WHERE d.id=? AND d.owner_user_id=? AND d.status='active'")
         .bind(device_id.to_string())
         .bind(owner_user_id)
         .fetch_optional(pool)
@@ -471,7 +476,7 @@ where
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(peer_publish_database)?;
-    let device = sqlx::query(
+    let device = crate::sqlite_driver::query(
         "SELECT public_key,status FROM cloud_remote_devices WHERE id=? AND owner_user_id=?",
     )
     .bind(device_id.to_string())
@@ -483,7 +488,7 @@ where
     if device.get::<String, _>("status") != "active" {
         return Err(PeerPublishError::Forbidden);
     }
-    let challenge = sqlx::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='peer' AND consumed_at IS NULL AND expires_at>?")
+    let challenge = crate::sqlite_driver::query("SELECT nonce,binding_sha256 FROM cloud_remote_challenges WHERE id=? AND owner_user_id=? AND purpose='peer' AND consumed_at IS NULL AND expires_at>?")
         .bind(challenge_id.to_string())
         .bind(owner_user_id)
         .bind(now())
@@ -502,7 +507,7 @@ where
     ) {
         return Err(PeerPublishError::Unauthorized);
     }
-    let existing = sqlx::query(
+    let existing = crate::sqlite_driver::query(
         "SELECT endpoint_id,revision FROM cloud_remote_peer_endpoints WHERE device_id=?",
     )
     .bind(device_id.to_string())
@@ -526,7 +531,7 @@ where
             return Err(PeerPublishError::Conflict);
         }
         let revision = expected_revision + 1;
-        sqlx::query("UPDATE cloud_remote_peer_endpoints SET addresses=?,relay_urls=?,revision=?,expires_at=?,relay_authorized_until=?,updated_at=? WHERE device_id=?")
+        crate::sqlite_driver::query("UPDATE cloud_remote_peer_endpoints SET addresses=?,relay_urls=?,revision=?,expires_at=?,relay_authorized_until=?,updated_at=? WHERE device_id=?")
             .bind(addresses_text)
             .bind(relays_text)
             .bind(revision)
@@ -542,7 +547,7 @@ where
         if expected_revision != 0 {
             return Err(PeerPublishError::Conflict);
         }
-        sqlx::query("INSERT INTO cloud_remote_peer_endpoints(device_id,endpoint_id,addresses,relay_urls,revision,expires_at,relay_authorized_until,updated_at) VALUES(?,?,?,?,1,?,?,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_remote_peer_endpoints(device_id,endpoint_id,addresses,relay_urls,revision,expires_at,relay_authorized_until,updated_at) VALUES(?,?,?,?,1,?,?,?)")
             .bind(device_id.to_string())
             .bind(endpoint_id)
             .bind(addresses_text)
@@ -561,7 +566,7 @@ where
             })?;
         1
     };
-    sqlx::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
+    crate::sqlite_driver::query("UPDATE cloud_remote_challenges SET consumed_at=? WHERE id=?")
         .bind(now())
         .bind(challenge_id.to_string())
         .execute(&mut *tx)
@@ -577,7 +582,7 @@ pub async fn discover_peer_endpoints(
     host_id: Uuid,
 ) -> Result<Vec<RemotePeerEndpointRow>, RemoteStoreError> {
     let mut tx = begin_read_consistent(pool).await?;
-    let host_owner: Option<String> = sqlx::query_scalar(
+    let host_owner: Option<String> = crate::sqlite_driver::query_scalar(
         "SELECT owner_user_id FROM cloud_remote_hosts WHERE id=? AND status='active'",
     )
     .bind(host_id.to_string())
@@ -587,7 +592,7 @@ pub async fn discover_peer_endpoints(
     let admitted: Option<String> = if is_owner {
         Some(host_id.to_string())
     } else {
-        sqlx::query_scalar("SELECT g.id FROM cloud_remote_grants g JOIN cloud_remote_devices d ON d.id=g.device_id WHERE g.host_id=? AND g.requester_user_id=? AND g.status='active' AND g.confirmed_revision=g.revision AND d.status='active' LIMIT 1")
+        crate::sqlite_driver::query_scalar("SELECT g.id FROM cloud_remote_grants g JOIN cloud_remote_devices d ON d.id=g.device_id WHERE g.host_id=? AND g.requester_user_id=? AND g.status='active' AND g.confirmed_revision=g.revision AND d.status='active' LIMIT 1")
             .bind(host_id.to_string())
             .bind(owner_user_id)
             .fetch_optional(&mut *tx)
@@ -598,7 +603,7 @@ pub async fn discover_peer_endpoints(
         return Ok(Vec::new());
     }
     let now_value = now();
-    let mut rows = sqlx::query("SELECT p.device_id,p.endpoint_id,p.addresses,p.relay_urls,p.revision,p.expires_at,d.kind FROM cloud_remote_peer_endpoints p JOIN cloud_remote_devices d ON d.id=p.device_id WHERE d.host_id=? AND d.kind='host' AND d.status='active' AND p.expires_at>? AND (NOT EXISTS(SELECT 1 FROM cloud_relay_leases l WHERE l.resource_kind='host' AND l.resource_id=? AND l.expires_at>? AND l.device_id IS NOT NULL) OR d.id=(SELECT l.device_id FROM cloud_relay_leases l WHERE l.resource_kind='host' AND l.resource_id=? AND l.expires_at>?)) ORDER BY d.id LIMIT 1")
+    let mut rows = crate::sqlite_driver::query("SELECT p.device_id,p.endpoint_id,p.addresses,p.relay_urls,p.revision,p.expires_at,d.kind FROM cloud_remote_peer_endpoints p JOIN cloud_remote_devices d ON d.id=p.device_id WHERE d.host_id=? AND d.kind='host' AND d.status='active' AND p.expires_at>? AND (NOT EXISTS(SELECT 1 FROM cloud_relay_leases l WHERE l.resource_kind='host' AND l.resource_id=? AND l.expires_at>? AND l.device_id IS NOT NULL) OR d.id=(SELECT l.device_id FROM cloud_relay_leases l WHERE l.resource_kind='host' AND l.resource_id=? AND l.expires_at>?)) ORDER BY d.id LIMIT 1")
         .bind(host_id.to_string())
         .bind(&now_value)
         .bind(host_id.to_string())
@@ -607,7 +612,7 @@ pub async fn discover_peer_endpoints(
         .bind(&now_value)
         .fetch_all(&mut *tx)
         .await?;
-    let controllers = sqlx::query("SELECT p.device_id,p.endpoint_id,p.addresses,p.relay_urls,p.revision,p.expires_at,d.kind FROM cloud_remote_peer_endpoints p JOIN cloud_remote_devices d ON d.id=p.device_id JOIN cloud_remote_grants g ON g.device_id=d.id WHERE g.host_id=? AND d.kind='controller' AND d.status='active' AND g.status='active' AND g.confirmed_revision=g.revision AND p.expires_at>? AND (d.owner_user_id=? OR ?) ORDER BY d.id LIMIT 63")
+    let controllers = crate::sqlite_driver::query("SELECT p.device_id,p.endpoint_id,p.addresses,p.relay_urls,p.revision,p.expires_at,d.kind FROM cloud_remote_peer_endpoints p JOIN cloud_remote_devices d ON d.id=p.device_id JOIN cloud_remote_grants g ON g.device_id=d.id WHERE g.host_id=? AND d.kind='controller' AND d.status='active' AND g.status='active' AND g.confirmed_revision=g.revision AND p.expires_at>? AND (d.owner_user_id=? OR ?) ORDER BY d.id LIMIT 63")
         .bind(host_id.to_string())
         .bind(&now_value)
         .bind(owner_user_id)

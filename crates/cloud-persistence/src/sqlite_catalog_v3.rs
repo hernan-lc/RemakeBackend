@@ -1,7 +1,7 @@
 //! SQLite implementation of the visual catalog (v3) read projections.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::catalog_v3::{
@@ -28,7 +28,7 @@ fn json_value(value: Option<String>) -> Value {
         .unwrap_or_else(|| Value::Object(Default::default()))
 }
 
-fn plugin_row(row: &sqlx::sqlite::SqliteRow) -> CatalogV3PluginRow {
+fn plugin_row(row: &crate::sqlite_driver::SqliteRow) -> CatalogV3PluginRow {
     CatalogV3PluginRow {
         plugin_id: row.get("plugin_id"),
         version: row.get("version"),
@@ -52,7 +52,7 @@ fn plugin_row(row: &sqlx::sqlite::SqliteRow) -> CatalogV3PluginRow {
     }
 }
 
-fn document_row(row: &sqlx::sqlite::SqliteRow) -> CatalogV3DocumentRow {
+fn document_row(row: &crate::sqlite_driver::SqliteRow) -> CatalogV3DocumentRow {
     let id: String = row.get("id");
     CatalogV3DocumentRow {
         id: parse_uuid(&id),
@@ -82,7 +82,7 @@ impl SqliteCatalogV3Repository {
 #[async_trait]
 impl CatalogV3Repository for SqliteCatalogV3Repository {
     async fn active_generation(&self) -> Result<Option<i64>, CatalogV3StoreError> {
-        db(sqlx::query_scalar(
+        db(crate::sqlite_driver::query_scalar(
             "SELECT generation FROM cloud_registry_generations WHERE status='active'",
         )
         .fetch_optional(&self.pool)
@@ -110,7 +110,9 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
             sql.push_str(" AND (g.target=? OR g.target='any')");
         }
         sql.push_str(" ORDER BY g.plugin_id LIMIT ?");
-        let mut statement = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(generation);
+        let mut statement =
+            crate::sqlite_driver::query_scalar(crate::sqlite_driver::AssertSqlSafe(sql))
+                .bind(generation);
         if let Some(after) = after {
             statement = statement.bind(after);
         }
@@ -143,7 +145,8 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
             sql.push_str(" AND (g.target=? OR g.target='any')");
         }
         sql.push_str(" ORDER BY g.plugin_id,g.version,g.target");
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(generation);
+        let mut statement =
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql)).bind(generation);
         for id in ids {
             statement = statement.bind(id);
         }
@@ -169,7 +172,8 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
             sql.push_str(" AND (instr(lower(v.title),lower(?))>0 OR instr(lower(coalesce(json_extract(v.document,'$.description'),'')),lower(?))>0)");
         }
         sql.push_str(" ORDER BY d.id LIMIT ?");
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(kind);
+        let mut statement =
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql)).bind(kind);
         if let Some(after) = after {
             statement = statement.bind(after.to_string());
         }
@@ -185,7 +189,7 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
         id: Uuid,
         kind: &str,
     ) -> Result<Option<CatalogV3DocumentRow>, CatalogV3StoreError> {
-        let row = db(sqlx::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=? AND d.kind=? AND v.status='published'")
+        let row = db(crate::sqlite_driver::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=? AND d.kind=? AND v.status='published'")
             .bind(id.to_string())
             .bind(kind)
             .fetch_optional(&self.pool)
@@ -212,7 +216,8 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
             sql.push_str(" AND instr(lower(v.title),lower(?))>0");
         }
         sql.push_str(" ORDER BY d.id LIMIT ?");
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(owner);
+        let mut statement =
+            crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(sql)).bind(owner);
         if let Some(after) = after {
             statement = statement.bind(after.to_string());
         }
@@ -231,7 +236,7 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
         owner: &str,
         id: Uuid,
     ) -> Result<Option<CatalogV3DocumentRow>, CatalogV3StoreError> {
-        let row = db(sqlx::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=?")
+        let row = db(crate::sqlite_driver::query("SELECT d.id,d.kind,d.slug,v.revision,v.title,v.sha256,v.status,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=?")
             .bind(id.to_string())
             .bind(owner)
             .fetch_optional(&self.pool)
@@ -243,9 +248,9 @@ impl CatalogV3Repository for SqliteCatalogV3Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{migrate_library_documents, migrate_package_support};
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -262,18 +267,20 @@ mod tests {
         let publisher = Uuid::new_v4().to_string();
         let key = Uuid::new_v4().to_string();
         let release = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO cloud_registry_generations(generation,status) VALUES(1,'active')")
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_registry_generations(generation,status) VALUES(1,'active')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publishers(id,namespace,status) VALUES(?,'example','approved')",
         )
         .bind(&publisher)
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publisher_keys(id,publisher_id,status) VALUES(?,?,'approved')",
         )
         .bind(&key)
@@ -281,14 +288,14 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO cloud_plugin_releases(id,publisher_id,publisher_key_id,display_name,summary,categories,authors,engine,homepage,dependencies) VALUES(?,?,?,'Demo','Summary','[\"chat\"]','[\"me\"]','engine','https://example.com','{}')")
+        crate::sqlite_driver::query("INSERT INTO cloud_plugin_releases(id,publisher_id,publisher_key_id,display_name,summary,categories,authors,engine,homepage,dependencies) VALUES(?,?,?,'Demo','Summary','[\"chat\"]','[\"me\"]','engine','https://example.com','{}')")
             .bind(&release)
             .bind(&publisher)
             .bind(&key)
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size) VALUES(1,'example.plugin','1.0.0','any',?,?,10)")
+        crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,target,release_id,sha256,size) VALUES(1,'example.plugin','1.0.0','any',?,?,10)")
             .bind(&release)
             .bind("a".repeat(64))
             .execute(pool)
@@ -324,13 +331,13 @@ mod tests {
         let repo = SqliteCatalogV3Repository::new(pool.clone());
         let id = Uuid::new_v4();
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,published_revision,created_at) VALUES(?,'owner','template','template-one',1,1,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,published_revision,created_at) VALUES(?,'owner','template','template-one',1,1,?)")
             .bind(id.to_string())
             .bind(&now)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,'Public',?,?,'published',?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,'Public',?,?,'published',?)")
             .bind(id.to_string())
             .bind(json!({"id":"template-one","description":"Find me"}))
             .bind("b".repeat(64))

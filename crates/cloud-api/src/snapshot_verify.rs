@@ -3,8 +3,9 @@ use crate::{
     scanner::{ClamAv, Scan},
     snapshot_export, snapshot_worker,
 };
+use cloud_persistence::sqlite_driver::SqlitePool;
 use cloud_storage::QuarantineStore;
-use sqlx::{PgPool, SqlitePool};
+use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,

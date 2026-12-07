@@ -1,7 +1,7 @@
 //! SQLite implementation of transactional step-up grants and OAuth state.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -71,19 +71,19 @@ pub async fn migrate_step_up(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             created_at TEXT NOT NULL
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
 
-type Tx<'a> = sqlx::Transaction<'a, sqlx::Sqlite>;
+type Tx<'a> = crate::sqlite_driver::Transaction<'a>;
 
 async fn failure_reason(
     tx: &mut Tx<'_>,
     grant_id: Uuid,
     user_id: &str,
 ) -> Result<StepUpGrantError, StepUpGrantError> {
-    let row = db(sqlx::query(
+    let row = db(crate::sqlite_driver::query(
         "SELECT user_id,expires_at,consumed_at FROM cloud_step_up_grants WHERE id=?",
     )
     .bind(grant_id.to_string())
@@ -109,7 +109,7 @@ pub async fn validate_grant(
     target: StepUpTarget,
 ) -> Result<(), StepUpGrantError> {
     let key_id = target.key_id.map(|id| id.to_string());
-    let valid: bool = db(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_step_up_grants WHERE id=? AND consumed_at IS NULL AND expires_at>? AND user_id=? AND session_id=? AND action=? AND publisher_id=? AND ((key_id=?) OR (key_id IS NULL AND ? IS NULL)) AND EXISTS (SELECT 1 FROM session WHERE id=? AND user_id=? AND expires_at>?))")
+    let valid: bool = db(crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_step_up_grants WHERE id=? AND consumed_at IS NULL AND expires_at>? AND user_id=? AND session_id=? AND action=? AND publisher_id=? AND ((key_id=?) OR (key_id IS NULL AND ? IS NULL)) AND EXISTS (SELECT 1 FROM session WHERE id=? AND user_id=? AND expires_at>?))")
         .bind(grant_id.to_string())
         .bind(time_text(Utc::now()))
         .bind(user_id)
@@ -137,7 +137,7 @@ pub async fn consume_grant(
     target: StepUpTarget,
 ) -> Result<(), StepUpGrantError> {
     let key_id = target.key_id.map(|id| id.to_string());
-    let result = db(sqlx::query("UPDATE cloud_step_up_grants SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND expires_at>? AND user_id=? AND session_id=? AND action=? AND publisher_id=? AND ((key_id=?) OR (key_id IS NULL AND ? IS NULL)) AND EXISTS (SELECT 1 FROM session WHERE id=? AND user_id=? AND expires_at>?)")
+    let result = db(crate::sqlite_driver::query("UPDATE cloud_step_up_grants SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND expires_at>? AND user_id=? AND session_id=? AND action=? AND publisher_id=? AND ((key_id=?) OR (key_id IS NULL AND ? IS NULL)) AND EXISTS (SELECT 1 FROM session WHERE id=? AND user_id=? AND expires_at>?)")
         .bind(time_text(Utc::now()))
         .bind(grant_id.to_string())
         .bind(time_text(Utc::now()))
@@ -165,7 +165,7 @@ async fn audit_in_tx(
     grant: Option<Uuid>,
     action: &str,
 ) -> Result<(), StepUpGrantError> {
-    db(sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,subject_id,action,created_at) VALUES(?,?,?,?,?,?)")
+    db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,publisher_id,subject_id,action,created_at) VALUES(?,?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string())
         .bind(actor)
         .bind(publisher.to_string())
@@ -191,19 +191,21 @@ impl SqliteStepUpRepository {
 #[async_trait]
 impl StepUpRepository for SqliteStepUpRepository {
     async fn publisher_exists(&self, publisher_id: Uuid) -> Result<bool, StepUpGrantError> {
-        db(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_publishers WHERE id=?)")
-                .bind(publisher_id.to_string())
-                .fetch_one(&self.pool)
-                .await,
+        db(crate::sqlite_driver::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM cloud_publishers WHERE id=?)",
         )
+        .bind(publisher_id.to_string())
+        .fetch_one(&self.pool)
+        .await)
     }
 
     async fn password_credential_exists(&self, user_id: &str) -> Result<bool, StepUpGrantError> {
-        let id: Option<String> = db(sqlx::query_scalar("SELECT id FROM account WHERE id=?")
-            .bind(format!("{user_id}:credential"))
-            .fetch_optional(&self.pool)
-            .await)?;
+        let id: Option<String> = db(crate::sqlite_driver::query_scalar(
+            "SELECT id FROM account WHERE id=?",
+        )
+        .bind(format!("{user_id}:credential"))
+        .fetch_optional(&self.pool)
+        .await)?;
         Ok(id.is_some())
     }
 
@@ -227,7 +229,7 @@ impl StepUpRepository for SqliteStepUpRepository {
         let mut tx = db(self.pool.begin_with("BEGIN IMMEDIATE").await)?;
         let id = Uuid::new_v4();
         let now = Utc::now();
-        db(sqlx::query("INSERT INTO cloud_step_up_grants(id,user_id,session_id,action,publisher_id,key_id,method,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_step_up_grants(id,user_id,session_id,action,publisher_id,key_id,method,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
             .bind(id.to_string())
             .bind(user_id)
             .bind(session_id)
@@ -263,7 +265,7 @@ impl StepUpRepository for SqliteStepUpRepository {
         return_to: &str,
     ) -> Result<(), StepUpGrantError> {
         let now = Utc::now();
-        db(sqlx::query("INSERT INTO cloud_step_up_oauth_states(state,user_id,session_id,action,publisher_id,key_id,nonce,code_verifier,redirect_uri,return_to,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_step_up_oauth_states(state,user_id,session_id,action,publisher_id,key_id,nonce,code_verifier,redirect_uri,return_to,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(state)
             .bind(user_id)
             .bind(session_id)
@@ -290,7 +292,7 @@ impl StepUpRepository for SqliteStepUpRepository {
         has_code: bool,
     ) -> Result<OAuthCallbackConsumption, StepUpGrantError> {
         let mut tx = db(self.pool.begin_with("BEGIN IMMEDIATE").await)?;
-        let pending = db(sqlx::query("SELECT user_id,session_id,action,publisher_id,key_id,nonce,code_verifier,redirect_uri,return_to,expires_at,consumed_at FROM cloud_step_up_oauth_states WHERE state=?")
+        let pending = db(crate::sqlite_driver::query("SELECT user_id,session_id,action,publisher_id,key_id,nonce,code_verifier,redirect_uri,return_to,expires_at,consumed_at FROM cloud_step_up_oauth_states WHERE state=?")
             .bind(state)
             .fetch_optional(&mut *tx)
             .await)?;
@@ -313,12 +315,13 @@ impl StepUpRepository for SqliteStepUpRepository {
         let expired = row.get::<String, _>("expires_at") <= time_text(Utc::now());
         let consumed = row.get::<Option<String>, _>("consumed_at").is_some();
         if provider_error {
-            let _ =
-                sqlx::query("UPDATE cloud_step_up_oauth_states SET consumed_at=? WHERE state=?")
-                    .bind(time_text(Utc::now()))
-                    .bind(state)
-                    .execute(&mut *tx)
-                    .await;
+            let _ = crate::sqlite_driver::query(
+                "UPDATE cloud_step_up_oauth_states SET consumed_at=? WHERE state=?",
+            )
+            .bind(time_text(Utc::now()))
+            .bind(state)
+            .execute(&mut *tx)
+            .await;
             let _ = audit_in_tx(
                 &mut tx,
                 &record.user_id,
@@ -348,7 +351,7 @@ impl StepUpRepository for SqliteStepUpRepository {
                 },
             });
         }
-        db(sqlx::query("UPDATE cloud_step_up_oauth_states SET consumed_at=? WHERE state=? AND consumed_at IS NULL")
+        db(crate::sqlite_driver::query("UPDATE cloud_step_up_oauth_states SET consumed_at=? WHERE state=? AND consumed_at IS NULL")
             .bind(time_text(Utc::now()))
             .bind(state)
             .execute(&mut *tx)
@@ -362,21 +365,21 @@ impl StepUpRepository for SqliteStepUpRepository {
         user_id: &str,
         provider_id: &str,
     ) -> Result<Vec<String>, StepUpGrantError> {
-        db(
-            sqlx::query_scalar("SELECT account_id FROM account WHERE user_id=? AND provider_id=?")
-                .bind(user_id)
-                .bind(provider_id)
-                .fetch_all(&self.pool)
-                .await,
+        db(crate::sqlite_driver::query_scalar(
+            "SELECT account_id FROM account WHERE user_id=? AND provider_id=?",
         )
+        .bind(user_id)
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::step_up::ACTION_ENROLL;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn fixture() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -385,11 +388,13 @@ mod tests {
             .await
             .unwrap();
         migrate_step_up(&pool).await.unwrap();
-        sqlx::query("INSERT INTO session(id,user_id,expires_at) VALUES('session','user',?)")
-            .bind(now_seconds() + 300)
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::sqlite_driver::query(
+            "INSERT INTO session(id,user_id,expires_at) VALUES('session','user',?)",
+        )
+        .bind(now_seconds() + 300)
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
     }
 

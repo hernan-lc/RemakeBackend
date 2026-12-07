@@ -1,21 +1,21 @@
 //! SQLite projection of Better Auth user rows.
-use sqlx::{Row, SqlitePool};
 
 use crate::auth_users::{AuthUserRow, AuthUserStoreError};
+use crate::sqlite_driver::SqlitePool;
 
 async fn ensure_user_column(
     pool: &SqlitePool,
     column: &str,
     definition: &str,
 ) -> Result<(), sqlx::Error> {
-    let rows = sqlx::query("PRAGMA table_info(\"user\")")
+    let rows = crate::sqlite_driver::query("PRAGMA table_info(\"user\")")
         .fetch_all(pool)
         .await?;
     if !rows
         .iter()
         .any(|row| row.get::<String, _>("name") == column)
     {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        crate::sqlite_driver::query(crate::sqlite_driver::AssertSqlSafe(format!(
             "ALTER TABLE \"user\" ADD COLUMN {column} {definition}"
         )))
         .execute(pool)
@@ -43,7 +43,7 @@ pub async fn sqlite_user_id_for_email(
     pool: &SqlitePool,
     email: &str,
 ) -> Result<Option<String>, AuthUserStoreError> {
-    sqlx::query_scalar("SELECT id FROM \"user\" WHERE email = ?")
+    crate::sqlite_driver::query_scalar("SELECT id FROM \"user\" WHERE email = ?")
         .bind(email)
         .fetch_optional(pool)
         .await
@@ -54,7 +54,7 @@ pub async fn sqlite_load_user_row(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<Option<AuthUserRow>, AuthUserStoreError> {
-    let row = sqlx::query(
+    let row = crate::sqlite_driver::query(
         "SELECT id,email,name,email_verified,image,additional_fields FROM \"user\" WHERE id=?",
     )
     .bind(user_id)
@@ -75,7 +75,7 @@ pub async fn sqlite_load_user_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     #[tokio::test]
     async fn sqlite_auth_user_projection_round_trips_better_auth_shape() {
@@ -85,7 +85,7 @@ mod tests {
             .await
             .unwrap();
         migrate_auth_users(&pool).await.unwrap();
-        sqlx::query("INSERT INTO \"user\"(id,email,name,email_verified,image,additional_fields) VALUES('u','u@example.test','User',1,NULL,'{\"x\":1}')")
+        crate::sqlite_driver::query("INSERT INTO \"user\"(id,email,name,email_verified,image,additional_fields) VALUES('u','u@example.test','User',1,NULL,'{\"x\":1}')")
             .execute(&pool)
             .await
             .unwrap();

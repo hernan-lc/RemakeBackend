@@ -1,7 +1,7 @@
 //! SQLite implementation of account-plan persistence and quota accounting.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 
 use crate::plans::{PlanRepository, PlanStoreError, PlanUsageRecord};
 
@@ -17,7 +17,7 @@ fn json_bytes(value: &Value) -> i64 {
 }
 
 pub async fn migrate_plans(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE TABLE IF NOT EXISTS cloud_account_plan(
             user_id TEXT PRIMARY KEY,
             plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free','pro','team')),
@@ -26,7 +26,7 @@ pub async fn migrate_plans(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    sqlx::query(
+    crate::sqlite_driver::query(
         "CREATE INDEX IF NOT EXISTS cloud_account_plan_plan_idx ON cloud_account_plan(plan)",
     )
     .execute(pool)
@@ -48,16 +48,16 @@ impl SqlitePlanRepository {
 #[async_trait]
 impl PlanRepository for SqlitePlanRepository {
     async fn plan_for_user(&self, user_id: &str) -> Result<Option<String>, PlanStoreError> {
-        db(
-            sqlx::query_scalar("SELECT plan FROM cloud_account_plan WHERE user_id=?")
-                .bind(user_id)
-                .fetch_optional(&self.pool)
-                .await,
+        db(crate::sqlite_driver::query_scalar(
+            "SELECT plan FROM cloud_account_plan WHERE user_id=?",
         )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await)
     }
 
     async fn usage_for_user(&self, user_id: &str) -> Result<PlanUsageRecord, PlanStoreError> {
-        let record_rows = db(sqlx::query(
+        let record_rows = db(crate::sqlite_driver::query(
             "SELECT value FROM cloud_workspace_records WHERE user_id=?",
         )
         .bind(user_id)
@@ -72,12 +72,12 @@ impl PlanRepository for SqlitePlanRepository {
             })
             .sum();
 
-        let asset_row = db(sqlx::query("SELECT count(*) AS count,COALESCE(sum(size),0) AS bytes FROM cloud_assets WHERE owner_user_id=?")
+        let asset_row = db(crate::sqlite_driver::query("SELECT count(*) AS count,COALESCE(sum(size),0) AS bytes FROM cloud_assets WHERE owner_user_id=?")
             .bind(user_id)
             .fetch_one(&self.pool)
             .await)?;
 
-        let overlay_rows = db(sqlx::query("SELECT v.document,d.id FROM cloud_library_documents d LEFT JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind='overlay'")
+        let overlay_rows = db(crate::sqlite_driver::query("SELECT v.document,d.id FROM cloud_library_documents d LEFT JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.owner_user_id=? AND d.kind='overlay'")
             .bind(user_id)
             .fetch_all(&self.pool)
             .await)?;
@@ -92,7 +92,7 @@ impl PlanRepository for SqlitePlanRepository {
             .collect::<std::collections::HashSet<_>>()
             .len() as i64;
 
-        let backup_row = db(sqlx::query("SELECT count(*) AS count,COALESCE(sum(size_bytes),0) AS bytes FROM cloud_backups WHERE owner_user_id=?")
+        let backup_row = db(crate::sqlite_driver::query("SELECT count(*) AS count,COALESCE(sum(size_bytes),0) AS bytes FROM cloud_backups WHERE owner_user_id=?")
             .bind(user_id)
             .fetch_one(&self.pool)
             .await)?;
@@ -116,7 +116,7 @@ impl PlanRepository for SqlitePlanRepository {
         plan: &str,
     ) -> Result<(), PlanStoreError> {
         let mut tx = db(self.pool.begin_with("BEGIN IMMEDIATE").await)?;
-        let role: Option<String> = db(sqlx::query_scalar(
+        let role: Option<String> = db(crate::sqlite_driver::query_scalar(
             "SELECT role FROM cloud_account_roles WHERE user_id=? AND role='admin'",
         )
         .bind(actor_user_id)
@@ -125,7 +125,7 @@ impl PlanRepository for SqlitePlanRepository {
         if role.is_none() {
             return Err(PlanStoreError::Forbidden);
         }
-        db(sqlx::query("INSERT INTO cloud_account_plan(user_id,plan,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,updated_at=excluded.updated_at")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_account_plan(user_id,plan,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,updated_at=excluded.updated_at")
             .bind(target_user_id)
             .bind(plan)
             .bind(chrono::Utc::now().timestamp_millis())
@@ -138,12 +138,12 @@ impl PlanRepository for SqlitePlanRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{
         migrate_assets, migrate_backups, migrate_library_documents, migrate_library_support,
         migrate_plans, migrate_workspace,
     };
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     #[tokio::test]
     async fn sqlite_plans_usage_and_admin_assignment() {
@@ -158,16 +158,18 @@ mod tests {
         migrate_library_support(&pool).await.unwrap();
         migrate_backups(&pool).await.unwrap();
         migrate_plans(&pool).await.unwrap();
-        sqlx::query("INSERT INTO cloud_account_roles(user_id,role) VALUES('admin','admin')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES('user','preferences','desktop',1,?,0)")
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_account_roles(user_id,role) VALUES('admin','admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::sqlite_driver::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES('user','preferences','desktop',1,?,0)")
             .bind(json!({"schemaVersion":1}))
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,created_at) VALUES('00000000-0000-0000-0000-000000000001','user',?,'image/png',1,1,3,x'010203',?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_assets(id,owner_user_id,sha256,mime,width,height,size,content,created_at) VALUES('00000000-0000-0000-0000-000000000001','user',?,'image/png',1,1,3,x'010203',?)")
             .bind("a".repeat(64))
             .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
             .execute(&pool)

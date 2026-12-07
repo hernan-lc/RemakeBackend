@@ -1,11 +1,12 @@
 //! Offline coordinated backup for a single-instance local object volume.
 use crate::config::StorageConfig;
+use cloud_persistence::sqlite_driver::{
+    query as sqlite_query, query_scalar as sqlite_query_scalar, SqliteConnectOptions,
+    SqlitePoolOptions,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{
-    postgres::PgPoolOptions,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
+use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -121,6 +122,16 @@ fn sqlite_url(database_url: &str) -> bool {
     database_url.starts_with("sqlite:")
 }
 
+fn reject_remote_libsql(database_url: &str, command: &str) -> Result<()> {
+    if database_url.starts_with("libsql://") {
+        return Err(format!(
+            "{command} supports only PostgreSQL or file-backed SQLite; use Turso-native backup/export for a remote libsql database"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_references(
     references: Vec<cloud_persistence::LocalBackupObjectReference>,
 ) -> Result<BTreeMap<String, (u64, String)>> {
@@ -166,7 +177,7 @@ async fn export_sqlite_database(database_url: &str, destination: &Path) -> Resul
         .max_connections(1)
         .connect_with(options)
         .await?;
-    let result = sqlx::query("VACUUM INTO ?")
+    let result = sqlite_query("VACUUM INTO ?")
         .bind(destination)
         .execute(&pool)
         .await;
@@ -240,7 +251,7 @@ async fn restore_sqlite_database(database_url: &str, dump: &mut std::fs::File) -
         .max_connections(1)
         .connect_with(options)
         .await?;
-    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+    let integrity: String = sqlite_query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;
     pool.close().await;
@@ -331,6 +342,7 @@ pub(crate) fn configure_pg_command(
 /// must be stopped; the exclusive volume lock prevents them from starting.
 /// Direct database and filesystem writers must also be stopped by the operator.
 pub async fn backup(config: StorageConfig, database_url: &str, destination: &Path) -> Result<()> {
+    reject_remote_libsql(database_url, "backup-local")?;
     let StorageConfig::Local { root, .. } = config else {
         return Err("backup-local requires STORAGE_LOCAL_DIR".into());
     };
@@ -517,6 +529,7 @@ pub fn verify(root: &Path) -> Result<()> {
 /// Restore only into an empty database and empty local volume. Existing data
 /// is never overwritten. Stop direct database and filesystem writers first.
 pub async fn restore(config: StorageConfig, database_url: &str, backup: &Path) -> Result<()> {
+    reject_remote_libsql(database_url, "restore-local")?;
     let StorageConfig::Local { root, .. } = config else {
         return Err("restore-local requires STORAGE_LOCAL_DIR".into());
     };
@@ -642,6 +655,17 @@ pub async fn restore(config: StorageConfig, database_url: &str, backup: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_libsql_is_rejected_instead_of_being_treated_as_postgres() {
+        let error = reject_remote_libsql("libsql://db-example-org.turso.io", "backup-local")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote libsql"));
+        assert!(reject_remote_libsql("sqlite:/tmp/cloud.db", "backup-local").is_ok());
+        assert!(reject_remote_libsql("postgres://localhost/cloud", "backup-local").is_ok());
+    }
+
     #[test]
     fn backup_verifier_rejects_corrupt_or_extra_objects() {
         let dir = tempfile::tempdir().unwrap();
@@ -691,7 +715,7 @@ mod tests {
         let source_db = dir.path().join("source.db");
         let source_url = format!("sqlite:{}", source_db.display());
         let store = cloud_persistence::connect_local(&source_url).await.unwrap();
-        let journal: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+        let journal: String = sqlite_query_scalar("PRAGMA journal_mode=WAL")
             .fetch_one(store.pool())
             .await
             .unwrap();
@@ -701,12 +725,12 @@ mod tests {
         let object_key = "quarantine/test-object";
         let object_bytes = b"object";
         let object_sha256 = hex::encode(Sha256::digest(object_bytes));
-        sqlx::query("INSERT INTO cloud_publishers(id,namespace,status,created_at) VALUES(?,'backup-test','approved','2026-01-01T00:00:00.000000Z')")
+        sqlite_query("INSERT INTO cloud_publishers(id,namespace,status,created_at) VALUES(?,'backup-test','approved','2026-01-01T00:00:00.000000Z')")
             .bind(publisher.to_string())
             .execute(store.pool())
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_upload_sessions(id,publisher_id,requested_by,idempotency_key,expected_size,expected_sha256,object_key,status,expires_at,version_id,created_at) VALUES(?,?,'owner','backup-test-key',?,?,?,'quarantined','2099-01-01T00:00:00.000000Z',?,'2026-01-01T00:00:00.000000Z')")
+        sqlite_query("INSERT INTO cloud_upload_sessions(id,publisher_id,requested_by,idempotency_key,expected_size,expected_sha256,object_key,status,expires_at,version_id,created_at) VALUES(?,?,'owner','backup-test-key',?,?,?,'quarantined','2099-01-01T00:00:00.000000Z',?,'2026-01-01T00:00:00.000000Z')")
             .bind(upload.to_string())
             .bind(publisher.to_string())
             .bind(object_bytes.len() as i64)
@@ -775,7 +799,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let migrations: i64 = sqlx::query_scalar("SELECT count(*) FROM cloud_sqlite_migrations")
+        let migrations: i64 = sqlite_query_scalar("SELECT count(*) FROM cloud_sqlite_migrations")
             .fetch_one(&pool)
             .await
             .unwrap();

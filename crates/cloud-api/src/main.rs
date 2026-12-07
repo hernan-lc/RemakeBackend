@@ -62,7 +62,7 @@ use axum::{
 use better_auth::{
     axum_integration::{auth_routes, AuthUser, NativeAuthUser},
     context::AuthContext,
-    database::{SqliteDbAdapter, SqliteSecondaryStorage, SqlxDbAdapter, SqlxSecondaryStorage},
+    database::{LibSqlDbAdapter, LibSqlSecondaryStorage, SqlxDbAdapter, SqlxSecondaryStorage},
     http_oauth::HttpOAuthProvider,
     router::AuthRouter,
     JwksRefreshPolicy,
@@ -70,6 +70,9 @@ use better_auth::{
 use better_auth_core::{
     migration::SqlDialect,
     options::{AuthOptions, BaseUrl},
+};
+use cloud_persistence::sqlite_driver::{
+    query_scalar as sqlite_query_scalar, SqlitePool, SqlitePoolOptions,
 };
 use cloud_persistence::{
     AccountRepository, AdminRepository, AssetRepository, BackupRepository, CatalogPageRepository,
@@ -86,7 +89,7 @@ use cloud_persistence::{
     TemporaryLogApprovalRepository, UploadRepository, WorkspaceRepository,
 };
 use config::{Config, DatabaseBackend};
-use sqlx::{postgres::PgPoolOptions, sqlite::SqlitePool, PgPool};
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{error::Error, sync::Arc};
 
 #[derive(Clone)]
@@ -369,8 +372,8 @@ enum AuthDatabase {
         storage: Arc<SqlxSecondaryStorage>,
     },
     Sqlite {
-        adapter: Arc<SqliteDbAdapter>,
-        storage: Arc<SqliteSecondaryStorage>,
+        adapter: Arc<LibSqlDbAdapter>,
+        storage: Arc<LibSqlSecondaryStorage>,
     },
 }
 
@@ -455,12 +458,39 @@ async fn main() -> Result<(), Box<dyn Error>> {
             storage: Arc::new(SqlxSecondaryStorage::postgres(&config.database_url).await?),
         },
         DatabaseBackend::Sqlite => {
-            let path = config::sqlite_database_path(&config.database_url)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-            let adapter = Arc::new(SqliteDbAdapter::open(&path)?);
-            adapter.enable_wal()?;
-            let storage = Arc::new(SqliteSecondaryStorage::open(&path)?);
-            storage.enable_wal()?;
+            let adapter = if config.database_url.starts_with("libsql://") {
+                Arc::new(
+                    LibSqlDbAdapter::remote(
+                        &config.database_url,
+                        secrecy::SecretString::from(
+                            config.turso_auth_token.clone().unwrap_or_default(),
+                        ),
+                    )
+                    .await?,
+                )
+            } else {
+                let path = config::sqlite_database_path(&config.database_url).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                })?;
+                // Preserve the embedded-SQLite runtime contract of the previous
+                // rusqlite auth adapter: WAL allows the auth and repository
+                // connections to coexist without avoidable read/write stalls.
+                let wal_pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect(&config.database_url)
+                    .await?;
+                let journal_mode: String = sqlite_query_scalar("PRAGMA journal_mode=WAL")
+                    .fetch_one(&wal_pool)
+                    .await?;
+                wal_pool.close().await;
+                if !journal_mode.eq_ignore_ascii_case("wal") {
+                    return Err(
+                        format!("SQLite journal_mode must be wal, got {journal_mode}").into(),
+                    );
+                }
+                Arc::new(LibSqlDbAdapter::local(path).await?)
+            };
+            let storage = Arc::new(adapter.secondary_storage());
             AuthDatabase::Sqlite { adapter, storage }
         }
     };
@@ -481,16 +511,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         vec![Arc::new(better_auth::UsernamePlugin)],
     )?;
     let args: Vec<_> = std::env::args().skip(1).collect();
-    // SQLite is embedded and single-writer, so the server owns its local schema
-    // and applies it at startup. PostgreSQL remains explicitly migrated through
-    // the `migrate` command because it can be shared by several writers.
+    // SQLite/libSQL mode owns its schema at startup so embedded deployments
+    // remain self-contained and Railway's Turso pre-deploy migration is a
+    // verified no-op. PostgreSQL remains explicitly migrated through the
+    // `migrate` command because it can be shared by several writers.
     let sqlite_store = if config.database_backend == DatabaseBackend::Sqlite {
         let AuthDatabase::Sqlite { adapter, storage } = &auth_database else {
             unreachable!("backend and auth adapter construction are matched")
         };
         adapter.apply_migrations(&context.migration_plan()).await?;
-        storage.migrate()?;
-        Some(cloud_persistence::connect_local(&config.database_url).await?)
+        storage.migrate().await?;
+        Some(
+            cloud_persistence::connect_local_with_auth(
+                &config.database_url,
+                config.turso_auth_token.as_deref(),
+            )
+            .await?,
+        )
     } else {
         None
     };

@@ -1,6 +1,6 @@
 //! SQLite relay authentication and command persistence primitives.
+use crate::sqlite_driver::SqlitePool;
 use chrono::{DateTime, SecondsFormat, Utc};
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 pub use crate::remote_relay::{
@@ -30,7 +30,7 @@ pub async fn authenticate_remote_ticket(
     pool: &SqlitePool,
     token_sha256: &str,
 ) -> Result<RemoteRelayAuthorization, RemoteRelayAuthError> {
-    let row = sqlx::query("UPDATE cloud_remote_tickets SET consumed_at=? WHERE token_sha256=? AND consumed_at IS NULL AND expires_at>? RETURNING role,owner_user_id,host_id,device_id,grant_id,grant_revision")
+    let row = crate::sqlite_driver::query("UPDATE cloud_remote_tickets SET consumed_at=? WHERE token_sha256=? AND consumed_at IS NULL AND expires_at>? RETURNING role,owner_user_id,host_id,device_id,grant_id,grant_revision")
         .bind(now())
         .bind(token_sha256)
         .bind(now())
@@ -42,19 +42,21 @@ pub async fn authenticate_remote_ticket(
     let owner: String = row.get("owner_user_id");
     let host = uuid(row.get("host_id"));
     let device = uuid(row.get("device_id"));
-    let host_row = sqlx::query("SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=?")
-        .bind(host.to_string())
-        .fetch_optional(pool)
-        .await
-        .map_err(temporary)?
-        .ok_or(RemoteRelayAuthError::HostUnavailable)?;
+    let host_row = crate::sqlite_driver::query(
+        "SELECT status,owner_user_id FROM cloud_remote_hosts WHERE id=?",
+    )
+    .bind(host.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(temporary)?
+    .ok_or(RemoteRelayAuthError::HostUnavailable)?;
     if host_row.get::<String, _>("status") != "active" {
         return Err(RemoteRelayAuthError::HostUnavailable);
     }
     if role == "host" && host_row.get::<String, _>("owner_user_id") != owner {
         return Err(RemoteRelayAuthError::TicketInvalid);
     }
-    let device_row = sqlx::query(
+    let device_row = crate::sqlite_driver::query(
         "SELECT kind,host_id,status FROM cloud_remote_devices WHERE id=? AND owner_user_id=?",
     )
     .bind(device.to_string())
@@ -86,7 +88,7 @@ pub async fn authenticate_remote_ticket(
             if device_row.get::<String, _>("kind") != "controller" {
                 return Err(RemoteRelayAuthError::TicketInvalid);
             }
-            let current = sqlx::query("SELECT status,revision FROM cloud_remote_grants WHERE id=? AND host_id=? AND device_id=? AND requester_user_id=?")
+            let current = crate::sqlite_driver::query("SELECT status,revision FROM cloud_remote_grants WHERE id=? AND host_id=? AND device_id=? AND requester_user_id=?")
                 .bind(grant.to_string())
                 .bind(host.to_string())
                 .bind(device.to_string())
@@ -101,7 +103,7 @@ pub async fn authenticate_remote_ticket(
                 return Err(RemoteRelayAuthError::GrantNotCurrent);
             }
             let session = Uuid::new_v4();
-            sqlx::query("INSERT INTO cloud_remote_sessions(id,host_id,grant_id,device_id,grant_revision,opened_at,status) VALUES(?,?,?,?,?,?,'active')")
+            crate::sqlite_driver::query("INSERT INTO cloud_remote_sessions(id,host_id,grant_id,device_id,grant_revision,opened_at,status) VALUES(?,?,?,?,?,?,'active')")
                 .bind(session.to_string())
                 .bind(host.to_string())
                 .bind(grant.to_string())
@@ -130,7 +132,7 @@ pub async fn close_remote_session_row(
     pool: &SqlitePool,
     session_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE cloud_remote_sessions SET status='closed', closed_at=? WHERE id=? AND status='active'")
+    crate::sqlite_driver::query("UPDATE cloud_remote_sessions SET status='closed', closed_at=? WHERE id=? AND status='active'")
         .bind(now())
         .bind(session_id.to_string())
         .execute(pool)
@@ -142,7 +144,7 @@ pub async fn mark_host_commands_disconnected(
     pool: &SqlitePool,
     host_id: Uuid,
 ) -> Result<Vec<RemoteDisconnectedCommand>, sqlx::Error> {
-    let rows = sqlx::query("UPDATE cloud_remote_commands SET status='unknown', code='hostDisconnected', updated_at=? WHERE host_id=? AND status IN ('accepted','running') RETURNING command_id,session_id")
+    let rows = crate::sqlite_driver::query("UPDATE cloud_remote_commands SET status='unknown', code='hostDisconnected', updated_at=? WHERE host_id=? AND status IN ('accepted','running') RETURNING command_id,session_id")
         .bind(now())
         .bind(host_id.to_string())
         .fetch_all(pool)
@@ -160,7 +162,7 @@ pub async fn active_remote_session_ids_with_live_leases(
     pool: &SqlitePool,
     host_id: Uuid,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    let values: Vec<String> = sqlx::query_scalar(
+    let values: Vec<String> = crate::sqlite_driver::query_scalar(
         "SELECT s.id FROM cloud_remote_sessions s JOIN cloud_relay_leases l ON l.resource_kind='session' AND l.resource_id=s.id WHERE s.host_id=? AND s.status='active' AND l.expires_at>?",
     )
     .bind(host_id.to_string())
@@ -176,7 +178,7 @@ pub async fn confirm_remote_grant_revision(
     host_id: Uuid,
     revision: i64,
 ) -> Result<bool, sqlx::Error> {
-    let updated = sqlx::query("UPDATE cloud_remote_grants SET status='active', confirmed_revision=?, updated_at=? WHERE id=? AND host_id=? AND status='pendingHost' AND revision=?")
+    let updated = crate::sqlite_driver::query("UPDATE cloud_remote_grants SET status='active', confirmed_revision=?, updated_at=? WHERE id=? AND host_id=? AND status='pendingHost' AND revision=?")
         .bind(revision)
         .bind(now())
         .bind(grant_id.to_string())
@@ -192,7 +194,7 @@ pub async fn load_remote_command_state(
     host_id: Uuid,
     command_id: &str,
 ) -> Result<Option<RemoteCommandState>, sqlx::Error> {
-    let row = sqlx::query(
+    let row = crate::sqlite_driver::query(
         "SELECT status,session_id FROM cloud_remote_commands WHERE host_id=? AND command_id=?",
     )
     .bind(host_id.to_string())
@@ -218,7 +220,7 @@ pub async fn update_remote_command_status(
         .map(serde_json::to_string)
         .transpose()
         .unwrap_or(None);
-    let updated = sqlx::query("UPDATE cloud_remote_commands SET status=?, code=?, result=?, updated_at=? WHERE host_id=? AND command_id=? AND status=?")
+    let updated = crate::sqlite_driver::query("UPDATE cloud_remote_commands SET status=?, code=?, result=?, updated_at=? WHERE host_id=? AND command_id=? AND status=?")
         .bind(to_status)
         .bind(code)
         .bind(result_json)
@@ -236,7 +238,7 @@ pub async fn load_remote_command_receipt(
     host_id: Uuid,
     command_id: &str,
 ) -> Result<Option<RemoteCommandReceipt>, sqlx::Error> {
-    let row = sqlx::query("SELECT status,session_id,args_sha256 FROM cloud_remote_commands WHERE host_id=? AND command_id=?")
+    let row = crate::sqlite_driver::query("SELECT status,session_id,args_sha256 FROM cloud_remote_commands WHERE host_id=? AND command_id=?")
         .bind(host_id.to_string())
         .bind(command_id)
         .fetch_optional(pool)
@@ -263,7 +265,7 @@ pub async fn insert_accepted_remote_command(
     args_sha256: &str,
     expires_at_ms: i64,
 ) -> Result<bool, sqlx::Error> {
-    let inserted = sqlx::query("INSERT INTO cloud_remote_commands(host_id,command_id,session_id,operation,args_sha256,status,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?,?) ON CONFLICT(host_id,command_id) DO NOTHING")
+    let inserted = crate::sqlite_driver::query("INSERT INTO cloud_remote_commands(host_id,command_id,session_id,operation,args_sha256,status,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?,?) ON CONFLICT(host_id,command_id) DO NOTHING")
         .bind(host_id.to_string())
         .bind(command_id)
         .bind(session_id.to_string())
@@ -282,7 +284,7 @@ pub async fn reject_accepted_remote_command_offline(
     host_id: Uuid,
     command_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE cloud_remote_commands SET status='rejected', code='offline', updated_at=? WHERE host_id=? AND command_id=? AND status='accepted'")
+    crate::sqlite_driver::query("UPDATE cloud_remote_commands SET status='rejected', code='offline', updated_at=? WHERE host_id=? AND command_id=? AND status='accepted'")
         .bind(now())
         .bind(host_id.to_string())
         .bind(command_id)
@@ -295,7 +297,7 @@ pub async fn count_inflight_remote_commands(
     pool: &SqlitePool,
     session_id: Uuid,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM cloud_remote_commands WHERE session_id=? AND status IN ('accepted','running')")
+    crate::sqlite_driver::query_scalar("SELECT count(*) FROM cloud_remote_commands WHERE session_id=? AND status IN ('accepted','running')")
         .bind(session_id.to_string())
         .fetch_one(pool)
         .await
@@ -305,7 +307,7 @@ pub async fn load_remote_grant_admission(
     pool: &SqlitePool,
     session_id: Uuid,
 ) -> Result<Option<RemoteGrantAdmission>, sqlx::Error> {
-    let row = sqlx::query("SELECT g.role,g.policy,g.status,g.revision FROM cloud_remote_grants g JOIN cloud_remote_sessions s ON s.grant_id=g.id WHERE s.id=?")
+    let row = crate::sqlite_driver::query("SELECT g.role,g.policy,g.status,g.revision FROM cloud_remote_grants g JOIN cloud_remote_sessions s ON s.grant_id=g.id WHERE s.id=?")
         .bind(session_id.to_string())
         .fetch_optional(pool)
         .await?;
@@ -330,7 +332,7 @@ pub async fn insert_remote_command_receipt(
     code: Option<&str>,
     expires_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO cloud_remote_commands(host_id,command_id,session_id,operation,args_sha256,status,code,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(host_id,command_id) DO NOTHING")
+    crate::sqlite_driver::query("INSERT INTO cloud_remote_commands(host_id,command_id,session_id,operation,args_sha256,status,code,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(host_id,command_id) DO NOTHING")
         .bind(host_id.to_string())
         .bind(command_id)
         .bind(session_id.to_string())
@@ -351,7 +353,7 @@ pub async fn load_remote_command_status(
     host_id: Uuid,
     command_id: &str,
 ) -> Result<Option<RemoteCommandStatusRow>, sqlx::Error> {
-    let row = sqlx::query("SELECT c.status,c.code,c.result,c.operation,c.expires_at,h.owner_user_id AS host_owner,d.owner_user_id AS controller_owner FROM cloud_remote_commands c JOIN cloud_remote_hosts h ON h.id=c.host_id JOIN cloud_remote_sessions s ON s.id=c.session_id JOIN cloud_remote_devices d ON d.id=s.device_id WHERE c.host_id=? AND c.command_id=?")
+    let row = crate::sqlite_driver::query("SELECT c.status,c.code,c.result,c.operation,c.expires_at,h.owner_user_id AS host_owner,d.owner_user_id AS controller_owner FROM cloud_remote_commands c JOIN cloud_remote_hosts h ON h.id=c.host_id JOIN cloud_remote_sessions s ON s.id=c.session_id JOIN cloud_remote_devices d ON d.id=s.device_id WHERE c.host_id=? AND c.command_id=?")
         .bind(host_id.to_string())
         .bind(command_id)
         .fetch_optional(pool)
@@ -370,20 +372,24 @@ pub async fn load_remote_command_status(
 }
 
 pub async fn cleanup_remote_relay_runtime_rows(pool: &SqlitePool) {
-    let _ = sqlx::query("DELETE FROM cloud_remote_relay_tunnels WHERE expires_at<=? OR closed")
-        .bind(now())
-        .execute(pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM cloud_remote_rtc_negotiations WHERE expires_at<=?")
-        .bind(now())
-        .execute(pool)
-        .await;
+    let _ = crate::sqlite_driver::query(
+        "DELETE FROM cloud_remote_relay_tunnels WHERE expires_at<=? OR closed",
+    )
+    .bind(now())
+    .execute(pool)
+    .await;
+    let _ = crate::sqlite_driver::query(
+        "DELETE FROM cloud_remote_rtc_negotiations WHERE expires_at<=?",
+    )
+    .bind(now())
+    .execute(pool)
+    .await;
 }
 
 pub async fn expire_accepted_remote_commands(
     pool: &SqlitePool,
 ) -> Result<Vec<RemoteExpiredCommand>, sqlx::Error> {
-    let rows = sqlx::query("UPDATE cloud_remote_commands SET status='expired', updated_at=? WHERE status='accepted' AND expires_at<? RETURNING command_id,session_id")
+    let rows = crate::sqlite_driver::query("UPDATE cloud_remote_commands SET status='expired', updated_at=? WHERE status='accepted' AND expires_at<? RETURNING command_id,session_id")
         .bind(now())
         .bind(now())
         .fetch_all(pool)
@@ -400,7 +406,7 @@ pub async fn expire_accepted_remote_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use crate::sqlite_driver::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -420,24 +426,24 @@ mod tests {
         let host_device = Uuid::new_v4();
         let controller = Uuid::new_v4();
         let grant = Uuid::new_v4();
-        sqlx::query("INSERT INTO cloud_remote_hosts(id,owner_user_id,name,protocol_version,created_at,updated_at) VALUES(?,?,?,?,?,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_remote_hosts(id,owner_user_id,name,protocol_version,created_at,updated_at) VALUES(?,?,?,?,?,?)")
             .bind(host.to_string()).bind(owner).bind("Studio").bind(1).bind(now()).bind(now())
             .execute(&pool).await.unwrap();
         for (id, key, kind, host_id, device_owner) in [
             (host_device, vec![1u8; 32], "host", Some(host), owner),
             (controller, vec![2u8; 32], "controller", None, owner),
         ] {
-            sqlx::query("INSERT INTO cloud_remote_devices(id,owner_user_id,label,kind,host_id,public_key,created_at) VALUES(?,?,?,?,?,?,?)")
+            crate::sqlite_driver::query("INSERT INTO cloud_remote_devices(id,owner_user_id,label,kind,host_id,public_key,created_at) VALUES(?,?,?,?,?,?,?)")
                 .bind(id.to_string()).bind(device_owner).bind(kind).bind(kind)
                 .bind(host_id.map(|v| v.to_string())).bind(key).bind(now())
                 .execute(&pool).await.unwrap();
         }
-        sqlx::query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,role,policy,status,revision,confirmed_revision,created_at,updated_at) VALUES(?,?,?,?,?,?, 'active',1,1,?,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_remote_grants(id,host_id,device_id,requester_user_id,role,policy,status,revision,confirmed_revision,created_at,updated_at) VALUES(?,?,?,?,?,?, 'active',1,1,?,?)")
             .bind(grant.to_string()).bind(host.to_string()).bind(controller.to_string()).bind(owner)
             .bind("observer").bind("{}").bind(now()).bind(now())
             .execute(&pool).await.unwrap();
         let token = "t".repeat(64);
-        sqlx::query("INSERT INTO cloud_remote_tickets(id,token_sha256,role,owner_user_id,host_id,device_id,grant_id,grant_revision,expires_at) VALUES(?,?,?,?,?,?,?,?,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_remote_tickets(id,token_sha256,role,owner_user_id,host_id,device_id,grant_id,grant_revision,expires_at) VALUES(?,?,?,?,?,?,?,?,?)")
             .bind(Uuid::new_v4().to_string()).bind(&token).bind("controller").bind(owner)
             .bind(host.to_string()).bind(controller.to_string()).bind(grant.to_string()).bind(1)
             .bind((Utc::now()+chrono::Duration::minutes(2)).to_rfc3339_opts(SecondsFormat::Micros,true))

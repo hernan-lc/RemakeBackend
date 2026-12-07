@@ -5,7 +5,7 @@
 //! tickets, sessions, commands, endpoint discovery, RTC negotiation and relay
 //! tunnels keep their product semantics. Database-wide immediate transactions
 //! replace cross-node fencing where distributed ownership is meaningless.
-use sqlx::sqlite::SqlitePool;
+use crate::sqlite_driver::SqlitePool;
 
 pub async fn migrate_remote_control(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     for statement in [
@@ -208,7 +208,7 @@ pub async fn migrate_remote_control(pool: &SqlitePool) -> Result<(), sqlx::Error
         "CREATE INDEX IF NOT EXISTS cloud_remote_relay_tunnels_session_idx ON cloud_remote_relay_tunnels(session_id)",
         "CREATE INDEX IF NOT EXISTS cloud_remote_relay_tunnels_expiry_idx ON cloud_remote_relay_tunnels(expires_at)",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }

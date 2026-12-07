@@ -1,11 +1,12 @@
 //! Build and privately stage an initial candidate. No deployment or public pointer is changed.
 use crate::scanner::{ClamAv, Scan};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cloud_persistence::sqlite_driver::{SqliteConnection, SqlitePool};
 use cloud_snapshot::{CandidateSnapshot, ReleaseInput};
 use cloud_storage::{ObjectVersion, QuarantineStore};
 use cloud_verifier::ExpectedRelease;
 use serde::Serialize;
-use sqlx::{PgPool, SqlitePool};
+use sqlx::PgPool;
 use std::{
     error::Error,
     fs,
@@ -372,7 +373,7 @@ pub async fn build(
 
 /// SQLite-backed prepared inventory capture. Rows are text UUIDs locally, but
 /// the item contract and fail-closed validation are identical.
-pub(crate) async fn capture_sqlite(conn: &mut sqlx::SqliteConnection) -> Result<Vec<Item>> {
+pub(crate) async fn capture_sqlite(conn: &mut SqliteConnection) -> Result<Vec<Item>> {
     let rows = cloud_persistence::sqlite_snapshots::sqlite_capture_prepared_rows(conn).await?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {

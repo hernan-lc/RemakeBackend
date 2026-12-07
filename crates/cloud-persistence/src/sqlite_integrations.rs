@@ -1,12 +1,12 @@
 //! SQLite implementation of managed integration persistence.
 
+use crate::sqlite_driver::SqlitePool;
 use crate::{
     DeliveryRecordOutcome, IntegrationConnectionRecord, IntegrationEventRecord,
     IntegrationRepository, IntegrationRevokeOutcome, IntegrationStoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{sqlite::SqlitePool, Row};
 use uuid::Uuid;
 
 fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, IntegrationStoreError> {
@@ -47,7 +47,7 @@ pub async fn migrate_integrations(pool: &SqlitePool) -> Result<(), sqlx::Error> 
         )",
         "CREATE INDEX IF NOT EXISTS cloud_integration_events_recent_idx ON cloud_integration_events(connection_id,received_at)",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
@@ -63,7 +63,7 @@ impl SqliteIntegrationRepository {
     }
 }
 
-fn connection(row: sqlx::sqlite::SqliteRow) -> IntegrationConnectionRecord {
+fn connection(row: crate::sqlite_driver::SqliteRow) -> IntegrationConnectionRecord {
     IntegrationConnectionRecord {
         id: Uuid::parse_str(row.get::<String, _>("id").as_str()).unwrap_or_default(),
         provider: row.get("provider"),
@@ -80,7 +80,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         owner_user_id: &str,
         limit: u64,
     ) -> Result<Vec<IntegrationConnectionRecord>, IntegrationStoreError> {
-        let rows = db(sqlx::query(
+        let rows = db(crate::sqlite_driver::query(
             "SELECT id,provider,label,status,created_at FROM cloud_integration_connections WHERE owner_user_id=? ORDER BY created_at DESC,id ASC LIMIT ?",
         ).bind(owner_user_id).bind(limit as i64).fetch_all(&self.pool).await)?;
         Ok(rows.into_iter().map(connection).collect())
@@ -94,7 +94,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         label: &str,
         secret_sealed: &[u8],
     ) -> Result<(), IntegrationStoreError> {
-        db(sqlx::query("INSERT INTO cloud_integration_connections(id,owner_user_id,provider,label,secret_sealed,status,created_at) VALUES(?,?,?,?,?,'active',?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_integration_connections(id,owner_user_id,provider,label,secret_sealed,status,created_at) VALUES(?,?,?,?,?,'active',?)")
             .bind(id.to_string()).bind(owner_user_id).bind(provider).bind(label).bind(secret_sealed).bind(now())
             .execute(&self.pool).await)?;
         Ok(())
@@ -105,12 +105,12 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         id: Uuid,
         owner_user_id: &str,
     ) -> Result<IntegrationRevokeOutcome, IntegrationStoreError> {
-        let updated = db(sqlx::query("UPDATE cloud_integration_connections SET status='revoked',secret_sealed=NULL,revoked_at=? WHERE id=? AND owner_user_id=? AND status='active'")
+        let updated = db(crate::sqlite_driver::query("UPDATE cloud_integration_connections SET status='revoked',secret_sealed=NULL,revoked_at=? WHERE id=? AND owner_user_id=? AND status='active'")
             .bind(now()).bind(id.to_string()).bind(owner_user_id).execute(&self.pool).await)?;
         if updated.rows_affected() > 0 {
             return Ok(IntegrationRevokeOutcome::Revoked);
         }
-        let exists: bool = db(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_integration_connections WHERE id=? AND owner_user_id=?)")
+        let exists: bool = db(crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_integration_connections WHERE id=? AND owner_user_id=?)")
             .bind(id.to_string()).bind(owner_user_id).fetch_one(&self.pool).await)?;
         Ok(if exists {
             IntegrationRevokeOutcome::AlreadyRevoked
@@ -124,7 +124,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         id: Uuid,
         owner_user_id: &str,
     ) -> Result<bool, IntegrationStoreError> {
-        db(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_integration_connections WHERE id=? AND owner_user_id=?)")
+        db(crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_integration_connections WHERE id=? AND owner_user_id=?)")
             .bind(id.to_string()).bind(owner_user_id).fetch_one(&self.pool).await)
     }
 
@@ -133,7 +133,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         connection_id: Uuid,
         limit: u64,
     ) -> Result<Vec<IntegrationEventRecord>, IntegrationStoreError> {
-        let rows = db(sqlx::query("SELECT delivery_id,payload,received_at FROM cloud_integration_events WHERE connection_id=? ORDER BY received_at DESC LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT delivery_id,payload,received_at FROM cloud_integration_events WHERE connection_id=? ORDER BY received_at DESC LIMIT ?")
             .bind(connection_id.to_string()).bind(limit as i64).fetch_all(&self.pool).await)?;
         Ok(rows
             .into_iter()
@@ -150,7 +150,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         &self,
         id: Uuid,
     ) -> Result<Option<Vec<u8>>, IntegrationStoreError> {
-        db(sqlx::query_scalar("SELECT secret_sealed FROM cloud_integration_connections WHERE id=? AND status='active'")
+        db(crate::sqlite_driver::query_scalar("SELECT secret_sealed FROM cloud_integration_connections WHERE id=? AND status='active'")
             .bind(id.to_string()).fetch_optional(&self.pool).await.map(|row| row.flatten()))
     }
 
@@ -162,7 +162,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
         retention: i64,
     ) -> Result<DeliveryRecordOutcome, IntegrationStoreError> {
         let mut tx = db(self.pool.begin_with("BEGIN IMMEDIATE").await)?;
-        let inserted = db(sqlx::query("INSERT INTO cloud_integration_events(connection_id,delivery_id,payload,received_at) VALUES(?,?,?,?) ON CONFLICT(connection_id,delivery_id) DO NOTHING")
+        let inserted = db(crate::sqlite_driver::query("INSERT INTO cloud_integration_events(connection_id,delivery_id,payload,received_at) VALUES(?,?,?,?) ON CONFLICT(connection_id,delivery_id) DO NOTHING")
             .bind(connection_id.to_string()).bind(delivery_id).bind(payload.to_string()).bind(now())
             .execute(&mut *tx).await)?;
         if inserted.rows_affected() == 0 {
@@ -173,7 +173,7 @@ impl IntegrationRepository for SqliteIntegrationRepository {
                 })?;
             return Ok(DeliveryRecordOutcome::Duplicate);
         }
-        db(sqlx::query("DELETE FROM cloud_integration_events WHERE connection_id=? AND delivery_id IN (SELECT delivery_id FROM cloud_integration_events WHERE connection_id=? ORDER BY received_at DESC LIMIT -1 OFFSET ?)")
+        db(crate::sqlite_driver::query("DELETE FROM cloud_integration_events WHERE connection_id=? AND delivery_id IN (SELECT delivery_id FROM cloud_integration_events WHERE connection_id=? ORDER BY received_at DESC LIMIT -1 OFFSET ?)")
             .bind(connection_id.to_string()).bind(connection_id.to_string()).bind(retention)
             .execute(&mut *tx).await)?;
         db(tx.commit().await)?;

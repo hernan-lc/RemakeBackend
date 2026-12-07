@@ -6,7 +6,10 @@ use axum::{
     Json,
 };
 use better_auth::axum_integration::AuthUser;
-use cloud_persistence::{AdminRepository, AdminStoreError, SqlxAdminRepository};
+use cloud_persistence::{
+    sqlite_driver::query_scalar as sqlite_query_scalar, AdminRepository, AdminStoreError,
+    SqlxAdminRepository,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -34,7 +37,7 @@ pub async fn roles(pool: &PgPool, user: &str) -> Result<Vec<String>, StatusCode>
 
 pub async fn roles_state(state: &AppState, user: &str) -> Result<Vec<String>, StatusCode> {
     if let Some(pool) = &state.sqlite_pool {
-        return sqlx::query_scalar(
+        return sqlite_query_scalar(
             "SELECT role FROM cloud_account_roles WHERE user_id=? ORDER BY role",
         )
         .bind(user)

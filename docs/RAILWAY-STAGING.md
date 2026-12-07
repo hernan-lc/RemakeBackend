@@ -21,8 +21,15 @@ the same origin. `/health/ready` checks the database schema.
 
 Set these in the Railway service's Variables tab. Never check credentials into Git.
 
-- `DATABASE_URL`: the PostgreSQL connection string. Use a database dedicated to
+- `DATABASE_URL`: either the PostgreSQL connection string or the direct Turso
+  libSQL URL. For the current Turso deployment use
+  `libsql://<database>-<organization>.turso.io` exactly as shown by Turso: no
+  userinfo, password, query string, or fragment. Use a database dedicated to
   staging.
+- `TURSO_AUTH_TOKEN`: required when `DATABASE_URL` is a non-local `libsql://`
+  URL. Create a database token in Turso and store it only as this Railway
+  secret. Do not embed it in `DATABASE_URL`; startup rejects credential-bearing
+  URLs. This variable is not needed for PostgreSQL or embedded file SQLite.
 - `AUTH_SECRET`: random, at least 32 bytes.
 - `APP_ORIGIN`: the public `https://` origin of the service.
 - `PORT`: set by Railway. The API listens on `0.0.0.0:$PORT`. If `BIND_ADDR` is
@@ -37,10 +44,13 @@ proxy-derived client IPs.
 ## Start command, pre-deploy command and healthcheck
 
 - **Start command:** `bash /usr/local/bin/start-cloud`. It runs the API on every
-  deployment and restart, and never applies migrations.
+  deployment and restart. PostgreSQL migrations remain owned by the pre-deploy
+  command; SQLite/libSQL schema convergence is idempotent and should already be
+  a no-op after that command.
 - **Pre-deploy command:** `cloud-api migrate`. It runs once per deployment,
   before the new container starts. A nonzero exit stops the deployment, so the
-  previous version keeps serving.
+  previous version keeps serving. For Turso this validates the auth schema and
+  the `cloud_sqlite_migrations` ledger against the actual remote database.
 - **Healthcheck:** `/health/ready`, with a 120 second timeout. A deployment is
   promoted only after this returns 200. It fails while migrations are missing,
   failed or changed.
@@ -59,6 +69,9 @@ Each startup step logs one line. Look for these in the deploy logs:
 
 - **502 on an active deployment, with no `HTTP listener bound`:** startup stopped.
   Find the `startup configuration rejected` line, which names the variable to fix.
+  With Turso, `TURSO_AUTH_TOKEN is required when DATABASE_URL uses libsql://`
+  means exactly that the secret is absent or blank; an authentication/HTTP error
+  later means the token is present but invalid or the database host is wrong.
 - **Healthcheck fails with 503 on `/health/ready`:** the database is reachable but
   migrations are missing or failed. Check that the pre-deploy migration printed
   `migrations applied`.
@@ -80,7 +93,11 @@ Roll out in this order, stopping at any unexpected change:
    as Code. If one does, run `railway config migrate cutover` first.
 3. `railway config plan`: read-only. Continue only when the changes match this document.
 4. `railway config apply`: changes the live service. Run it only with explicit
-   approval, then deploy and check the startup logs above.
+   approval, then deploy and check the startup logs above. Review every line of
+   the plan first. In particular, Railway's TypeScript IaC currently has no
+   serverless/app-sleep setting; applying a plan that shows
+   `sleepApplication (true → null)` disables that cost-saving behavior on the
+   next deployment. Do not treat the apply step as a mechanical formality.
 5. Remove `railway.toml` only after a clean plan and apply.
 
 Rollback: `railway config migrate undo` restores the Config as Code paths saved by
@@ -154,8 +171,12 @@ the maintenance process has enough temporary disk space for the complete
 backup. Test this procedure on a staging service before relying on it.
 
 With the normal service variables set, run the following using a PostgreSQL
-client at least as new as the server. `NEW_BACKUP_DIR` must not exist and must
-be outside the volume. Run this on the machine where the volume is mounted.
+client at least as new as the server, or with a file-backed SQLite
+`DATABASE_URL`. `NEW_BACKUP_DIR` must not exist and must be outside the volume.
+Run this on the machine where the volume is mounted. These commands fail closed
+for remote `libsql://` databases because they are file-oriented; use
+Turso-native backup/export or point-in-time recovery for Turso database bytes
+and coordinate that with a separate object-volume copy.
 
 ```sh
 cloud-api backup-local /secure-backups/new-backup
@@ -171,8 +192,8 @@ encrypted copy off the volume, independently authenticate the backup, and keep
 application secrets and registry signing keys separately. The manifest detects
 accidental changes; it is not a cryptographic signature or encryption.
 
-To restore, provision a **new, empty** PostgreSQL database and a new, empty
-mode-0700 volume directory. Point `DATABASE_URL` and `STORAGE_LOCAL_DIR` to
+To restore a PostgreSQL or file-backed SQLite archive, provision a **new,
+empty** database and a new, empty mode-0700 volume directory. Point `DATABASE_URL` and `STORAGE_LOCAL_DIR` to
 those targets, stop all writers, and run:
 
 ```sh

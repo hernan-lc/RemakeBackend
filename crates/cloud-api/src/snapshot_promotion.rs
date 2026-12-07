@@ -8,7 +8,8 @@
 //! scanner policy, and every stored object version atomically before any
 //! deployment.
 use crate::snapshot_export::{self, Manifest};
-use sqlx::{PgPool, SqlitePool};
+use cloud_persistence::sqlite_driver::SqlitePool;
+use sqlx::PgPool;
 use std::error::Error;
 use uuid::Uuid;
 

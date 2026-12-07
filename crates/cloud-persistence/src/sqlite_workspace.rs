@@ -4,10 +4,10 @@
 //! `BEGIN IMMEDIATE` transaction, so cursor advancement, quota checks, record
 //! mutation, change-feed insertion, and retention remain one atomic unit.
 //! Read snapshots use ordinary SQLite snapshot isolation for the transaction.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use cloud_contracts::WorkspaceRecord as Record;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 
 use crate::workspace::{
     complete_feed_page, valid, ObservedRecord, WorkspaceChangesPage, WorkspaceMutation,
@@ -18,7 +18,7 @@ fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, WorkspaceStoreError> {
     result.map_err(WorkspaceStoreError::Database)
 }
 
-fn row_record(row: &sqlx::sqlite::SqliteRow) -> Record {
+fn row_record(row: &crate::sqlite_driver::SqliteRow) -> Record {
     Record {
         collection: row.get("collection"),
         key: row.get("key"),
@@ -71,7 +71,7 @@ pub async fn migrate_workspace(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             CHECK ((deleted AND value IS NULL) OR (NOT deleted AND value IS NOT NULL))
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
@@ -88,7 +88,7 @@ impl SqliteWorkspaceRepository {
 
     async fn begin_immediate(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, WorkspaceStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, WorkspaceStoreError> {
         db(self.pool.begin_with("BEGIN IMMEDIATE").await)
     }
 }
@@ -102,7 +102,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         after: Option<String>,
         limit: i64,
     ) -> Result<Vec<ObservedRecord>, WorkspaceStoreError> {
-        let rows = db(sqlx::query("SELECT r.collection,r.key,r.revision,r.deleted,r.value,COALESCE(c.cursor,0) AS observed_cursor FROM cloud_workspace_records r LEFT JOIN cloud_workspace_cursors c ON c.user_id=r.user_id WHERE r.user_id=? AND r.collection=? AND r.key>? ORDER BY r.key LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT r.collection,r.key,r.revision,r.deleted,r.value,COALESCE(c.cursor,0) AS observed_cursor FROM cloud_workspace_records r LEFT JOIN cloud_workspace_cursors c ON c.user_id=r.user_id WHERE r.user_id=? AND r.collection=? AND r.key>? ORDER BY r.key LIMIT ?")
             .bind(user)
             .bind(collection)
             .bind(after.unwrap_or_default())
@@ -130,7 +130,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         collection: &str,
         key: &str,
     ) -> Result<Option<ObservedRecord>, WorkspaceStoreError> {
-        let Some(row) = db(sqlx::query("SELECT r.collection,r.key,r.revision,r.deleted,r.value,COALESCE(c.cursor,0) AS observed_cursor FROM cloud_workspace_records r LEFT JOIN cloud_workspace_cursors c ON c.user_id=r.user_id WHERE r.user_id=? AND r.collection=? AND r.key=?")
+        let Some(row) = db(crate::sqlite_driver::query("SELECT r.collection,r.key,r.revision,r.deleted,r.value,COALESCE(c.cursor,0) AS observed_cursor FROM cloud_workspace_records r LEFT JOIN cloud_workspace_cursors c ON c.user_id=r.user_id WHERE r.user_id=? AND r.collection=? AND r.key=?")
             .bind(user)
             .bind(collection)
             .bind(key)
@@ -170,13 +170,13 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
             }
             None => None,
         };
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "INSERT INTO cloud_workspace_cursors(user_id) VALUES(?) ON CONFLICT DO NOTHING",
         )
         .bind(user)
         .execute(&mut *tx)
         .await)?;
-        let row = db(sqlx::query("SELECT cursor,write_epoch,write_epoch_required FROM cloud_workspace_cursors WHERE user_id=?")
+        let row = db(crate::sqlite_driver::query("SELECT cursor,write_epoch,write_epoch_required FROM cloud_workspace_cursors WHERE user_id=?")
             .bind(user)
             .fetch_one(&mut *tx)
             .await)?;
@@ -189,7 +189,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         if epoch.is_some_and(|epoch| epoch != current_epoch) {
             return Err(WorkspaceStoreError::PreconditionFailed);
         }
-        let previous = db(sqlx::query("SELECT collection,key,revision,value,deleted FROM cloud_workspace_records WHERE user_id=? AND collection=? AND key=?")
+        let previous = db(crate::sqlite_driver::query("SELECT collection,key,revision,value,deleted FROM cloud_workspace_records WHERE user_id=? AND collection=? AND key=?")
             .bind(user)
             .bind(&collection)
             .bind(&key)
@@ -220,13 +220,13 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
             db(tx.commit().await)?;
             return Ok(WorkspaceMutation::Unchanged(previous));
         }
-        let totals = db(sqlx::query(
+        let totals = db(crate::sqlite_driver::query(
             "SELECT count(*) AS records FROM cloud_workspace_records WHERE user_id=?",
         )
         .bind(user)
         .fetch_one(&mut *tx)
         .await)?;
-        let rows = db(sqlx::query(
+        let rows = db(crate::sqlite_driver::query(
             "SELECT collection,key,value FROM cloud_workspace_records WHERE user_id=?",
         )
         .bind(user)
@@ -246,14 +246,14 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         {
             return Err(WorkspaceStoreError::InsufficientStorage);
         }
-        let revision: i64 = db(sqlx::query_scalar(
+        let revision: i64 = db(crate::sqlite_driver::query_scalar(
             "UPDATE cloud_workspace_cursors SET cursor=cursor+1 WHERE user_id=? RETURNING cursor",
         )
         .bind(user)
         .fetch_one(&mut *tx)
         .await)?;
         let deleted = value.is_none();
-        db(sqlx::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_workspace_records(user_id,collection,key,revision,value,deleted) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,key) DO UPDATE SET revision=excluded.revision,value=excluded.value,deleted=excluded.deleted")
             .bind(user)
             .bind(&collection)
             .bind(&key)
@@ -262,7 +262,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
             .bind(deleted)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("INSERT INTO cloud_workspace_changes(user_id,cursor,collection,key,value,deleted) VALUES(?,?,?,?,?,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_workspace_changes(user_id,cursor,collection,key,value,deleted) VALUES(?,?,?,?,?,?)")
             .bind(user)
             .bind(revision)
             .bind(&collection)
@@ -271,7 +271,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
             .bind(deleted)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("DELETE FROM cloud_workspace_changes WHERE user_id=? AND cursor IN (SELECT cursor FROM (SELECT cursor, row_number() OVER (ORDER BY cursor DESC) AS n, sum(COALESCE(length(CAST(value AS BLOB)),0)+256) OVER (ORDER BY cursor DESC) AS bytes FROM cloud_workspace_changes WHERE user_id=?) retained WHERE n>? OR bytes>?)")
+        db(crate::sqlite_driver::query("DELETE FROM cloud_workspace_changes WHERE user_id=? AND cursor IN (SELECT cursor FROM (SELECT cursor, row_number() OVER (ORDER BY cursor DESC) AS n, sum(COALESCE(length(CAST(value AS BLOB)),0)+256) OVER (ORDER BY cursor DESC) AS bytes FROM cloud_workspace_changes WHERE user_id=?) retained WHERE n>? OR bytes>?)")
             .bind(user)
             .bind(user)
             .bind(quota.max_changes)
@@ -294,7 +294,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
     }
 
     async fn head(&self, user: &str) -> Result<i64, WorkspaceStoreError> {
-        db(sqlx::query_scalar(
+        db(crate::sqlite_driver::query_scalar(
             "SELECT COALESCE((SELECT cursor FROM cloud_workspace_cursors WHERE user_id=?),0)",
         )
         .bind(user)
@@ -303,7 +303,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
     }
 
     async fn write_epoch(&self, user: &str) -> Result<(i64, bool), WorkspaceStoreError> {
-        let row = db(sqlx::query("SELECT COALESCE((SELECT write_epoch FROM cloud_workspace_cursors WHERE user_id=?),0) AS write_epoch, COALESCE((SELECT write_epoch_required FROM cloud_workspace_cursors WHERE user_id=?),0) AS write_epoch_required")
+        let row = db(crate::sqlite_driver::query("SELECT COALESCE((SELECT write_epoch FROM cloud_workspace_cursors WHERE user_id=?),0) AS write_epoch, COALESCE((SELECT write_epoch_required FROM cloud_workspace_cursors WHERE user_id=?),0) AS write_epoch_required")
             .bind(user)
             .bind(user)
             .fetch_one(&self.pool)
@@ -317,7 +317,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         require_epoch: bool,
     ) -> Result<i64, WorkspaceStoreError> {
         let mut tx = self.begin_immediate().await?;
-        db(sqlx::query(
+        db(crate::sqlite_driver::query(
             "INSERT INTO cloud_workspace_cursors(user_id) VALUES(?) ON CONFLICT DO NOTHING",
         )
         .bind(user)
@@ -328,7 +328,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         } else {
             "UPDATE cloud_workspace_cursors SET write_epoch=write_epoch+1 WHERE user_id=? AND write_epoch<9223372036854775807 RETURNING write_epoch"
         };
-        let next: Option<i64> = db(sqlx::query_scalar(sql)
+        let next: Option<i64> = db(crate::sqlite_driver::query_scalar(sql)
             .bind(user)
             .fetch_optional(&mut *tx)
             .await)?;
@@ -346,7 +346,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         limit: i64,
     ) -> Result<WorkspaceChangesPage, WorkspaceStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let current: Option<i64> = db(sqlx::query_scalar(
+        let current: Option<i64> = db(crate::sqlite_driver::query_scalar(
             "SELECT cursor FROM cloud_workspace_cursors WHERE user_id=?",
         )
         .bind(user)
@@ -365,7 +365,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         if cursor > current {
             return Err(WorkspaceStoreError::BadRequest);
         }
-        let earliest: Option<i64> = db(sqlx::query_scalar(
+        let earliest: Option<i64> = db(crate::sqlite_driver::query_scalar(
             "SELECT min(cursor) FROM cloud_workspace_changes WHERE user_id=?",
         )
         .bind(user)
@@ -376,7 +376,7 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         {
             return Err(WorkspaceStoreError::Gone);
         }
-        let rows = db(sqlx::query("SELECT collection,key,cursor AS revision,deleted,value FROM cloud_workspace_changes WHERE user_id=? AND cursor>? ORDER BY cursor LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT collection,key,cursor AS revision,deleted,value FROM cloud_workspace_changes WHERE user_id=? AND cursor>? ORDER BY cursor LIMIT ?")
             .bind(user)
             .bind(cursor)
             .bind(limit + 1)
@@ -406,13 +406,13 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
         max_records: i64,
     ) -> Result<WorkspaceSnapshot, WorkspaceStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let cursor: i64 = db(sqlx::query_scalar(
+        let cursor: i64 = db(crate::sqlite_driver::query_scalar(
             "SELECT COALESCE((SELECT cursor FROM cloud_workspace_cursors WHERE user_id=?),0)",
         )
         .bind(user)
         .fetch_one(&mut *tx)
         .await)?;
-        let rows = db(sqlx::query("SELECT collection,key,revision,deleted,value FROM cloud_workspace_records WHERE user_id=? ORDER BY collection,key LIMIT ?")
+        let rows = db(crate::sqlite_driver::query("SELECT collection,key,revision,deleted,value FROM cloud_workspace_records WHERE user_id=? ORDER BY collection,key LIMIT ?")
             .bind(user)
             .bind(max_records + 1)
             .fetch_all(&mut *tx)
@@ -431,9 +431,9 @@ impl WorkspaceRepository for SqliteWorkspaceRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use cloud_contracts::WorkspaceRecord as Record;
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn repository() -> SqliteWorkspaceRepository {
         let pool = SqlitePoolOptions::new()

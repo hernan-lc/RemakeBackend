@@ -4,9 +4,9 @@
 //! registry, not the operator publication pipeline. They intentionally carry
 //! the columns needed to reproduce package pin evaluation; later SQLite
 //! publication support can extend them with explicit migrations.
+use crate::sqlite_driver::SqlitePool;
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::packages::{PackageItemStatus, PackageRecord, PackageRepository, PackageStoreError};
@@ -66,7 +66,7 @@ pub async fn migrate_package_support(pool: &SqlitePool) -> Result<(), sqlx::Erro
             PRIMARY KEY(generation, plugin_id, version, target, release_id)
         )",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        crate::sqlite_driver::query(statement).execute(pool).await?;
     }
     Ok(())
 }
@@ -83,7 +83,7 @@ impl SqlitePackageRepository {
 
     async fn begin_immediate(
         &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, PackageStoreError> {
+    ) -> Result<crate::sqlite_driver::Transaction<'static>, PackageStoreError> {
         db(self.pool.begin_with("BEGIN IMMEDIATE").await)
     }
 }
@@ -101,7 +101,7 @@ impl PackageRepository for SqlitePackageRepository {
     ) -> Result<(), PackageStoreError> {
         let mut tx = self.begin_immediate().await?;
         for overlay in pinned_overlay_ids {
-            let found: Option<String> = db(sqlx::query_scalar("SELECT id FROM cloud_library_documents WHERE owner_user_id=? AND kind='overlay' AND id=?")
+            let found: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT id FROM cloud_library_documents WHERE owner_user_id=? AND kind='overlay' AND id=?")
                 .bind(owner)
                 .bind(overlay.to_string())
                 .fetch_optional(&mut *tx)
@@ -111,14 +111,14 @@ impl PackageRepository for SqlitePackageRepository {
             }
         }
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        db(sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'package',?,1,?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'package',?,1,?)")
             .bind(id.to_string())
             .bind(owner)
             .bind(format!("pkg-{}", id.simple()))
             .bind(&now)
             .execute(&mut *tx)
             .await)?;
-        db(sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,?,?,?,'draft',?)")
+        db(crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,?,?,?,'draft',?)")
             .bind(id.to_string())
             .bind(title)
             .bind(document)
@@ -130,7 +130,7 @@ impl PackageRepository for SqlitePackageRepository {
     }
 
     async fn read(&self, owner: &str, id: Uuid) -> Result<PackageRecord, PackageStoreError> {
-        let row = db(sqlx::query("SELECT d.revision,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=? AND d.kind='package'")
+        let row = db(crate::sqlite_driver::query("SELECT d.revision,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision WHERE d.id=? AND d.owner_user_id=? AND d.kind='package'")
             .bind(id.to_string())
             .bind(owner)
             .fetch_optional(&self.pool)
@@ -144,7 +144,7 @@ impl PackageRepository for SqlitePackageRepository {
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), PackageStoreError> {
         let mut tx = self.begin_immediate().await?;
-        let exists: Option<String> = db(sqlx::query_scalar("SELECT id FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='package'")
+        let exists: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT id FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='package'")
             .bind(id.to_string())
             .bind(owner)
             .fetch_optional(&mut *tx)
@@ -153,13 +153,13 @@ impl PackageRepository for SqlitePackageRepository {
             return Err(PackageStoreError::NotFound);
         }
         db(
-            sqlx::query("DELETE FROM cloud_library_versions WHERE document_id=?")
+            crate::sqlite_driver::query("DELETE FROM cloud_library_versions WHERE document_id=?")
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await,
         )?;
         db(
-            sqlx::query("DELETE FROM cloud_library_documents WHERE id=?")
+            crate::sqlite_driver::query("DELETE FROM cloud_library_documents WHERE id=?")
                 .bind(id.to_string())
                 .execute(&mut *tx)
                 .await,
@@ -172,7 +172,7 @@ impl PackageRepository for SqlitePackageRepository {
         plugin_id: &str,
         version: &str,
     ) -> Result<PackageItemStatus, PackageStoreError> {
-        let generation: Option<i64> = db(sqlx::query_scalar(
+        let generation: Option<i64> = db(crate::sqlite_driver::query_scalar(
             "SELECT generation FROM cloud_registry_generations WHERE status='active'",
         )
         .fetch_optional(&self.pool)
@@ -180,7 +180,7 @@ impl PackageRepository for SqlitePackageRepository {
         let Some(generation) = generation else {
             return Ok(PackageItemStatus::NoActiveGeneration);
         };
-        let row = db(sqlx::query("SELECT (y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id WHERE g.generation=? AND g.plugin_id=? AND g.version=? LIMIT 1")
+        let row = db(crate::sqlite_driver::query("SELECT (y.release_id IS NOT NULL) AS yanked,k.status AS key_status,p.status AS publisher_status FROM cloud_registry_generation_releases g JOIN cloud_plugin_releases r ON r.id=g.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id WHERE g.generation=? AND g.plugin_id=? AND g.version=? LIMIT 1")
             .bind(generation)
             .bind(plugin_id)
             .bind(version)
@@ -208,7 +208,7 @@ impl PackageRepository for SqlitePackageRepository {
         kind: &str,
         revision: Option<i64>,
     ) -> Result<PackageItemStatus, PackageStoreError> {
-        let row = db(sqlx::query("SELECT d.published_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=? AND d.kind=? AND v.status='published'")
+        let row = db(crate::sqlite_driver::query("SELECT d.published_revision FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision WHERE d.id=? AND d.kind=? AND v.status='published'")
             .bind(id.to_string())
             .bind(kind)
             .fetch_optional(&self.pool)
@@ -228,7 +228,7 @@ impl PackageRepository for SqlitePackageRepository {
         kind: &str,
         revision: Option<i64>,
     ) -> Result<PackageItemStatus, PackageStoreError> {
-        let current: Option<i64> = db(sqlx::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind=?")
+        let current: Option<i64> = db(crate::sqlite_driver::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind=?")
             .bind(id.to_string())
             .bind(owner)
             .bind(kind)
@@ -245,9 +245,9 @@ impl PackageRepository for SqlitePackageRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_driver::SqlitePoolOptions;
     use crate::{migrate_library_documents, migrate_package_support};
     use serde_json::json;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -262,7 +262,7 @@ mod tests {
 
     async fn insert_overlay(pool: &SqlitePool, owner: &str, id: Uuid) {
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        sqlx::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'overlay',?,1,?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_documents(id,owner_user_id,kind,slug,revision,created_at) VALUES(?,?, 'overlay',?,1,?)")
             .bind(id.to_string())
             .bind(owner)
             .bind("overlay")
@@ -270,7 +270,7 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,'Overlay','{}',?,'draft',?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_library_versions(document_id,revision,title,document,sha256,status,created_at) VALUES(?,1,'Overlay','{}',?,'draft',?)")
             .bind(id.to_string())
             .bind("a".repeat(64))
             .bind(&now)
@@ -328,16 +328,18 @@ mod tests {
         let publisher = Uuid::new_v4();
         let key = Uuid::new_v4();
         let release = Uuid::new_v4();
-        sqlx::query("INSERT INTO cloud_registry_generations(generation,status) VALUES(1,'active')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO cloud_publishers(id,status) VALUES(?,'approved')")
+        crate::sqlite_driver::query(
+            "INSERT INTO cloud_registry_generations(generation,status) VALUES(1,'active')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::sqlite_driver::query("INSERT INTO cloud_publishers(id,status) VALUES(?,'approved')")
             .bind(publisher.to_string())
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_publisher_keys(id,publisher_id,status) VALUES(?,?,'approved')",
         )
         .bind(key.to_string())
@@ -345,7 +347,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::sqlite_driver::query(
             "INSERT INTO cloud_plugin_releases(id,publisher_id,publisher_key_id) VALUES(?,?,?)",
         )
         .bind(release.to_string())
@@ -354,7 +356,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,release_id) VALUES(1,'plugin','1.0.0',?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_registry_generation_releases(generation,plugin_id,version,release_id) VALUES(1,'plugin','1.0.0',?)")
             .bind(release.to_string())
             .execute(&pool)
             .await
@@ -363,7 +365,7 @@ mod tests {
             repo.evaluate_plugin("plugin", "1.0.0").await.unwrap(),
             PackageItemStatus::Ready
         );
-        sqlx::query("INSERT INTO cloud_release_yanks(release_id) VALUES(?)")
+        crate::sqlite_driver::query("INSERT INTO cloud_release_yanks(release_id) VALUES(?)")
             .bind(release.to_string())
             .execute(&pool)
             .await

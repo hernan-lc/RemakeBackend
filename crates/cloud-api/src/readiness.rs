@@ -1,6 +1,7 @@
 //! Read-only readiness checks. They never apply migrations or expose schema details.
 use crate::AppState;
 use axum::{extract::State, http::StatusCode};
+use cloud_persistence::sqlite_driver::query_scalar as sqlite_query_scalar;
 use sqlx::migrate::Migrator;
 use std::time::Duration;
 
@@ -15,17 +16,17 @@ pub async fn ready(State(state): State<AppState>) -> StatusCode {
 
 async fn check(state: &AppState) -> bool {
     if let Some(pool) = &state.sqlite_pool {
-        let applied: Result<bool, _> = sqlx::query_scalar(
+        let applied: Result<bool, _> = sqlite_query_scalar(
             "SELECT EXISTS(SELECT 1 FROM cloud_sqlite_migrations WHERE name='0020_library_digest_repairs')",
         )
         .fetch_one(pool)
         .await;
-        let auth_user: Result<i64, _> = sqlx::query_scalar(
+        let auth_user: Result<i64, _> = sqlite_query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='user'",
         )
         .fetch_one(pool)
         .await;
-        let kv: Result<i64, _> = sqlx::query_scalar(
+        let kv: Result<i64, _> = sqlite_query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='_better_auth_kv'",
         )
         .fetch_one(pool)

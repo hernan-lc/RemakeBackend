@@ -11,9 +11,9 @@ use crate::snapshots::{
     SnapshotPreparedRow, SnapshotPromotionCheckRow, SnapshotResult, SnapshotStoreError,
     SnapshotVerificationRow,
 };
+use crate::sqlite_driver::{SqliteConnection, SqlitePool, Transaction};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 fn invariant(message: &str) -> SnapshotStoreError {
@@ -39,7 +39,7 @@ fn digest(parts: &[&str]) -> String {
 pub async fn sqlite_capture_prepared_rows(
     conn: &mut SqliteConnection,
 ) -> SnapshotResult<Vec<SnapshotPreparedRow>> {
-    let rows = sqlx::query("SELECT q.id AS job,q.prepared_key,q.prepared_version_id,q.requested_by AS requester,r.publisher_id,r.plugin_id,r.version,r.target,p.namespace,p.status AS publisher_status,u.expected_sha256,u.expected_size,u.status AS upload_status,k.key_id,k.public_key,k.fingerprint,k.status AS key_status,k.requested_by AS key_requester,r.status AS release_status,r.requested_by AS release_requester,u.requested_by AS upload_requester,v.status AS verification_status,v.result_class AS verification_result,m.decision AS moderation_decision,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,y.release_id IS NOT NULL AS yanked,q.result_class AS publication_result FROM cloud_publication_jobs q JOIN cloud_plugin_releases r ON r.id=q.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE q.status='prepared' ORDER BY q.id LIMIT 10001")
+    let rows = crate::sqlite_driver::query("SELECT q.id AS job,q.prepared_key,q.prepared_version_id,q.requested_by AS requester,r.publisher_id,r.plugin_id,r.version,r.target,p.namespace,p.status AS publisher_status,u.expected_sha256,u.expected_size,u.status AS upload_status,k.key_id,k.public_key,k.fingerprint,k.status AS key_status,k.requested_by AS key_requester,r.status AS release_status,r.requested_by AS release_requester,u.requested_by AS upload_requester,v.status AS verification_status,v.result_class AS verification_result,m.decision AS moderation_decision,a.severity AS advisory_severity,a.message AS advisory_message,a.url AS advisory_url,y.release_id IS NOT NULL AS yanked,q.result_class AS publication_result FROM cloud_publication_jobs q JOIN cloud_plugin_releases r ON r.id=q.release_id JOIN cloud_publishers p ON p.id=r.publisher_id JOIN cloud_upload_sessions u ON u.id=r.upload_id AND u.publisher_id=r.publisher_id JOIN cloud_publisher_keys k ON k.id=r.publisher_key_id AND k.publisher_id=r.publisher_id LEFT JOIN cloud_verification_jobs v ON v.upload_id=u.id AND v.release_id=r.id LEFT JOIN cloud_moderation_events m ON m.release_id=r.id LEFT JOIN cloud_release_yanks y ON y.release_id=r.id LEFT JOIN cloud_release_advisories a ON a.release_id=r.id WHERE q.status='prepared' ORDER BY q.id LIMIT 10001")
         .fetch_all(&mut *conn)
         .await?;
     if rows.len() > 10_000 {
@@ -52,7 +52,7 @@ pub async fn sqlite_capture_prepared_rows(
         let release_requester: String = row.get("release_requester");
         let upload_requester: String = row.get("upload_requester");
         let key_requester: String = row.get("key_requester");
-        let role_rows: Vec<(String,)> = sqlx::query_as(
+        let role_rows: Vec<(String,)> = crate::sqlite_driver::query_as(
             "SELECT role FROM cloud_account_roles WHERE user_id=? AND role IN ('admin','moderator') ORDER BY role",
         )
         .bind(&requester)
@@ -63,7 +63,7 @@ pub async fn sqlite_capture_prepared_rows(
             .map(|(role,)| format!("role:{role}"))
             .collect::<Vec<_>>()
             .join(",");
-        let member: bool = sqlx::query_scalar(
+        let member: bool = crate::sqlite_driver::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM cloud_publisher_memberships WHERE publisher_id=? AND user_id=?)",
         )
         .bind(&publisher)
@@ -154,7 +154,7 @@ pub async fn sqlite_capture_prepared_rows(
     Ok(items)
 }
 
-fn candidate_revision(row: &sqlx::sqlite::SqliteRow) -> String {
+fn candidate_revision(row: &crate::sqlite_driver::SqliteRow) -> String {
     digest(&[
         &row.get::<String, _>("status"),
         &row.get::<String, _>("root_fingerprint"),
@@ -167,7 +167,7 @@ pub async fn sqlite_snapshot_candidate(
     conn: &mut SqliteConnection,
     id: Uuid,
 ) -> SnapshotResult<Option<SnapshotCandidateRow>> {
-    let row = sqlx::query("SELECT status,root_fingerprint,inventory_sha256,file_count FROM cloud_snapshot_candidates WHERE id=?")
+    let row = crate::sqlite_driver::query("SELECT status,root_fingerprint,inventory_sha256,file_count FROM cloud_snapshot_candidates WHERE id=?")
         .bind(id.to_string())
         .fetch_optional(&mut *conn)
         .await?;
@@ -184,7 +184,7 @@ pub async fn sqlite_snapshot_candidate_files(
     conn: &mut SqliteConnection,
     id: Uuid,
 ) -> SnapshotResult<Vec<SnapshotCandidateFileRow>> {
-    let rows = sqlx::query("SELECT path,sha256,size,object_key,version_id FROM cloud_snapshot_candidate_files WHERE candidate_id=? ORDER BY path LIMIT 41001")
+    let rows = crate::sqlite_driver::query("SELECT path,sha256,size,object_key,version_id FROM cloud_snapshot_candidate_files WHERE candidate_id=? ORDER BY path LIMIT 41001")
         .bind(id.to_string())
         .fetch_all(&mut *conn)
         .await?;
@@ -212,42 +212,42 @@ pub async fn sqlite_snapshot_candidate_files(
 pub async fn sqlite_begin_snapshot_tx(
     pool: &SqlitePool,
     write: bool,
-) -> SnapshotResult<Transaction<'static, Sqlite>> {
+) -> SnapshotResult<Transaction<'static>> {
     pool.begin_with(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })
         .await
         .map_err(Into::into)
 }
 
 pub async fn sqlite_insert_snapshot_candidate(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     id: Uuid,
     root_fingerprint: &str,
     inventory_sha256: &str,
     release_count: i32,
     file_count: i32,
 ) -> SnapshotResult<()> {
-    sqlx::query("INSERT INTO cloud_snapshot_candidates(id,status,root_fingerprint,inventory_sha256,release_count,file_count,created_at) VALUES(?,'candidate',?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_snapshot_candidates(id,status,root_fingerprint,inventory_sha256,release_count,file_count,created_at) VALUES(?,'candidate',?,?,?,?,?)")
         .bind(id.to_string()).bind(root_fingerprint).bind(inventory_sha256).bind(release_count).bind(file_count).bind(now())
         .execute(&mut **tx).await?;
     Ok(())
 }
 
 pub async fn sqlite_insert_snapshot_candidate_release(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     candidate_id: Uuid,
     publication_job_id: Uuid,
     prepared_key: &str,
     prepared_version_id: &str,
     sha256: &str,
 ) -> SnapshotResult<()> {
-    sqlx::query("INSERT INTO cloud_snapshot_candidate_releases(candidate_id,publication_job_id,prepared_key,prepared_version_id,sha256) VALUES(?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_snapshot_candidate_releases(candidate_id,publication_job_id,prepared_key,prepared_version_id,sha256) VALUES(?,?,?,?,?)")
         .bind(candidate_id.to_string()).bind(publication_job_id.to_string()).bind(prepared_key).bind(prepared_version_id).bind(sha256)
         .execute(&mut **tx).await?;
     Ok(())
 }
 
 pub async fn sqlite_insert_snapshot_candidate_file(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     candidate_id: Uuid,
     path: &str,
     sha256: &str,
@@ -255,19 +255,19 @@ pub async fn sqlite_insert_snapshot_candidate_file(
     object_key: &str,
     version_id: &str,
 ) -> SnapshotResult<()> {
-    sqlx::query("INSERT INTO cloud_snapshot_candidate_files(candidate_id,path,sha256,size,object_key,version_id) VALUES(?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_snapshot_candidate_files(candidate_id,path,sha256,size,object_key,version_id) VALUES(?,?,?,?,?,?)")
         .bind(candidate_id.to_string()).bind(path).bind(sha256).bind(size).bind(object_key).bind(version_id)
         .execute(&mut **tx).await?;
     Ok(())
 }
 
 pub async fn sqlite_insert_system_audit_event(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     actor_user_id: &str,
     subject_id: Uuid,
     action: &str,
 ) -> SnapshotResult<()> {
-    sqlx::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
         .bind(Uuid::new_v4().to_string()).bind(actor_user_id).bind(subject_id.to_string()).bind(action).bind(now())
         .execute(&mut **tx).await?;
     Ok(())
@@ -277,7 +277,7 @@ pub async fn sqlite_snapshot_verification_row(
     conn: &mut SqliteConnection,
     id: Uuid,
 ) -> SnapshotResult<Option<SnapshotVerificationRow>> {
-    let row = sqlx::query("SELECT inventory_sha256,release_count FROM cloud_snapshot_candidates WHERE id=? AND status='candidate'")
+    let row = crate::sqlite_driver::query("SELECT inventory_sha256,release_count FROM cloud_snapshot_candidates WHERE id=? AND status='candidate'")
         .bind(id.to_string()).fetch_optional(&mut *conn).await?;
     Ok(row.map(|row| SnapshotVerificationRow {
         inventory_sha256: row.get("inventory_sha256"),
@@ -289,7 +289,7 @@ pub async fn sqlite_snapshot_candidate_release_links(
     conn: &mut SqliteConnection,
     candidate_id: Uuid,
 ) -> SnapshotResult<Vec<SnapshotCandidateReleaseLink>> {
-    let rows = sqlx::query("SELECT publication_job_id,prepared_key,prepared_version_id,sha256 FROM cloud_snapshot_candidate_releases WHERE candidate_id=? ORDER BY publication_job_id LIMIT 10001")
+    let rows = crate::sqlite_driver::query("SELECT publication_job_id,prepared_key,prepared_version_id,sha256 FROM cloud_snapshot_candidate_releases WHERE candidate_id=? ORDER BY publication_job_id LIMIT 10001")
         .bind(candidate_id.to_string()).fetch_all(&mut *conn).await?;
     Ok(rows
         .into_iter()
@@ -306,7 +306,7 @@ pub async fn sqlite_list_promotion_checks(
     pool: &SqlitePool,
     candidate_id: Uuid,
 ) -> SnapshotResult<Vec<SnapshotPromotionCheckRow>> {
-    let rows = sqlx::query("SELECT id,candidate_id,inventory_sha256,manifest_sha256,decision,operator,reason,created_at FROM cloud_snapshot_promotion_checks WHERE candidate_id=? ORDER BY created_at,id")
+    let rows = crate::sqlite_driver::query("SELECT id,candidate_id,inventory_sha256,manifest_sha256,decision,operator,reason,created_at FROM cloud_snapshot_promotion_checks WHERE candidate_id=? ORDER BY created_at,id")
         .bind(candidate_id.to_string()).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
@@ -325,29 +325,33 @@ pub async fn sqlite_list_promotion_checks(
 }
 
 pub async fn sqlite_candidate_inventory_for_update(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     candidate_id: Uuid,
 ) -> SnapshotResult<Option<String>> {
-    sqlx::query_scalar("SELECT inventory_sha256 FROM cloud_snapshot_candidates WHERE id=?")
-        .bind(candidate_id.to_string())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(Into::into)
+    crate::sqlite_driver::query_scalar(
+        "SELECT inventory_sha256 FROM cloud_snapshot_candidates WHERE id=?",
+    )
+    .bind(candidate_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn sqlite_lock_candidate_files_for_share(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     candidate_id: Uuid,
 ) -> SnapshotResult<()> {
-    sqlx::query("SELECT path FROM cloud_snapshot_candidate_files WHERE candidate_id=?")
-        .bind(candidate_id.to_string())
-        .fetch_all(&mut **tx)
-        .await?;
+    crate::sqlite_driver::query(
+        "SELECT path FROM cloud_snapshot_candidate_files WHERE candidate_id=?",
+    )
+    .bind(candidate_id.to_string())
+    .fetch_all(&mut **tx)
+    .await?;
     Ok(())
 }
 
 pub async fn sqlite_insert_promotion_check(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_>,
     candidate_id: Uuid,
     inventory_sha256: &str,
     manifest_sha256: Option<&str>,
@@ -356,7 +360,7 @@ pub async fn sqlite_insert_promotion_check(
     reason: &str,
 ) -> SnapshotResult<Uuid> {
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO cloud_snapshot_promotion_checks(id,candidate_id,inventory_sha256,manifest_sha256,decision,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)")
+    crate::sqlite_driver::query("INSERT INTO cloud_snapshot_promotion_checks(id,candidate_id,inventory_sha256,manifest_sha256,decision,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)")
         .bind(id.to_string()).bind(candidate_id.to_string()).bind(inventory_sha256).bind(manifest_sha256).bind(decision).bind(operator).bind(reason).bind(now())
         .execute(&mut **tx).await?;
     Ok(id)

@@ -29,12 +29,12 @@ ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core", "pem"] }
 rand = "0.10"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
-better-auth = { workspace = true, features = ["axum", "sqlx", "sqlite"] }
+better-auth = { workspace = true, features = ["axum", "sqlx", "libsql"] }
 better-auth-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "migrate", "macros", "uuid", "chrono"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "migrate", "macros", "uuid", "chrono"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "io-util", "fs", "process"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -48,6 +48,7 @@ hex = { workspace = true }
 hmac = { workspace = true }
 aes-gcm = "0.11"
 percent-encoding = "2"
+secrecy = "0.10"
 
 [dev-dependencies]
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "test-utils"] }
