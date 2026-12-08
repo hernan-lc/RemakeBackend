@@ -33,7 +33,7 @@ pub const OVERLAY_KINDS: &[&str] = &[
     "likes",
     "ranking",
 ];
-const ELEMENT_TYPES: &[&str] = &["text", "avatar", "art"];
+const ELEMENT_TYPES: &[&str] = &["text", "avatar", "art", "widget"];
 const FIELDS: &[&str] = &[
     "viewer.name",
     "viewer.handle",
@@ -61,7 +61,7 @@ const TOP_KEYS: &[&str] = &[
     "capabilities",
 ];
 const ELEMENT_KEYS: &[&str] = &[
-    "id", "type", "x", "y", "width", "height", "opacity", "source", "assetId", "text",
+    "id", "type", "x", "y", "width", "height", "opacity", "source", "assetId", "text", "widget",
 ];
 
 pub fn routes() -> Router<AppState> {
@@ -217,7 +217,7 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
                 }
                 capabilities.insert("live.read");
             }
-            _ => {
+            "art" => {
                 let asset = element["assetId"].as_str().ok_or("missingAsset")?;
                 let asset = Uuid::parse_str(asset).map_err(|_| "missingAsset")?;
                 if element.get("text").is_some() {
@@ -228,6 +228,34 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
                 }
                 assets.insert(asset);
             }
+            "widget" => {
+                if element.get("assetId").is_some()
+                    || element.get("text").is_some()
+                    || element.get("source").is_some()
+                {
+                    return Err("invalidWidget");
+                }
+                let widget = element["widget"].as_object().ok_or("invalidWidget")?;
+                if widget.len() != 2
+                    || !widget.contains_key("kind")
+                    || !widget.contains_key("design")
+                {
+                    return Err("invalidWidget");
+                }
+                let kind = widget["kind"].as_str().ok_or("invalidWidget")?;
+                if !OVERLAY_KINDS.contains(&kind) {
+                    return Err("invalidWidget");
+                }
+                // A widget design is arbitrary editor JSON; the document byte
+                // limit bounds its real size, this bounds its key count.
+                let design = widget["design"].as_object().ok_or("invalidWidget")?;
+                if design.len() > 256 {
+                    return Err("invalidWidget");
+                }
+                // Widget designs may interpolate live event fields.
+                capabilities.insert("live.read");
+            }
+            _ => return Err("invalidElementType"),
         }
     }
     let declared: BTreeSet<&str> = match document.get("capabilities") {
@@ -610,6 +638,22 @@ mod tests {
         let mut doc = overlay();
         doc["elements"] = json!((0..65).map(|i| json!({"id": format!("e{i}"), "type": "text", "x": 0, "y": 0, "width": 1, "height": 1, "source": {"kind": "static", "text": "x"}})).collect::<Vec<_>>());
         assert_eq!(check(&doc), Err("tooManyElements"));
+    }
+
+    #[test]
+    fn widget_elements_carry_a_known_kind_and_a_bounded_design() {
+        let mut doc = overlay();
+        doc["elements"] = json!([
+            {"id": "widget", "type": "widget", "x": 0, "y": 0, "width": 400, "height": 100,
+             "widget": {"kind": "gift", "design": {"radius": 12}}}
+        ]);
+        doc["capabilities"] = json!(["live.read"]);
+        let checked = check(&doc).unwrap();
+        assert!(checked.capabilities.contains("live.read"));
+        doc["elements"][0]["widget"]["kind"] = json!("unknown");
+        assert_eq!(check(&doc), Err("invalidWidget"));
+        doc["elements"][0]["widget"] = json!({"kind": "gift", "design": {}, "extra": true});
+        assert_eq!(check(&doc), Err("invalidWidget"));
     }
 
     #[test]
