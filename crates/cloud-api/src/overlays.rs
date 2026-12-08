@@ -61,7 +61,11 @@ const TOP_KEYS: &[&str] = &[
     "capabilities",
 ];
 const ELEMENT_KEYS: &[&str] = &[
-    "id", "type", "x", "y", "width", "height", "opacity", "source", "assetId", "text", "widget",
+    "id", "type", "x", "y", "width", "height", "opacity", "source", "assetId", "text", "widget", "style",
+];
+const STYLE_KEYS: &[&str] = &[
+    "color", "background", "borderColor", "borderWidth", "radius", "fontSize", "fontWeight",
+    "fontFamily", "textAlign", "lineHeight", "letterSpacing", "padding", "shadow",
 ];
 
 pub fn routes() -> Router<AppState> {
@@ -92,6 +96,76 @@ pub struct Checked {
 
 fn int(value: &Value) -> Option<i64> {
     value.as_i64()
+}
+
+
+fn is_hex_color(value: &str) -> bool {
+    let hex = value.strip_prefix('#').unwrap_or("");
+    (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Mirrors the app's closed element style: no free CSS, only bounded numbers,
+/// enums and hex colors. Unknown keys are refused.
+fn check_style(style: &Value) -> bool {
+    let Some(object) = style.as_object() else {
+        return false;
+    };
+    if object.keys().any(|key| !STYLE_KEYS.contains(&key.as_str())) {
+        return false;
+    }
+    for key in ["color", "background", "borderColor"] {
+        match object.get(key) {
+            None => {}
+            Some(value) => {
+                if !value.as_str().is_some_and(is_hex_color) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (key, min, max) in [
+        ("borderWidth", 0.0, 8.0),
+        ("radius", 0.0, 48.0),
+        ("fontSize", 8.0, 96.0),
+        ("fontWeight", 100.0, 900.0),
+        ("lineHeight", 1.0, 3.0),
+        ("letterSpacing", -2.0, 8.0),
+        ("padding", 0.0, 48.0),
+    ] {
+        match object.get(key) {
+            None => {}
+            Some(value) => {
+                if !value.as_f64().is_some_and(|number| (min..=max).contains(&number)) {
+                    return false;
+                }
+            }
+        }
+    }
+    match object.get("fontFamily") {
+        None => {}
+        Some(value) => {
+            if !matches!(value.as_str(), Some("sans" | "serif" | "mono")) {
+                return false;
+            }
+        }
+    }
+    match object.get("textAlign") {
+        None => {}
+        Some(value) => {
+            if !matches!(value.as_str(), Some("left" | "center" | "right")) {
+                return false;
+            }
+        }
+    }
+    match object.get("shadow") {
+        None => {}
+        Some(value) => {
+            if !value.is_boolean() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Validates the document without touching the database. Ownership of the
@@ -169,6 +243,11 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
         };
         if !fits {
             return Err("invalidGeometry");
+        }
+        if let Some(style) = element.get("style") {
+            if !check_style(style) {
+                return Err("invalidStyle");
+            }
         }
         match element.get("opacity") {
             None => {}
@@ -654,6 +733,19 @@ mod tests {
         assert_eq!(check(&doc), Err("invalidWidget"));
         doc["elements"][0]["widget"] = json!({"kind": "gift", "design": {}, "extra": true});
         assert_eq!(check(&doc), Err("invalidWidget"));
+    }
+
+    #[test]
+    fn element_style_is_closed_and_bounded() {
+        let mut doc = overlay();
+        doc["elements"][0]["style"] = json!({"color": "#ff00aa", "fontSize": 20, "textAlign": "center"});
+        assert!(check(&doc).is_ok());
+        doc["elements"][0]["style"] = json!({"color": "red"});
+        assert_eq!(check(&doc), Err("invalidStyle"));
+        doc["elements"][0]["style"] = json!({"position": "absolute"});
+        assert_eq!(check(&doc), Err("invalidStyle"));
+        doc["elements"][0]["style"] = json!({"fontSize": 200});
+        assert_eq!(check(&doc), Err("invalidStyle"));
     }
 
     #[test]
