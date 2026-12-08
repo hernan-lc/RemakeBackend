@@ -80,8 +80,8 @@ per-resource caps and row locks instead.
 
 | Surface | Status | Limits |
 | --- | --- | --- |
-| `/api/v3/assets` (upload, keyset list, read, `PATCH` label, `DELETE`) | Experimental | PNG/JPEG/WebP up to 512 KiB, 200 assets and 32 MiB per account, labels up to 120 characters. Delete is refused (`conflict`) while any overlay revision references the asset. Rasters are validated by header only, not decoded. Assets of deleted accounts are not removed (no foreign key to the user table). |
-| `/api/v3/overlays` (create, keyset list, read, revise, revision list and read, `DELETE`) | Experimental | 50 overlays, 100 revisions each and 16 MiB per account; delete refused while a package pins the overlay; private, never in the v2 review. No rendering in the backend and no revision pruning. |
+| `/api/v3/assets` (upload, keyset list, read, `PATCH` label, `DELETE`) | Experimental | PNG/JPEG/WebP up to 512 KiB, 200 assets and 32 MiB per account, labels up to 120 characters. Widget backups do not reference assets, so deletion is never blocked by them. Rasters are validated by header only, not decoded. Assets of deleted accounts are not removed (no foreign key to the user table). |
+| `/api/v3/overlays` (create, keyset list, read, revise, revision list and read, `DELETE`) | Experimental | Widget source backups (`title`/`behavior`/`template`, schema v2): 50 backups, 100 revisions each and 16 MiB per account; delete refused while a package pins the backup; private, never in the v2 review. The backend stores sources only — no compiling or rendering server-side — and there is no revision pruning. |
 | `/api/v3/packages` (create, read, preflight, `DELETE`) | Experimental | Pins by version/revision; applied only by the client. Deleting a package releases its pinned overlays. |
 
 All v3 additions are covered by PostgreSQL integration tests that ran on PostgreSQL 18.6

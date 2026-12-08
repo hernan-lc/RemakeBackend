@@ -292,11 +292,9 @@ The asset bytes route keeps `private, max-age=300`.
   `null` clears the label) returns the asset. Idempotent. Other accounts get
   `notFound`.
 - `DELETE /api/v3/assets/{id}` returns `{"id","deleted":true}`. Owner only
-  (`notFound` for anyone else). **`conflict` while any overlay revision of the same
-  owner still names the asset**, in any retained revision and whatever spelling of
-  the UUID the stored document used (hyphenated, simple, braced, `urn:uuid:`,
-  any case). Packages cannot reference assets, so overlays are the only reference.
-  Otherwise the row is deleted and the quota is free immediately (quota is always
+  (`notFound` for anyone else). Widget backups (below) carry template sources
+  only and never reference assets, so nothing blocks deletion. The row is
+  deleted and the quota is free immediately (quota is always
   computed from the stored rows). A second delete is `notFound`; re-uploading the
   same bytes later creates a new id. Writes (`PATCH`, `DELETE`): 60 a minute per
   account (`asset-write`).
@@ -309,11 +307,16 @@ nullable `label` (existing rows stay `NULL`) and the index for the listing order
 
 - `POST /api/v3/overlays`, `GET /api/v3/overlays/{id}`,
   `POST /api/v3/overlays/{id}/revisions` (`expectedRevision`): unchanged requests and
-  responses. Schema version 1: canvas 320–3840 × 180–2160; up to 64 elements of type
-  `text`, `avatar` or `art`; geometry must fit the canvas; text comes from a static
-  string or an allow-listed event field; art references an asset owned by the same
-  account. Unknown keys are refused. Kinds: follow, gift, chat, share, subscribe,
-  likes, ranking. Overlays stay private and are never published through the v2 review.
+  responses. Schema version 2 is a **widget backup**: `{title, behavior, template}`
+  where `behavior` is the closed local config (`alert`, `gift-combo`, `chat-list`,
+  `leaderboard`, `ranking`, `reveal`; known keys only, bounded numbers) and
+  `template` is the restricted Vue template source (at most 32 KiB, must contain a
+  `<template>` block and no `<script>`). Unknown keys are refused. The backend
+  validates the template with the shared desktop compiler crate (vize +
+  utilitycss, artifacts discarded) and stores the source as an immutable
+  revision; it never executes it, and the desktop compiles again on restore.
+  Backups stay private and are never published through the v2 review. (Schema
+  version 1 canvas documents are no longer written; retained rows stay readable.)
 - `GET /api/v3/overlays?limit&cursor` returns `{items, nextCursor}` with the same
   paging rules as assets, ordered by creation (newest first). A summary item is
   `id`, `kind` (the overlay kind), `name` (the document `title`; the schema has no

@@ -20,6 +20,7 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 tiktools-plugin-registry = { workspace = true }
 tiktools-plugin-api = { workspace = true }
+tiktools-widget-template = { workspace = true }
 tiktools-plugin-package = { workspace = true }
 axum = "0.8"
 hyper = "1"

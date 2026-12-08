@@ -1,9 +1,12 @@
-//! Versioned overlay documents.
+//! Widget backup documents.
 //!
-//! An overlay is a fixed-schema layout: a canvas, a bounded list of typed
-//! elements and the assets they reference. Elements are chosen from the set the
-//! renderer knows; there are no free-form nodes, scripts or URLs. Dynamic values
-//! may come only from the allow-listed event fields.
+//! The cloud is a backup store for local widget documents: it keeps the
+//! source (`title`, `behavior`, `template`) as immutable revisions and
+//! serves them back for restore. Templates are validated with the desktop
+//! compiler crate (`tiktools-widget-template`: vize parse + restrictions +
+//! utilitycss compilation) and the artifacts discarded — nothing is ever
+//! executed server-side, and the desktop compiles again on restore.
+//! Behavior configs stay closed (known types, known keys, bounded numbers).
 
 use crate::{
     api_error::{Authenticated, Kind, RequestId, V3Error},
@@ -20,10 +23,14 @@ use axum::{
 };
 use cloud_persistence::OverlayStoreError;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// Backup document schema version. Version 1 was the canvas-element layout;
+/// version 2 is the widget source backup above.
+pub const SCHEMA_VERSION: i64 = 2;
+/// Starter kinds announced to clients; a backup's kind is derived from its
+/// behavior (see `document_kind`).
 pub const OVERLAY_KINDS: &[&str] = &[
     "follow",
     "gift",
@@ -32,41 +39,17 @@ pub const OVERLAY_KINDS: &[&str] = &[
     "subscribe",
     "likes",
     "ranking",
+    "reveal",
 ];
-const ELEMENT_TYPES: &[&str] = &["text", "avatar", "art", "widget"];
-const FIELDS: &[&str] = &[
-    "viewer.name",
-    "viewer.handle",
-    "viewer.avatar",
-    "gift.name",
-    "gift.count",
-    "gift.diamonds",
-    "chat.message",
-    "points.total",
-];
-const MAX_ELEMENTS: usize = 64;
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+const MAX_TEMPLATE_BYTES: usize = 32 * 1024;
 /// Per-account limits. Every revision is retained as its own row, so both the
-/// revision count per overlay and the total stored bytes are bounded.
+/// revision count per backup and the total stored bytes are bounded.
 pub const MAX_OVERLAYS_PER_OWNER: i64 = 50;
 pub const MAX_REVISIONS_PER_OVERLAY: i64 = 100;
 pub const MAX_BYTES_PER_OWNER: i64 = 16 * 1024 * 1024;
 const SCOPE: &str = "overlays";
-const TOP_KEYS: &[&str] = &[
-    "overlayVersion",
-    "kind",
-    "title",
-    "canvas",
-    "elements",
-    "capabilities",
-];
-const ELEMENT_KEYS: &[&str] = &[
-    "id", "type", "x", "y", "width", "height", "opacity", "source", "assetId", "text", "widget", "style",
-];
-const STYLE_KEYS: &[&str] = &[
-    "color", "background", "borderColor", "borderWidth", "radius", "fontSize", "fontWeight",
-    "fontFamily", "textAlign", "lineHeight", "letterSpacing", "padding", "shadow",
-];
+const TOP_KEYS: &[&str] = &["title", "behavior", "template"];
 
 pub fn routes() -> Router<AppState> {
     let no_store = || axum::middleware::map_response(crate::sync::no_store);
@@ -86,277 +69,133 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-/// Result of a successful structural check: the asset ids the overlay needs
-/// and the capabilities it must declare.
+/// Result of a successful structural check. Widget backups reference no
+/// cloud assets and declare no capabilities, so both sets stay empty; the
+/// fields remain for the store contract.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Checked {
     pub assets: BTreeSet<Uuid>,
     pub capabilities: BTreeSet<&'static str>,
 }
 
-fn int(value: &Value) -> Option<i64> {
-    value.as_i64()
+fn check_number(behavior: &Value, key: &str, max: f64) -> Result<(), &'static str> {
+    match behavior.get(key).and_then(Value::as_f64) {
+        Some(value) if value.is_finite() && (0.0..=max).contains(&value) => Ok(()),
+        _ => Err("invalidBehavior"),
+    }
 }
 
-
-fn is_hex_color(value: &str) -> bool {
-    let hex = value.strip_prefix('#').unwrap_or("");
-    (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Mirrors the app's closed element style: no free CSS, only bounded numbers,
-/// enums and hex colors. Unknown keys are refused.
-fn check_style(style: &Value) -> bool {
-    let Some(object) = style.as_object() else {
-        return false;
+/// Closed behavior validation, mirroring the desktop document rules:
+/// known types, known keys only, bounded numbers, required ids.
+fn check_behavior(behavior: &Value) -> Result<(), &'static str> {
+    let object = behavior.as_object().ok_or("invalidBehavior")?;
+    let kind = behavior
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("invalidBehavior")?;
+    let allowed_keys: &[&str] = match kind {
+        "alert" => &["type", "event", "visibleMs"],
+        "gift-combo" => &["type", "visibleMs", "comboTimeoutMs", "minDiamonds"],
+        "chat-list" | "leaderboard" => &["type", "limit"],
+        "ranking" => &["type", "rankingId"],
+        "reveal" => &["type", "rankingId", "competitionId"],
+        _ => return Err("invalidBehavior"),
     };
-    if object.keys().any(|key| !STYLE_KEYS.contains(&key.as_str())) {
-        return false;
+    if object
+        .keys()
+        .any(|key| !allowed_keys.contains(&key.as_str()))
+    {
+        return Err("invalidBehavior");
     }
-    for key in ["color", "background", "borderColor"] {
-        match object.get(key) {
-            None => {}
-            Some(value) => {
-                if !value.as_str().is_some_and(is_hex_color) {
-                    return false;
-                }
+    match kind {
+        "alert" => {
+            match behavior.get("event").and_then(Value::as_str) {
+                Some("follow" | "share" | "subscribe") => {}
+                _ => return Err("invalidBehavior"),
             }
+            check_number(behavior, "visibleMs", 600_000.0)
         }
-    }
-    for (key, min, max) in [
-        ("borderWidth", 0.0, 8.0),
-        ("radius", 0.0, 48.0),
-        ("fontSize", 8.0, 96.0),
-        ("fontWeight", 100.0, 900.0),
-        ("lineHeight", 1.0, 3.0),
-        ("letterSpacing", -2.0, 8.0),
-        ("padding", 0.0, 48.0),
-    ] {
-        match object.get(key) {
-            None => {}
-            Some(value) => {
-                if !value.as_f64().is_some_and(|number| (min..=max).contains(&number)) {
-                    return false;
-                }
+        "gift-combo" => {
+            check_number(behavior, "visibleMs", 600_000.0)?;
+            check_number(behavior, "comboTimeoutMs", 600_000.0)?;
+            check_number(behavior, "minDiamonds", 1_000_000.0)
+        }
+        "chat-list" | "leaderboard" => match behavior.get("limit").and_then(Value::as_i64) {
+            Some(limit) if (1..=500).contains(&limit) => Ok(()),
+            _ => Err("invalidBehavior"),
+        },
+        "ranking" | "reveal" => {
+            let ranking_id = behavior
+                .get("rankingId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if ranking_id.trim().is_empty() || ranking_id.len() > 128 {
+                return Err("invalidBehavior");
             }
+            Ok(())
         }
+        _ => Err("invalidBehavior"),
     }
-    match object.get("fontFamily") {
-        None => {}
-        Some(value) => {
-            if !matches!(value.as_str(), Some("sans" | "serif" | "mono")) {
-                return false;
-            }
-        }
-    }
-    match object.get("textAlign") {
-        None => {}
-        Some(value) => {
-            if !matches!(value.as_str(), Some("left" | "center" | "right")) {
-                return false;
-            }
-        }
-    }
-    match object.get("shadow") {
-        None => {}
-        Some(value) => {
-            if !value.is_boolean() {
-                return false;
-            }
-        }
-    }
-    true
 }
 
-/// Validates the document without touching the database. Ownership of the
-/// referenced assets is checked separately.
+/// Validates a widget backup without touching the database.
 pub fn check(document: &Value) -> Result<Checked, &'static str> {
     let text = serde_json::to_vec(document).map_err(|_| "invalidDocument")?;
     if text.len() > MAX_DOCUMENT_BYTES {
         return Err("documentTooLarge");
     }
     let object = document.as_object().ok_or("invalidDocument")?;
-    if object.keys().any(|k| !TOP_KEYS.contains(&k.as_str())) {
+    if object.keys().any(|key| !TOP_KEYS.contains(&key.as_str())) {
         return Err("unknownKey");
     }
-    if int(&document["overlayVersion"]) != Some(SCHEMA_VERSION) {
-        return Err("unsupportedSchema");
-    }
-    let kind = document["kind"].as_str().ok_or("invalidKind")?;
-    if !OVERLAY_KINDS.contains(&kind) {
-        return Err("invalidKind");
+    if TOP_KEYS.iter().any(|key| !object.contains_key(*key)) {
+        return Err("invalidDocument");
     }
     let title = document["title"].as_str().ok_or("invalidTitle")?;
     if title.trim().is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control)
     {
         return Err("invalidTitle");
     }
-    let canvas = &document["canvas"];
-    let (cw, ch) = match (int(&canvas["width"]), int(&canvas["height"])) {
-        (Some(w), Some(h))
-            if (320..=3840).contains(&w)
-                && (180..=2160).contains(&h)
-                && canvas.as_object().map(|o| o.len()) == Some(2) =>
-        {
-            (w, h)
-        }
-        _ => return Err("invalidCanvas"),
-    };
-    let elements = document["elements"].as_array().ok_or("invalidElements")?;
-    if elements.len() > MAX_ELEMENTS {
-        return Err("tooManyElements");
+    let template = document["template"].as_str().ok_or("invalidTemplate")?;
+    if template.len() > MAX_TEMPLATE_BYTES
+        || !template.contains("<template")
+        || template.to_ascii_lowercase().contains("<script")
+    {
+        return Err("invalidTemplate");
     }
-    let mut ids = HashSet::new();
-    let mut assets = BTreeSet::new();
-    let mut capabilities = BTreeSet::new();
-    for element in elements {
-        let obj = element.as_object().ok_or("invalidElement")?;
-        if obj.keys().any(|k| !ELEMENT_KEYS.contains(&k.as_str())) {
-            return Err("unknownElementKey");
-        }
-        let id = element["id"].as_str().ok_or("invalidElement")?;
-        if id.is_empty()
-            || id.len() > 64
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        {
-            return Err("invalidElementId");
-        }
-        if !ids.insert(id.to_owned()) {
-            return Err("duplicateElementId");
-        }
-        let kind = element["type"].as_str().ok_or("invalidElementType")?;
-        if !ELEMENT_TYPES.contains(&kind) {
-            return Err("invalidElementType");
-        }
-        let fits = match (
-            int(&element["x"]),
-            int(&element["y"]),
-            int(&element["width"]),
-            int(&element["height"]),
-        ) {
-            (Some(x), Some(y), Some(w), Some(h)) => {
-                x >= 0 && y >= 0 && w >= 1 && h >= 1 && x + w <= cw && y + h <= ch
-            }
-            _ => false,
-        };
-        if !fits {
-            return Err("invalidGeometry");
-        }
-        if let Some(style) = element.get("style") {
-            if !check_style(style) {
-                return Err("invalidStyle");
-            }
-        }
-        match element.get("opacity") {
-            None => {}
-            Some(value) => match value.as_f64() {
-                Some(o) if (0.0..=1.0).contains(&o) => {}
-                _ => return Err("invalidOpacity"),
-            },
-        }
-        match kind {
-            "text" => {
-                if element.get("assetId").is_some() {
-                    return Err("unexpectedAsset");
-                }
-                match element["source"]["kind"].as_str() {
-                    Some("static") => {
-                        if element["source"].as_object().map(|o| o.len()) != Some(2) {
-                            return Err("invalidSource");
-                        }
-                        let text = element["source"]["text"].as_str().ok_or("invalidSource")?;
-                        if text.chars().count() > 200
-                            || text.chars().any(|c| c.is_control() && c != '\n')
-                        {
-                            return Err("invalidSource");
-                        }
-                    }
-                    Some("field") => {
-                        if element["source"].as_object().map(|o| o.len()) != Some(2) {
-                            return Err("invalidSource");
-                        }
-                        let field = element["source"]["field"].as_str().ok_or("invalidSource")?;
-                        if !FIELDS.contains(&field) || field == "viewer.avatar" {
-                            return Err("invalidSource");
-                        }
-                        capabilities.insert("live.read");
-                    }
-                    _ => return Err("invalidSource"),
-                }
-                if element.get("text").is_some() {
-                    return Err("unexpectedText");
-                }
-            }
-            "avatar" => {
-                let ok = element["source"] == json!({"kind": "field", "field": "viewer.avatar"});
-                if !ok || element.get("assetId").is_some() || element.get("text").is_some() {
-                    return Err("invalidSource");
-                }
-                capabilities.insert("live.read");
-            }
-            "art" => {
-                let asset = element["assetId"].as_str().ok_or("missingAsset")?;
-                let asset = Uuid::parse_str(asset).map_err(|_| "missingAsset")?;
-                if element.get("text").is_some() {
-                    return Err("unexpectedText");
-                }
-                if element.get("source").is_some() {
-                    return Err("unexpectedSource");
-                }
-                assets.insert(asset);
-            }
-            "widget" => {
-                if element.get("assetId").is_some()
-                    || element.get("text").is_some()
-                    || element.get("source").is_some()
-                {
-                    return Err("invalidWidget");
-                }
-                let widget = element["widget"].as_object().ok_or("invalidWidget")?;
-                if widget.len() != 2
-                    || !widget.contains_key("kind")
-                    || !widget.contains_key("design")
-                {
-                    return Err("invalidWidget");
-                }
-                let kind = widget["kind"].as_str().ok_or("invalidWidget")?;
-                if !OVERLAY_KINDS.contains(&kind) {
-                    return Err("invalidWidget");
-                }
-                // A widget design is arbitrary editor JSON; the document byte
-                // limit bounds its real size, this bounds its key count.
-                let design = widget["design"].as_object().ok_or("invalidWidget")?;
-                if design.len() > 256 {
-                    return Err("invalidWidget");
-                }
-                // Widget designs may interpolate live event fields.
-                capabilities.insert("live.read");
-            }
-            _ => return Err("invalidElementType"),
-        }
-    }
-    let declared: BTreeSet<&str> = match document.get("capabilities") {
-        None => BTreeSet::new(),
-        Some(value) => value
-            .as_array()
-            .ok_or("invalidCapabilities")?
-            .iter()
-            .map(|c| {
-                c.as_str()
-                    .and_then(|c| ["live.read"].iter().find(|known| **known == c).copied())
-                    .ok_or("invalidCapabilities")
-            })
-            .collect::<Result<_, _>>()?,
-    };
-    if !capabilities.iter().all(|c| declared.contains(c)) {
-        return Err("missingCapability");
-    }
+    check_behavior(&document["behavior"])?;
+    // Full template validation through the shared desktop compiler crate:
+    // vize parse, expression restrictions and utility CSS compilation.
+    // Artifacts are discarded; execution happens only on the desktop.
+    tiktools_widget_template::compile_template(
+        template,
+        &document["behavior"],
+        "[data-widget-doc=\"backup\"]",
+    )
+    .map_err(|_| "invalidTemplate")?;
     Ok(Checked {
-        assets,
-        capabilities,
+        assets: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
     })
+}
+
+/// Display kind for list summaries: the legacy `kind` field when present,
+/// otherwise derived from the behavior type.
+pub fn document_kind(document: &Value) -> String {
+    if let Some(kind) = document.get("kind").and_then(Value::as_str) {
+        return kind.to_owned();
+    }
+    match document["behavior"]["type"].as_str() {
+        Some("alert") => document["behavior"]["event"]
+            .as_str()
+            .unwrap_or("follow")
+            .to_owned(),
+        Some("gift-combo") => "gift".to_owned(),
+        Some("chat-list") => "chat".to_owned(),
+        Some("leaderboard") => "likes".to_owned(),
+        Some("ranking") | Some("reveal") => "ranking".to_owned(),
+        _ => "chat".to_owned(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -488,7 +327,8 @@ pub async fn revise(
 }
 
 fn element_count(document: &Value) -> usize {
-    document["elements"].as_array().map_or(0, Vec::len)
+    // Widget backups have no element list; report the single template.
+    document["elements"].as_array().map_or(1, Vec::len)
 }
 
 /// `GET /api/v3/overlays`: the caller's overlays, newest created first, as
@@ -528,7 +368,7 @@ pub async fn list(
         .map(|row| {
             json!({
                 "id": row.id,
-                "kind": row.document["kind"],
+                "kind": document_kind(&row.document),
                 "name": row.title,
                 "revision": row.revision,
                 "status": row.status,
@@ -651,110 +491,58 @@ pub async fn remove(
 mod tests {
     use super::*;
 
-    fn overlay() -> Value {
+    fn backup() -> Value {
         json!({
-            "overlayVersion": 1,
-            "kind": "chat",
-            "title": "Chat",
-            "canvas": {"width": 1920, "height": 1080},
-            "elements": [
-                {"id": "title", "type": "text", "x": 0, "y": 0, "width": 400, "height": 60, "source": {"kind": "static", "text": "Live chat"}},
-                {"id": "who", "type": "text", "x": 0, "y": 60, "width": 400, "height": 40, "opacity": 0.8, "source": {"kind": "field", "field": "viewer.name"}},
-                {"id": "avatar", "type": "avatar", "x": 0, "y": 100, "width": 64, "height": 64, "source": {"kind": "field", "field": "viewer.avatar"}}
-            ],
-            "capabilities": ["live.read"]
+            "title": "Gift alert",
+            "behavior": {"type": "gift-combo", "visibleMs": 4000, "comboTimeoutMs": 8000, "minDiamonds": 1},
+            "template": "<template><p>{{ name }} sent {{ gift }}</p></template>"
         })
     }
 
     #[test]
-    fn accepts_a_typed_layout_and_reports_needed_capabilities() {
-        let checked = check(&overlay()).unwrap();
-        assert!(checked.capabilities.contains("live.read"));
+    fn accepts_a_widget_backup() {
+        let checked = check(&backup()).unwrap();
         assert!(checked.assets.is_empty());
+        assert!(checked.capabilities.is_empty());
+        assert_eq!(document_kind(&backup()), "gift");
     }
 
     #[test]
-    fn refuses_unknown_keys_types_and_out_of_canvas_geometry() {
-        let mut doc = overlay();
+    fn refuses_unknown_keys_and_missing_fields() {
+        let mut doc = backup();
         doc["script"] = json!("alert(1)");
         assert_eq!(check(&doc), Err("unknownKey"));
-        let mut doc = overlay();
-        doc["elements"][0]["type"] = json!("html");
-        assert_eq!(check(&doc), Err("invalidElementType"));
-        let mut doc = overlay();
-        doc["elements"][0]["x"] = json!(1900);
-        assert_eq!(check(&doc), Err("invalidGeometry"));
-        let mut doc = overlay();
-        doc["elements"][1]["source"] = json!({"kind": "field", "field": "secret.token"});
-        assert_eq!(check(&doc), Err("invalidSource"));
+        let mut doc = backup();
+        doc.as_object_mut().unwrap().remove("template");
+        assert_eq!(check(&doc), Err("invalidDocument"));
     }
 
     #[test]
-    fn avatar_and_field_sources_require_the_live_capability_to_be_declared() {
-        let mut doc = overlay();
-        doc.as_object_mut().unwrap().remove("capabilities");
-        assert_eq!(check(&doc), Err("missingCapability"));
+    fn refuses_bad_behaviors_and_script_templates() {
+        let mut doc = backup();
+        doc["behavior"]["type"] = json!("eval");
+        assert_eq!(check(&doc), Err("invalidBehavior"));
+        let mut doc = backup();
+        doc["behavior"] = json!({"type": "alert", "event": "poke", "visibleMs": 10});
+        assert_eq!(check(&doc), Err("invalidBehavior"));
+        let mut doc = backup();
+        doc["behavior"] = json!({"type": "chat-list", "limit": 9999});
+        assert_eq!(check(&doc), Err("invalidBehavior"));
+        let mut doc = backup();
+        doc["template"] = json!("<template><p>x</p></template><script>alert(1)</script>");
+        assert_eq!(check(&doc), Err("invalidTemplate"));
+        let mut doc = backup();
+        doc["template"] = json!("not a template");
+        assert_eq!(check(&doc), Err("invalidTemplate"));
     }
 
     #[test]
-    fn art_elements_name_an_asset_and_carry_no_free_text() {
-        let mut doc = overlay();
-        doc["elements"] = json!([
-            {"id": "logo", "type": "art", "x": 0, "y": 0, "width": 128, "height": 128, "assetId": Uuid::new_v4().to_string()}
-        ]);
-        doc["capabilities"] = json!([]);
-        let checked = check(&doc).unwrap();
-        assert_eq!(checked.assets.len(), 1);
-        doc["elements"][0]["text"] = json!("<img src=x>");
-        assert_eq!(check(&doc), Err("unexpectedText"));
-    }
-
-    #[test]
-    fn element_ids_are_unique_and_bounded() {
-        let mut doc = overlay();
-        doc["elements"][1]["id"] = json!("title");
-        assert_eq!(check(&doc), Err("duplicateElementId"));
-        let mut doc = overlay();
-        doc["elements"] = json!((0..65).map(|i| json!({"id": format!("e{i}"), "type": "text", "x": 0, "y": 0, "width": 1, "height": 1, "source": {"kind": "static", "text": "x"}})).collect::<Vec<_>>());
-        assert_eq!(check(&doc), Err("tooManyElements"));
-    }
-
-    #[test]
-    fn widget_elements_carry_a_known_kind_and_a_bounded_design() {
-        let mut doc = overlay();
-        doc["elements"] = json!([
-            {"id": "widget", "type": "widget", "x": 0, "y": 0, "width": 400, "height": 100,
-             "widget": {"kind": "gift", "design": {"radius": 12}}}
-        ]);
-        doc["capabilities"] = json!(["live.read"]);
-        let checked = check(&doc).unwrap();
-        assert!(checked.capabilities.contains("live.read"));
-        doc["elements"][0]["widget"]["kind"] = json!("unknown");
-        assert_eq!(check(&doc), Err("invalidWidget"));
-        doc["elements"][0]["widget"] = json!({"kind": "gift", "design": {}, "extra": true});
-        assert_eq!(check(&doc), Err("invalidWidget"));
-    }
-
-    #[test]
-    fn element_style_is_closed_and_bounded() {
-        let mut doc = overlay();
-        doc["elements"][0]["style"] = json!({"color": "#ff00aa", "fontSize": 20, "textAlign": "center"});
-        assert!(check(&doc).is_ok());
-        doc["elements"][0]["style"] = json!({"color": "red"});
-        assert_eq!(check(&doc), Err("invalidStyle"));
-        doc["elements"][0]["style"] = json!({"position": "absolute"});
-        assert_eq!(check(&doc), Err("invalidStyle"));
-        doc["elements"][0]["style"] = json!({"fontSize": 200});
-        assert_eq!(check(&doc), Err("invalidStyle"));
-    }
-
-    #[test]
-    fn schema_version_and_canvas_are_fixed() {
-        let mut doc = overlay();
-        doc["overlayVersion"] = json!(2);
-        assert_eq!(check(&doc), Err("unsupportedSchema"));
-        let mut doc = overlay();
-        doc["canvas"] = json!({"width": 100, "height": 100});
-        assert_eq!(check(&doc), Err("invalidCanvas"));
+    fn titles_follow_the_same_rules_as_before() {
+        let mut doc = backup();
+        doc["title"] = json!("   ");
+        assert_eq!(check(&doc), Err("invalidTitle"));
+        let mut doc = backup();
+        doc["title"] = json!("a\u{0}b");
+        assert_eq!(check(&doc), Err("invalidTitle"));
     }
 }

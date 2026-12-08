@@ -6,6 +6,7 @@ members = ["crates/cloud-api", "crates/cloud-persistence", "crates/cloud-contrac
 # Git-pinned dependencies: the rev is the contract — declare once here so a
 # bump can never drift between members.
 tiktools-plugin-api = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
+tiktools-widget-template = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "2189bca11849323a2c2f924c370a31a74e765d41" }
 tiktools-plugin-package = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
 tiktools-plugin-registry = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
 tiktools-plugin-installer = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }

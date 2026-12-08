@@ -1188,17 +1188,12 @@ async fn assets_overlays_and_packages_are_owned_validated_and_preflighted() {
         "another account cannot read the asset"
     );
 
-    // Overlays: a typed layout referencing an owned asset; stale revisions conflict; foreign assets are not found.
+    // Widget backups: a title, a closed behavior and a template source;
+    // stale revisions conflict, and each account owns its own backups.
     let overlay = json!({
-        "overlayVersion": 1,
-        "kind": "gift",
         "title": "Gift alert",
-        "canvas": {"width": 1920, "height": 1080},
-        "elements": [
-            {"id": "logo", "type": "art", "x": 0, "y": 0, "width": 64, "height": 64, "assetId": asset},
-            {"id": "who", "type": "text", "x": 80, "y": 0, "width": 400, "height": 40, "source": {"kind": "field", "field": "viewer.name"}}
-        ],
-        "capabilities": ["live.read"]
+        "behavior": {"type": "gift-combo", "visibleMs": 4000, "comboTimeoutMs": 8000, "minDiamonds": 1},
+        "template": "<template><p>{{ name }} sent {{ gift }}</p></template>"
     });
     let (status, _, created) = call(
         &f,
@@ -1210,7 +1205,7 @@ async fn assets_overlays_and_packages_are_owned_validated_and_preflighted() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let overlay_id = created["id"].as_str().unwrap().to_owned();
-    let (status, _, _) = call(
+    let (status, _, foreign) = call(
         &f,
         Some(other),
         "POST",
@@ -1218,10 +1213,10 @@ async fn assets_overlays_and_packages_are_owned_validated_and_preflighted() {
         Some(json!({"document": overlay.clone()})),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "the other account cannot reference this asset"
+    assert_eq!(status, StatusCode::CREATED, "{foreign}");
+    assert_ne!(
+        foreign["id"], overlay_id,
+        "each account owns its own backup row"
     );
     let (status, _, stale) = call(
         &f,
@@ -1887,50 +1882,18 @@ async fn asset_labels_listing_rename_and_guarded_delete() {
     let (status, _, _) = call(&f, None, "DELETE", &path, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Delete is refused while any overlay revision references the asset,
-    // whatever spelling of the id the stored document used.
-    let uppercase = asset.to_uppercase();
-    let (status, _, overlay) = call(
+    // Widget backups do not reference cloud assets (templates only render
+    // dynamic gift/avatar images), so deleting an asset is not blocked by
+    // any backup revision.
+    let (status, _, backup) = call(
         &f,
         Some(owner),
         "POST",
         "/api/v3/overlays",
-        Some(json!({"document": overlay_document("Uses logo", &[&uppercase])})),
+        Some(json!({"document": overlay_document("Uses logo", &[])})),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{overlay}");
-    let overlay_id = overlay["id"].as_str().unwrap().to_owned();
-    let (status, _, body) = call(&f, Some(owner), "DELETE", &path, None).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (StatusCode::CONFLICT, Some("conflict"))
-    );
-    // Revision 2 drops the reference, but revision 1 (retained history) still names it.
-    let (status, _, _) = call(
-        &f,
-        Some(owner),
-        "POST",
-        &format!("/api/v3/overlays/{overlay_id}/revisions"),
-        Some(json!({"document": overlay_document("Uses nothing", &[]), "expectedRevision": 1})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, _, _) = call(&f, Some(owner), "DELETE", &path, None).await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "history still references the asset"
-    );
-    // Deleting the overlay releases it.
-    let (status, _, _) = call(
-        &f,
-        Some(owner),
-        "DELETE",
-        &format!("/api/v3/overlays/{overlay_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CREATED, "{backup}");
     let (status, _, deleted) = call(&f, Some(owner), "DELETE", &path, None).await;
     assert_eq!(
         (status, deleted),
@@ -1952,9 +1915,6 @@ async fn asset_labels_listing_rename_and_guarded_delete() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (_, _, remaining) = call(&f, Some(owner), "GET", "/api/v3/assets", None).await;
-    assert_eq!(ids(&remaining).len(), 3);
-    // The same bytes can be uploaded again and get a new id.
     let (status, reborn) = upload_png(&f, owner, 10, "").await;
     assert_eq!(status, StatusCode::CREATED);
     assert_ne!(reborn["id"], first["id"]);
@@ -2032,17 +1992,11 @@ async fn asset_quota_is_freed_by_delete_and_writes_are_rate_limited() {
     );
 }
 
-fn overlay_document(title: &str, assets: &[&str]) -> Value {
-    let mut elements = vec![
-        json!({"id": "who", "type": "text", "x": 0, "y": 0, "width": 200, "height": 40, "source": {"kind": "field", "field": "viewer.name"}}),
-    ];
-    for (index, asset) in assets.iter().enumerate() {
-        elements.push(json!({"id": format!("art{index}"), "type": "art", "x": 0, "y": 50 + index as i64 * 70, "width": 64, "height": 64, "assetId": asset}));
-    }
+fn overlay_document(title: &str, _assets: &[&str]) -> Value {
     json!({
-        "overlayVersion": 1, "kind": "chat", "title": title,
-        "canvas": {"width": 1920, "height": 1080},
-        "elements": elements, "capabilities": ["live.read"]
+        "title": title,
+        "behavior": {"type": "chat-list", "limit": 6},
+        "template": "<template><p>{{ message }}</p></template>"
     })
 }
 
