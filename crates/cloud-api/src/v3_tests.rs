@@ -2212,7 +2212,7 @@ async fn overlays_list_history_delete_pins_quotas_and_stay_out_of_the_v2_library
     keys.sort();
     assert_eq!(
         keys,
-        ["document", "id", "revision", "schemaVersion", "status"]
+        ["document", "hasScript", "id", "revision", "schemaVersion", "status"]
     );
 
     // Overlays never show up in, and cannot be changed through, the v2 library.
@@ -2480,7 +2480,7 @@ async fn capabilities_announce_assets_overlays_variables_and_fork_additively() {
     assert_eq!(caps["media"]["pageLimit"], 50);
     assert_eq!(
         caps["packages"]["operations"],
-        json!(["create", "read", "preflight", "delete"])
+        json!(["create", "list", "read", "preflight", "delete"])
     );
     assert_eq!(
         caps["overlays"]["operations"],
@@ -2726,4 +2726,155 @@ async fn login_code_is_relayed_to_a_connected_device_and_redeemed_once() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{replay}");
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PostgreSQL database in CLOUD_TEST_DATABASE_URL"]
+async fn overlay_review_flow_publishes_scripted_overlay_over_http() {
+    let f = fixture(3).await;
+    let (author, reviewer, other) = (0, 1, 2);
+    for user in [reviewer, author] {
+        sqlx::query("INSERT INTO cloud_account_roles (user_id, role) VALUES ($1, 'moderator')")
+            .bind(&f.users[user].id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let scripted = json!({
+        "title": "Scripted gift",
+        "behavior": {"type": "chat-list", "limit": 6},
+        "template": "<script setup lang=\"ts\">import { ref } from \"vue\"; const n = ref(1);</script><template><p>{{ message }} {{ n }}</p></template>"
+    });
+    let (status, _, created) = call(
+        &f,
+        Some(author),
+        "POST",
+        "/api/v3/overlays",
+        Some(json!({"document": scripted})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // Private by default: not public, and only the owner can submit.
+    let (status, _, body) = call(&f, None, "GET", "/api/v3/catalog/overlays", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 0);
+    let (status, _, _) = call(
+        &f,
+        Some(other),
+        "POST",
+        &format!("/api/v3/overlays/{id}/revisions/1/submit"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, body) = call(
+        &f,
+        Some(author),
+        "POST",
+        &format!("/api/v3/overlays/{id}/revisions/1/submit"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pending");
+    // Idempotent while pending.
+    let (status, _, _) = call(
+        &f,
+        Some(author),
+        "POST",
+        &format!("/api/v3/overlays/{id}/revisions/1/submit"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Queue is reviewer-gated; the author queue read works (has the role)
+    // but deciding their own overlay is refused even then.
+    let (status, _, queue) = call(&f, Some(reviewer), "GET", "/api/v3/moderation/overlays", None).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let items = queue["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["hasScript"], true);
+    let (status, _, _) = call(
+        &f,
+        Some(author),
+        "POST",
+        &format!("/api/v3/moderation/overlays/{id}/versions/1/decision"),
+        Some(json!({"decision": "approve", "reason": "self approval attempt"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call(
+        &f,
+        Some(reviewer),
+        "POST",
+        &format!("/api/v3/moderation/overlays/{id}/versions/1/decision"),
+        Some(json!({"decision": "approve", "reason": "imports and behavior reviewed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Now public, anonymously.
+    let (status, _, current) = call(&f, None, "GET", &format!("/api/v3/catalog/overlays/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current["hasScript"], true);
+    assert_eq!(current["revision"], 1);
+    let (status, _, catalog) = call(&f, None, "GET", "/api/v3/catalog/items?kind=overlay", None).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    let catalog_items = catalog["items"].as_array().unwrap();
+    assert_eq!(catalog_items.len(), 1);
+    assert_eq!(catalog_items[0]["identity"]["id"], id.as_str());
+    assert_eq!(catalog_items[0]["hasScript"], true);
+
+    // Another user forks it into their private library...
+    let (status, _, forked) = call(
+        &f,
+        Some(other),
+        "POST",
+        &format!("/api/v3/catalog/overlays/{id}/fork"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{forked}");
+    let fork_id = forked["id"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, id);
+    let (status, _, own) = call(&f, Some(other), "GET", &format!("/api/v3/overlays/{fork_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["hasScript"], true);
+
+    // ...and pins the public revision in their own package.
+    let (status, _, package) = call(
+        &f,
+        Some(other),
+        "POST",
+        "/api/v3/packages",
+        Some(json!({"title": "Public pin", "items": [{"kind": "overlay", "id": id, "revision": 1, "required": true}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{package}");
+    let package_id = package["id"].as_str().unwrap();
+    let (status, _, preflight) = call(&f, Some(other), "GET", &format!("/api/v3/packages/{package_id}/preflight"), None).await;
+    assert_eq!(status, StatusCode::OK, "{preflight}");
+    assert_eq!(preflight["items"][0]["hasScript"], true);
+    assert_eq!(preflight["items"][0]["permissions"], "scriptReviewRequired");
+    assert_eq!(preflight["requiresScriptReview"], true);
+
+    // Moderator withdrawal unpublishes it everywhere.
+    let (status, _, _) = call(
+        &f,
+        Some(reviewer),
+        "POST",
+        &format!("/api/v3/moderation/overlays/{id}/versions/1/withdraw"),
+        Some(json!({"reason": "no longer maintained"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(&f, None, "GET", &format!("/api/v3/catalog/overlays/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(&f, Some(other), "GET", &format!("/api/v3/packages/{package_id}/preflight"), None).await;
+    assert_eq!(status, StatusCode::OK);
 }

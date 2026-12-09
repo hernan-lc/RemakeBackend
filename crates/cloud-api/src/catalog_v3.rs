@@ -25,6 +25,7 @@ pub const MAX_RESOLVE: usize = 50;
 const RANK_PLUGIN: u8 = 0;
 const RANK_PROFILE: u8 = 1;
 const RANK_TEMPLATE: u8 = 2;
+const RANK_OVERLAY: u8 = 3;
 
 pub fn routes() -> axum::Router<AppState> {
     use axum::routing::{get, post};
@@ -134,10 +135,11 @@ fn parse_search(rid: &RequestId, raw: Option<&String>) -> Result<Option<String>,
 
 fn parse_kinds(rid: &RequestId, raw: Option<&String>) -> Result<Vec<&'static str>, V3Error> {
     match raw.map(String::as_str) {
-        None | Some("") => Ok(vec!["plugin", "profile", "template"]),
+        None | Some("") => Ok(vec!["plugin", "profile", "template", "overlay"]),
         Some("plugin") => Ok(vec!["plugin"]),
         Some("profile") => Ok(vec!["profile"]),
         Some("template") => Ok(vec!["template"]),
+        Some("overlay") => Ok(vec!["overlay"]),
         Some(_) => Err(V3Error::new(rid, Kind::InvalidRequest)),
     }
 }
@@ -146,6 +148,7 @@ fn kind_of(rank: u8) -> &'static str {
     match rank {
         RANK_PLUGIN => "plugin",
         RANK_PROFILE => "profile",
+        RANK_OVERLAY => "overlay",
         _ => "template",
     }
 }
@@ -322,6 +325,7 @@ fn document_item(row: &CatalogV3DocumentRow) -> Value {
             "sha256": row.sha256,
         },
         "publication": {"status": row.status},
+        "hasScript": crate::overlays::document_has_script(&row.document),
         "requirements": {"dependencies": {}},
     })
 }
@@ -387,7 +391,7 @@ async fn list_items(
     }
     let mut collected: Vec<(u8, String, Value)> = Vec::new();
     let needed = limit + 1;
-    for rank in [RANK_PLUGIN, RANK_PROFILE, RANK_TEMPLATE] {
+    for rank in [RANK_PLUGIN, RANK_PROFILE, RANK_TEMPLATE, RANK_OVERLAY] {
         if rank < start_rank || !kinds.contains(&kind_of(rank)) || collected.len() as i64 >= needed
         {
             continue;
@@ -489,7 +493,7 @@ async fn item_for(
                     .next(),
             )
         }
-        "template" | "profile" => {
+        "template" | "profile" | "overlay" => {
             let uuid = Uuid::parse_str(id).map_err(|_| V3Error::new(rid, Kind::InvalidRequest))?;
             let row = state
                 .catalog_v3

@@ -19,6 +19,16 @@ export function demoPlugin() {
     keyId: 'demo-signing-key', keyFingerprint: 'ab'.repeat(32), yanked: false, yankReason: null,
     advisory: null, moderation: null, verification: { status: 'passed', resultClass: 'clean' },
   }))
+  const demoOverlays = [
+    { id: '11111111-1111-4111-8111-111111111111', kind: 'gift', name: 'Demo gift alert', revision: 2, status: 'pending', createdAt: date, updatedAt: date, hasScript: true, elementCount: 1 },
+    { id: '22222222-2222-4222-8222-222222222222', kind: 'chat', name: 'Demo chat', revision: 1, status: 'draft', createdAt: date, updatedAt: date, hasScript: false, elementCount: 1 },
+  ]
+  const demoOverlayDoc = (id: string) => ({
+    id, revision: 2, status: 'pending', schemaVersion: 2,
+    hasScript: id === demoOverlays[0]!.id,
+    document: { title: 'Demo gift alert', behavior: { type: 'gift-combo', visibleMs: 4000, comboTimeoutMs: 8000, minDiamonds: 1 }, template: '<script setup lang="ts">const x = 1;</script><template><p>{{ name }} sent {{ gift }}</p></template>' },
+  })
+  const ONE_PX_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
   const events: AuditEventView[] = ['publisher.created', 'publisher.approved', 'release.submitted', 'key.approved'].map((action, i) => ({
     id: `event-${i}`, action, actorUserId: 'demo-reviewer', targetUserId: null, publisherId: 'studio', subjectId: `subject-${i}`, oldRole: null, newRole: null, createdAt: date,
   }))
@@ -78,6 +88,38 @@ export function demoPlugin() {
             if (sub[2] === 'releases') return send(200, { items: releases.filter(r => r.publisherId === sub[1]), nextCursor: null })
             return send(404, { error: 'no_transfer' })
           }
+          if (path === '/api/v1/me/plan') return send(200, { plan: 'pro', limits: { maxRecords: 10000, maxBytes: 67108864, maxChanges: 100000, maxChangeBytes: 134217728, maxAssets: 1000, maxAssetsBytes: 268435456, maxOverlays: 250, maxRevisionsPerOverlay: 500, maxOverlayBytes: 67108864, maxBackups: 20, maxBackupBytes: 134217728 }, usage: { records: 3, recordBytes: 1200, assets: 1, assetBytes: 4096, overlays: 2, overlayBytes: 8192, backups: 0, backupBytes: 0 } })
+          if (path === '/api/v2/me/backups') return send(200, { items: [{ id: '33333333-3333-4333-8333-333333333333', name: 'demo-backup', createdAt: date, sizeBytes: 2048, workspaceSync: 3, library: 1, mediaLibrary: 2, assets: 1 }] })
+          if (path === '/api/v2/me/export') return send(200, { schemaVersion: 2, demo: true })
+          if (path === '/api/v1/admin/registry/generations') return send(200, { contractVersion: 1, currentGeneration: 1, items: [{ id: '44444444-4444-4444-8444-444444444444', generation: 1, candidateId: '55555555-5555-4555-8555-555555555555', inventorySha256: 'cd'.repeat(32), manifestSha256: 'ef'.repeat(32), rootFingerprint: 'demo-root', indexKeyId: 'demo-index', releaseCount: 3, fileCount: 9, status: 'active', createdAt: date, activatedAt: date, activatedBy: 'demo-operator', supersededBy: null }] })
+          if (path === '/api/v3/catalog/items') return send(200, { apiVersion: 3, dataState: 'ready', generation: 1, items: [{ identity: { kind: 'plugin', id: 'demo.alerts' }, presentation: { title: 'Demo Alerts', summary: 'Fictional plugin for the demo.' } }, { identity: { kind: 'template', id: '66666666-6666-4666-8666-666666666666' }, presentation: { title: 'Demo template' } }], nextCursor: null })
+          if (path === '/api/v3/catalog/overlays') return send(200, { items: [{ id: demoOverlays[0]!.id, title: 'Demo gift alert', kind: 'gift', revision: 2, status: 'published', sha256: 'ab'.repeat(32), createdAt: date, hasScript: true }], nextCursor: null })
+          if (path === '/api/v2/library/documents') return send(200, { items: [{ id: '77777777-7777-4777-8777-777777777777', kind: 'template', slug: 'demo-template', revision: 1, title: 'Demo template', sha256: 'ab'.repeat(32), status: 'draft' }], nextCursor: null })
+          const libDoc = path.match(/^\/api\/v2\/library\/documents\/([^/]+)(?:\/versions(?:\/(\d+))?)?$/)
+          if (libDoc) return send(200, { id: libDoc[1], kind: 'template', slug: 'demo-template', revision: libDoc[2] ? Number(libDoc[2]) : 1, title: 'Demo template', sha256: 'ab'.repeat(32), status: 'draft', document: { templateVersion: 1, id: 'demo-template', title: 'Demo template' }, items: [{ id: libDoc[1], kind: 'template', slug: 'demo-template', revision: 1, title: 'Demo template', sha256: 'ab'.repeat(32), status: 'draft' }], nextCursor: null })
+          if (path === '/api/v3/assets') return send(200, { items: [{ id: '88888888-8888-4888-8888-888888888888', sha256: 'cd'.repeat(32), mime: 'image/png', width: 1, height: 1, size: 68, createdAt: date, label: 'demo-pixel' }], nextCursor: null })
+          const assetFile = path.match(/^\/api\/v3\/assets\/([^/]+)$/)
+          if (assetFile) { res.setHeader('Content-Type', 'image/png'); res.statusCode = 200; return res.end(ONE_PX_PNG) }
+          if (path === '/api/v3/overlays') return send(200, { items: demoOverlays, nextCursor: null })
+          const overlayRevisions = path.match(/^\/api\/v3\/overlays\/([^/]+)\/revisions$/)
+          if (overlayRevisions) return send(200, { id: overlayRevisions[1], currentRevision: 2, items: [{ revision: 2, status: 'pending', name: 'Demo gift alert', sha256: 'ab'.repeat(32), createdAt: date, current: true }, { revision: 1, status: 'draft', name: 'Demo gift alert', sha256: 'cd'.repeat(32), createdAt: date, current: false }], nextCursor: null })
+          const overlayOneRevision = path.match(/^\/api\/v3\/overlays\/([^/]+)\/revisions\/(\d+)$/)
+          if (overlayOneRevision) return send(200, { ...demoOverlayDoc(overlayOneRevision[1]!), revision: Number(overlayOneRevision[2]), currentRevision: 2, sha256: 'ab'.repeat(32), createdAt: date, current: Number(overlayOneRevision[2]) === 2 })
+          const overlayOne = path.match(/^\/api\/v3\/overlays\/([^/]+)$/)
+          if (overlayOne) return send(200, demoOverlayDoc(overlayOne[1]!))
+          if (path === '/api/v3/packages') return send(200, { items: [{ id: '99999999-9999-4999-8999-999999999999', title: 'Demo package', revision: 1, createdAt: date, itemCount: 1 }], nextCursor: null })
+          const pkgPreflight = path.match(/^\/api\/v3\/packages\/([^/]+)\/preflight$/)
+          if (pkgPreflight) return send(200, { packageVersion: 1, items: [{ kind: 'overlay', id: demoOverlays[0]!.id, version: null, revision: 2, required: true, status: 'ready', hasScript: true, permissions: 'scriptReviewRequired', activation: 'disabledUntilExplicit' }], blocking: [], canApply: true, requiresScriptReview: true, applyMode: 'clientJournal' })
+          if (path === '/api/v3/remote/hosts') return send(200, { items: [{ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'Demo PC', status: 'active', protocolVersion: 1, revision: 1, online: true }] })
+          if (path === '/api/v3/remote/devices') return send(200, { items: [{ id: 'device-demo', label: 'Demo phone', kind: 'phone', status: 'active' }] })
+          const remoteSub = path.match(/^\/api\/v3\/remote\/hosts\/([^/]+)\/(grants|sessions|invitations)$/)
+          if (remoteSub) return send(200, { items: [{ id: `${remoteSub[2]}-demo`, role: 'observer', status: 'active' }] })
+          if (path === '/api/v3/integrations/providers') return send(200, { apiVersion: 3, providers: [{ id: 'webhook', deliveryPath: '/api/v3/integrations/webhook/{connectionId}/deliveries' }] })
+          if (path === '/api/v3/integrations/connections') return send(200, { apiVersion: 3, items: [{ id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', provider: 'webhook', label: 'Demo CI', status: 'active', createdAt: date }] })
+          const intEvents = path.match(/^\/api\/v3\/integrations\/connections\/([^/]+)\/events$/)
+          if (intEvents) return send(200, { apiVersion: 3, items: [{ deliveryId: 'demo-delivery-1', receivedAt: date, payload: { event: 'demo.ping' } }] })
+          if (path === '/api/v3/signer/api-keys') return send(200, { items: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', label: 'demo-laptop', prefix: 'ttk_abcd1234', createdAt: date, lastUsedAt: null }] })
+          if (path === '/api/v3/moderation/overlays') return send(200, { items: [{ id: demoOverlays[0]!.id, owner: 'demo-author', title: 'Demo gift alert', revision: 2, sha256: 'ab'.repeat(32), createdAt: date, hasScript: true, document: { title: 'Demo gift alert', behavior: { type: 'gift-combo', visibleMs: 4000, comboTimeoutMs: 8000, minDiamonds: 1 }, template: '<script setup>const x = 1;</script><template><p>{{ name }}</p></template>' } }], nextCursor: null })
           const review = path.match(/^\/api\/v1\/plugins\/releases\/([^/]+)\/review$/)
           if (review) return send(200, { decision: 'pending', reasonCode: '', yanked: false, yankReason: null, advisory: null })
         }
@@ -111,6 +153,10 @@ export function demoPlugin() {
           if (!['approve', 'reject'].includes(String(body.decision))) return send(400, { error: 'invalid_decision' })
           release.moderation = { decision: String(body.decision), reasonCode: String(body.reasonCode ?? '') }; return send(200, {})
         }
+        const overlaySubmit = path.match(/^\/api\/v3\/overlays\/([^/]+)\/revisions\/(\d+)\/submit$/)
+        if (method === 'POST' && overlaySubmit) return send(200, { id: overlaySubmit[1], revision: Number(overlaySubmit[2]), status: 'pending' })
+        const overlayDecide = path.match(/^\/api\/v3\/moderation\/overlays\/([^/]+)\/versions\/(\d+)\/(decision|withdraw)$/)
+        if (method === 'POST' && overlayDecide) return send(200, {})
         // Security-sensitive and unsupported workflows fail explicitly, never fake success.
         return send(501, { error: 'demo_operation_unavailable' })
       })
