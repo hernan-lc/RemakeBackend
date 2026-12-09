@@ -60,12 +60,31 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-/// The server key, if configured and well formed. Read at each use so that a
-/// rotated process environment takes effect on restart without code changes.
+/// The server key. Read at each use so that a rotated process environment
+/// takes effect on restart without code changes.
+///
+/// Resolution order, so a default deployment needs no extra environment:
+/// 1. `INTEGRATION_SECRET_KEY` (base64 of 32 bytes) when set and well
+///    formed — existing deployments keep their sealed secrets.
+/// 2. Derived from the already-required `AUTH_SECRET` via HMAC-SHA256 with
+///    a fixed domain separator. Rotating `AUTH_SECRET` reseals under a new
+///    key (existing webhook secrets become unreadable and connections must
+///    be recreated — the same consequence as rotating the dedicated key).
 fn sealing_key() -> Option<[u8; 32]> {
-    let raw = std::env::var(KEY_ENV).ok()?;
-    let bytes = STANDARD.decode(raw.trim()).ok()?;
-    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    if let Ok(raw) = std::env::var(KEY_ENV) {
+        if let Ok(bytes) = STANDARD.decode(raw.trim()) {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Some(key);
+            }
+        }
+    }
+    let auth_secret = std::env::var("AUTH_SECRET").ok()?;
+    if auth_secret.len() < 32 {
+        return None;
+    }
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(auth_secret.as_bytes()).ok()?;
+    mac.update(b"tiktools.integration.sealing.v1");
+    Some(mac.finalize().into_bytes().into())
 }
 
 /// Providers that are implemented and have their prerequisites configured.

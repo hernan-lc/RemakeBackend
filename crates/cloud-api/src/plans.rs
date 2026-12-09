@@ -161,13 +161,9 @@ pub struct PlanView {
     pub usage: PlanUsage,
 }
 
-/// Read-only view of the caller's effective plan, its limits and current usage.
-pub async fn view(
-    NativeAuthUser(user): NativeAuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<PlanView>, StatusCode> {
-    let plan = plan_for_repo(state.plans.as_ref(), &user.user.id).await;
-    let usage = usage_for_repo(state.plans.as_ref(), &user.user.id)
+async fn view_for(state: &AppState, user_id: &str) -> Result<Json<PlanView>, StatusCode> {
+    let plan = plan_for_repo(state.plans.as_ref(), user_id).await;
+    let usage = usage_for_repo(state.plans.as_ref(), user_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(PlanView {
@@ -175,6 +171,23 @@ pub async fn view(
         limits: plan.limits(),
         usage,
     }))
+}
+
+/// Read-only view of the caller's effective plan, its limits and current usage.
+pub async fn view(
+    NativeAuthUser(user): NativeAuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<PlanView>, StatusCode> {
+    view_for(&state, &user.user.id).await
+}
+
+/// Browser-session twin of [`view`] (`GET /api/v1/me/plan`), so the web
+/// dashboard can show the same plan and usage without a native bearer token.
+pub async fn view_browser(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<PlanView>, StatusCode> {
+    view_for(&state, &user.user.id).await
 }
 
 #[derive(Debug, Deserialize)]

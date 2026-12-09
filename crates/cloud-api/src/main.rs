@@ -34,6 +34,7 @@ mod releases;
 mod remote;
 mod scanner;
 mod security_headers;
+mod signer;
 mod snapshot_export;
 mod snapshot_promotion;
 mod snapshot_publish;
@@ -129,6 +130,7 @@ struct AppState {
     account_store: Arc<dyn AccountRepository>,
     registry: Arc<dyn RegistryRepository>,
     temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
+    signer_keys: Arc<dyn cloud_persistence::SignerKeyRepository>,
 }
 
 struct BackendRepositories {
@@ -154,6 +156,7 @@ struct BackendRepositories {
     account_store: Arc<dyn AccountRepository>,
     registry: Arc<dyn RegistryRepository>,
     temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
+    signer_keys: Arc<dyn cloud_persistence::SignerKeyRepository>,
 }
 
 fn postgres_repositories(pool: &PgPool) -> BackendRepositories {
@@ -182,6 +185,7 @@ fn postgres_repositories(pool: &PgPool) -> BackendRepositories {
         temporary_log_approval_store: Arc::new(SqlxTemporaryLogApprovalRepository::new(
             pool.clone(),
         )),
+        signer_keys: Arc::new(cloud_persistence::SqlxSignerKeyRepository::new(pool.clone())),
     }
 }
 
@@ -215,6 +219,7 @@ fn sqlite_repositories(
         account_store: Arc::new(store.account()),
         registry: Arc::new(store.registry()),
         temporary_log_approval_store: Arc::new(store.temporary_log_approvals()),
+        signer_keys: Arc::new(store.signer_keys()),
     }
 }
 
@@ -1414,6 +1419,7 @@ fn v3_routes() -> Router<AppState> {
         .merge(assets::routes())
         .merge(overlays::routes())
         .merge(packages::routes())
+        .merge(signer::routes())
         .layer(axum::middleware::from_fn(api_error::request_id))
 }
 
@@ -1503,6 +1509,7 @@ fn app_inner_with_backend(
         account_store: repositories.account_store,
         registry: repositories.registry,
         temporary_log_approval_store: repositories.temporary_log_approval_store,
+        signer_keys: repositories.signer_keys,
     };
     let router = Router::new()
         .route(
@@ -1580,6 +1587,10 @@ fn app_inner_with_backend(
         .route(
             "/api/v1/admin/audit",
             get(admin::audit).layer(axum::middleware::map_response(sync::no_store)),
+        )
+        .route(
+            "/api/v1/admin/registry/generations",
+            get(admin::registry_generations).layer(axum::middleware::map_response(sync::no_store)),
         )
         .route(
             "/api/v1/moderation/releases",
@@ -1786,6 +1797,10 @@ fn app_inner_with_backend(
         .route(
             "/api/v1/native/plan",
             get(plans::view).layer(axum::middleware::map_response(sync::no_store)),
+        )
+        .route(
+            "/api/v1/me/plan",
+            get(plans::view_browser).layer(axum::middleware::map_response(sync::no_store)),
         )
         .route(
             "/api/v1/native/sync/collections/{name}",

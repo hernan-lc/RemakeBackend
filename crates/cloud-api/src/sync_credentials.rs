@@ -15,8 +15,11 @@
 //!   is not accepted by another instance or by an unrelated API;
 //! - revocation is checked on every request via a per-subject cutoff.
 //!
-//! The signing key is generated in memory on startup unless
-//! `REMAKE_SYNC_SIGNING_KEY_FILE` points to a PKCS#8 DER file (mode 0600).
+//! The signing key comes from a 0600 PKCS#8 DER file when
+//! `REMAKE_SYNC_SIGNING_KEY_FILE` is set; otherwise it is derived
+//! deterministically from `AUTH_SECRET` (stable across restarts and
+//! replicas, no extra environment), falling back to an ephemeral
+//! in-memory key only when no usable auth secret is present.
 
 use std::{
     collections::HashMap,
@@ -51,8 +54,10 @@ pub const SCOPE_WRITE: &str = "sync.write";
 /// Authorizes the v3 remote-control routes (device/ticket/grant/session
 /// management and the relay socket) without granting the full session.
 pub const SCOPE_REMOTE: &str = "remote.control";
+/// Authorizes only the in-backend signer endpoints (`/api/v3/signer/*`).
+pub const SCOPE_SIGNER: &str = "signer.use";
 const KEY_ID: &str = "sync-v1";
-const ALLOWED_SCOPES: [&str; 3] = [SCOPE_READ, SCOPE_WRITE, SCOPE_REMOTE];
+const ALLOWED_SCOPES: [&str; 4] = [SCOPE_READ, SCOPE_WRITE, SCOPE_REMOTE, SCOPE_SIGNER];
 
 // Columns selected by `load_principal`: id, email, name, email_verified,
 // image, additional_fields.
@@ -108,6 +113,18 @@ pub struct CredentialBridge {
 impl CredentialBridge {
     pub fn generate(origin: &str) -> Result<Self, String> {
         let signing = SigningKey::generate(&mut rand::rng());
+        let der = signing
+            .to_pkcs8_der()
+            .map_err(|e| format!("serialize sync signing key: {e}"))?;
+        Self::from_pkcs8_der(der.as_bytes(), origin, ISSUER, AUDIENCE)
+    }
+
+    /// Deterministic bridge derived from a 32-byte seed (in turn derived
+    /// from `AUTH_SECRET`): stable across restarts and replicas with no
+    /// key-file environment to provision. Rotating `AUTH_SECRET` rotates
+    /// this key and invalidates outstanding scoped credentials (≤5 min).
+    pub fn from_seed(seed: &[u8; 32], origin: &str) -> Result<Self, String> {
+        let signing = SigningKey::from_bytes(seed);
         let der = signing
             .to_pkcs8_der()
             .map_err(|e| format!("serialize sync signing key: {e}"))?;
@@ -240,15 +257,37 @@ impl SyncCredentials {
         })
     }
 
-    /// Load the signing key from a 0600 PKCS#8 DER file, or generate an
-    /// in-memory key when the variable is unset. The configured `APP_ORIGIN`
-    /// becomes the credential's origin claim; a missing value falls back to
-    /// the issuer constant so tokens are still bound to an origin string.
+    /// Bridge derived from `AUTH_SECRET` via HMAC-SHA256 with a fixed
+    /// domain separator, so the seed never equals the auth secret itself.
+    fn derived(origin: &str, auth_secret: &[u8]) -> Result<CredentialBridge, String> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(auth_secret)
+            .map_err(|e| format!("derive sync signing key: {e}"))?;
+        mac.update(b"tiktools.sync-credential-signing.v1");
+        let seed: [u8; 32] = mac.finalize().into_bytes().into();
+        CredentialBridge::from_seed(&seed, origin)
+    }
+
+    /// Load the signing key from a 0600 PKCS#8 DER file when configured.
+    /// Otherwise derive the key deterministically from `AUTH_SECRET`
+    /// (HMAC-SHA256, domain-separated) so every replica and restart shares
+    /// one key with no extra environment; fall back to an ephemeral
+    /// in-memory key only when no usable `AUTH_SECRET` is present (tests).
+    /// The configured `APP_ORIGIN` becomes the credential's origin claim; a
+    /// missing value falls back to the issuer constant so tokens are still
+    /// bound to an origin string.
     pub fn from_environment(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let origin = lookup("APP_ORIGIN")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| ISSUER.to_owned());
-        let Some(path) = lookup("REMAKE_SYNC_SIGNING_KEY_FILE") else {
+        let Some(path) = lookup("REMAKE_SYNC_SIGNING_KEY_FILE").filter(|p| !p.is_empty()) else {
+            if let Some(secret) = lookup("AUTH_SECRET").filter(|s| s.len() >= 32) {
+                return Self::derived(&origin, secret.as_bytes()).map(|bridge| Self {
+                    bridge,
+                    revocations: RevocationList::default(),
+                });
+            }
             return Self::generate(&origin);
         };
         if path.is_empty() {

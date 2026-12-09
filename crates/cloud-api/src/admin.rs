@@ -330,6 +330,78 @@ pub async fn audit(
     }))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryGenerationView {
+    id: Uuid,
+    generation: i64,
+    candidate_id: Uuid,
+    inventory_sha256: String,
+    manifest_sha256: Option<String>,
+    root_fingerprint: String,
+    index_key_id: String,
+    release_count: i32,
+    file_count: i32,
+    status: String,
+    created_at: String,
+    activated_at: Option<String>,
+    activated_by: Option<String>,
+    superseded_by: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryGenerationsPage {
+    contract_version: u32,
+    current_generation: Option<i64>,
+    items: Vec<RegistryGenerationView>,
+}
+
+/// Registry generations for the dashboard: newest first, bounded by the
+/// repository (100 rows). Read-only and Cloud-admin-only; promotion and
+/// rollback stay explicit operator commands, never dashboard actions.
+pub async fn registry_generations(
+    AuthUser(principal): AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<RegistryGenerationsPage>, StatusCode> {
+    let roles = roles_state(&state, &principal.user.id).await?;
+    if !roles.iter().any(|role| role == "admin") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let rows = state
+        .registry
+        .list_generations()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let current_generation = rows
+        .iter()
+        .find(|row| row.status == "active")
+        .map(|row| row.generation);
+    Ok(Json(RegistryGenerationsPage {
+        contract_version: ADMIN_READ_CONTRACT_VERSION,
+        current_generation,
+        items: rows
+            .into_iter()
+            .map(|row| RegistryGenerationView {
+                id: row.id,
+                generation: row.generation,
+                candidate_id: row.candidate_id,
+                inventory_sha256: row.inventory_sha256,
+                manifest_sha256: row.manifest_sha256,
+                root_fingerprint: row.root_fingerprint,
+                index_key_id: row.index_key_id,
+                release_count: row.release_count,
+                file_count: row.file_count,
+                status: row.status,
+                created_at: row.created_at,
+                activated_at: row.activated_at,
+                activated_by: row.activated_by,
+                superseded_by: row.superseded_by,
+            })
+            .collect(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

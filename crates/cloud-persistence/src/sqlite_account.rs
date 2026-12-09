@@ -541,6 +541,20 @@ impl AccountRepository for SqliteAccountRepository {
                 .execute(&mut *tx)
                 .await,
         )?;
+        // See the PostgreSQL twin: assets and signer API keys have no
+        // cascading user FK in local schemas, so sweep them explicitly.
+        db(
+            crate::sqlite_driver::query("DELETE FROM cloud_assets WHERE owner_user_id=?")
+                .bind(user)
+                .execute(&mut *tx)
+                .await,
+        )?;
+        db(
+            crate::sqlite_driver::query("DELETE FROM cloud_user_api_keys WHERE owner_user_id=?")
+                .bind(user)
+                .execute(&mut *tx)
+                .await,
+        )?;
         db(tx.commit().await)
     }
 
@@ -602,6 +616,9 @@ mod tests {
             .await
             .unwrap();
         migrate_account_support(&pool).await.unwrap();
+        // Deletion finalization also sweeps assets and signer API keys.
+        crate::migrate_assets(&pool).await.unwrap();
+        crate::migrate_signer_keys(&pool).await.unwrap();
         pool
     }
 

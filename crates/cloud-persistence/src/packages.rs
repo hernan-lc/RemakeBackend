@@ -14,6 +14,15 @@ pub struct PackageRecord {
     pub document: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageSummaryRecord {
+    pub id: Uuid,
+    pub title: String,
+    pub revision: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub item_count: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageItemStatus {
     Ready,
@@ -60,6 +69,15 @@ pub trait PackageRepository: Send + Sync {
     ) -> Result<(), PackageStoreError>;
 
     async fn read(&self, owner: &str, id: Uuid) -> Result<PackageRecord, PackageStoreError>;
+
+    /// Owner's packages, newest first (keyset on created_at/id).
+    async fn list(
+        &self,
+        owner: &str,
+        after_at: Option<chrono::DateTime<chrono::Utc>>,
+        after_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<PackageSummaryRecord>, PackageStoreError>;
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), PackageStoreError>;
 
@@ -156,6 +174,43 @@ impl PackageRepository for SqlxPackageRepository {
             revision: row.get("revision"),
             document: row.get("document"),
         })
+    }
+
+    async fn list(
+        &self,
+        owner: &str,
+        after_at: Option<chrono::DateTime<chrono::Utc>>,
+        after_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<PackageSummaryRecord>, PackageStoreError> {
+        let rows = db(
+            sqlx::query(
+                "SELECT d.id,v.title,d.revision,d.created_at,v.document FROM cloud_library_documents d \
+                 JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision \
+                 WHERE d.owner_user_id=$1 AND d.kind='package' \
+                 AND ($2::timestamptz IS NULL OR d.created_at < $2 OR (d.created_at = $2 AND d.id < $3::uuid)) \
+                 ORDER BY d.created_at DESC, d.id DESC LIMIT $4",
+            )
+            .bind(owner)
+            .bind(after_at)
+            .bind(after_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await,
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let document: Value = row.get("document");
+                PackageSummaryRecord {
+                    id: row.get("id"),
+                    title: row.get("title"),
+                    revision: row.get("revision"),
+                    created_at: row.get("created_at"),
+                    item_count: document["items"].as_array().map_or(0, Vec::len) as i64,
+                }
+            })
+            .collect())
     }
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), PackageStoreError> {

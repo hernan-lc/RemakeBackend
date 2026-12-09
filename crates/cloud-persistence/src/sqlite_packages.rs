@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::packages::{PackageItemStatus, PackageRecord, PackageRepository, PackageStoreError};
+use crate::packages::{
+    PackageItemStatus, PackageRecord, PackageRepository, PackageStoreError, PackageSummaryRecord,
+};
 
 fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, PackageStoreError> {
     result.map_err(PackageStoreError::Database)
@@ -140,6 +142,47 @@ impl PackageRepository for SqlitePackageRepository {
             revision: row.get("revision"),
             document: row.get("document"),
         })
+    }
+
+    async fn list(
+        &self,
+        owner: &str,
+        after_at: Option<chrono::DateTime<chrono::Utc>>,
+        after_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<PackageSummaryRecord>, PackageStoreError> {
+        let rows = db(crate::sqlite_driver::query(
+            "SELECT d.id,v.title,d.revision,d.created_at,v.document FROM cloud_library_documents d \
+             JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.revision \
+             WHERE d.owner_user_id=? AND d.kind='package' \
+             AND (? IS NULL OR d.created_at<? OR (d.created_at=? AND d.id<?)) \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT ?",
+        )
+        .bind(owner)
+        .bind(after_at.map(|at| at.to_rfc3339()))
+        .bind(after_at.map(|at| at.to_rfc3339()))
+        .bind(after_at.map(|at| at.to_rfc3339()))
+        .bind(after_id.map(|id| id.to_string()))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let document: Value = row.get("document");
+                let created_raw: String = row.get("created_at");
+                PackageSummaryRecord {
+                    id: Uuid::parse_str(&row.get::<String, _>("id"))
+                        .unwrap_or_else(|_| Uuid::nil()),
+                    title: row.get("title"),
+                    revision: row.get("revision"),
+                    created_at: chrono::DateTime::parse_from_rfc3339(&created_raw)
+                        .map(|at| at.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    item_count: document["items"].as_array().map_or(0, Vec::len) as i64,
+                }
+            })
+            .collect())
     }
 
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), PackageStoreError> {

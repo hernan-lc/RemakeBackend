@@ -131,15 +131,23 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         "presentationCatalog":{"apiVersion":3,"itemsPath":"/api/v3/catalog/items","resolvePath":"/api/v3/catalog/items/resolve","kinds":["plugin","template","profile"],"available":true},
         "remoteControl":{"protocolVersion":crate::remote::PROTOCOL_VERSION,"supported":true,"available":true,"multiReplica":state.sqlite_pool.is_none(),"hostsPath":"/api/v3/remote/hosts","devicesPath":"/api/v3/remote/devices","challengesPath":"/api/v3/remote/challenges","invitationsRedeemPath":"/api/v3/remote/invitations/redeem","ticketPath":"/api/v3/remote/tickets","socketPath":"/api/v3/remote/socket","rtcSignaling":crate::remote::relay::signaling::capabilities()},
         "integrations":{"providersPath":"/api/v3/integrations/providers","providers":crate::integrations::published_providers().len()},
+        "signer":{"connectPath":"/api/v3/signer/connect","snapshotPath":"/api/v3/signer/snapshot","discoveryPath":"/api/v3/signer/discovery/channels","livePath":"/api/v3/signer/live","apiKeysPath":"/api/v3/signer/api-keys","available":true,"identity":"cloud-account-or-api-key","tiktokSession":"guest","scopes":["signer.use"]},
         "media":{"assetsPath":"/api/v3/assets","formats":["image/png","image/jpeg","image/webp"],"maxBytes":crate::media::MAX_BYTES,"available":true,
             // Additive: keyset listing, labels, rename and guarded delete.
             "operations":["upload","list","read","rename","delete"],"pageLimit":50,"labelMaxChars":crate::assets::MAX_LABEL_CHARS,
             "maxAssets":crate::assets::MAX_ASSETS_PER_OWNER,"maxTotalBytes":crate::assets::MAX_BYTES_PER_OWNER},
         "overlays":{"apiVersion":3,"schemaVersion":crate::overlays::SCHEMA_VERSION,"kinds":crate::overlays::OVERLAY_KINDS,"path":"/api/v3/overlays","available":true,
             "operations":["create","list","read","revise","revisions","revision","delete"],"pageLimit":50,
+            // Scripted (`<script setup>`) backups are accepted for the owner's
+            // private library and for package pinning. The server compiles to
+            // validate (allowlisted `vue`/`animejs` imports only) and discards
+            // artifacts; reads and package preflight label them `hasScript` so
+            // the applying client requires explicit review. They are never
+            // published through the v2 review catalog and never executed here.
+            "scripted":{"backups":true,"packages":true,"publishedCatalog":false,"imports":["vue","animejs"]},
             "maxOverlays":crate::overlays::MAX_OVERLAYS_PER_OWNER,"maxRevisions":crate::overlays::MAX_REVISIONS_PER_OVERLAY,"maxTotalBytes":crate::overlays::MAX_BYTES_PER_OWNER},
         "packages":{"apiVersion":3,"packageVersion":crate::packages::PACKAGE_VERSION,"path":"/api/v3/packages","preflightSuffix":"/preflight","available":true,
-            "operations":["create","read","preflight","delete"]},
+            "operations":["create","list","read","preflight","delete"],"pageLimit":50},
         // Credential-free runtime variables, stored in the v2 sync write path.
         "variables":{"collection":"variables","path":"/api/v2/sync/collections/variables","schemaVersion":1,
             "types":portable::VARIABLE_TYPES,"secretsSync":false,"maxNameBytes":portable::MAX_VARIABLE_NAME_BYTES,

@@ -157,12 +157,15 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
         return Err("invalidTitle");
     }
     let template = document["template"].as_str().ok_or("invalidTemplate")?;
-    // Scripted documents are local-only: executable code cannot be
-    // verified here, so backups never accept a <script setup> block.
-    if template.len() > MAX_TEMPLATE_BYTES
-        || !template.contains("<template")
-        || tiktools_widget_template::template_has_script(template)
-    {
+    // Scripted documents (`<script setup>`) are accepted as private backups
+    // and for package pinning: the shared compiler below validates them
+    // (allowlisted imports, no plain `<script>`, no external or dynamic
+    // imports, handlers only over script-defined names) and discards the
+    // artifacts. Nothing executes server-side, scripted backups are never
+    // published through the v2 review catalog, and every read/preflight
+    // labels them (`hasScript`) so a restorer or moderator can review the
+    // code before the desktop compiles and runs it in the OBS page.
+    if template.len() > MAX_TEMPLATE_BYTES || !template.contains("<template") {
         return Err("invalidTemplate");
     }
     check_behavior(&document["behavior"])?;
@@ -179,6 +182,16 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
         assets: BTreeSet::new(),
         capabilities: BTreeSet::new(),
     })
+}
+
+/// Whether a stored backup document carries a `<script setup>` block.
+/// Computed from the source on every read: scripted backups stay private
+/// to their owner, but clients must label them so restoring or applying
+/// one through a package is a reviewed, explicit act — never silent.
+pub fn document_has_script(document: &Value) -> bool {
+    document["template"]
+        .as_str()
+        .is_some_and(tiktools_widget_template::template_has_script)
 }
 
 /// Display kind for list summaries: the legacy `kind` field when present,
@@ -289,6 +302,7 @@ pub async fn read(
         "revision": row.revision,
         "status": row.status,
         "schemaVersion": SCHEMA_VERSION,
+        "hasScript": document_has_script(&row.document),
         "document": row.document,
     })))
 }
@@ -376,6 +390,7 @@ pub async fn list(
                 "status": row.status,
                 "createdAt": row.created_at.to_rfc3339(),
                 "updatedAt": row.updated_at.to_rfc3339(),
+                "hasScript": document_has_script(&row.document),
                 "elementCount": element_count(&row.document),
             })
         })
@@ -465,6 +480,7 @@ pub async fn revision(
         "sha256": row.sha256,
         "createdAt": row.created_at.to_rfc3339(),
         "current": row.current == number,
+        "hasScript": document_has_script(&row.document),
         "document": row.document,
     })))
 }
@@ -533,14 +549,30 @@ mod tests {
         let mut doc = backup();
         doc["template"] = json!("<template><p>x</p></template><script>alert(1)</script>");
         assert_eq!(check(&doc), Err("invalidTemplate"));
-        // Opt-in scripted documents are local-only and never backed up.
+        // Plain <script>, external references and disallowed imports stay
+        // refused by the shared compiler even though `<script setup>` over
+        // allowlisted packages (`vue`, `animejs`) is a valid backup.
         let mut doc = backup();
-        doc["template"] =
-            json!("<script setup lang=\"ts\">const x: number = 1;</script><template><p>{{ name }}</p></template>");
+        doc["template"] = json!(
+            "<script setup>import fs from \"node:fs\";</script><template><p>{{ name }}</p></template>"
+        );
         assert_eq!(check(&doc), Err("invalidTemplate"));
         let mut doc = backup();
         doc["template"] = json!("not a template");
         assert_eq!(check(&doc), Err("invalidTemplate"));
+    }
+
+    #[test]
+    fn accepts_a_scripted_backup_and_labels_it() {
+        // The shape of every built-in starter widget: script setup over
+        // allowlisted imports, handlers/calls over script-defined names.
+        let mut doc = backup();
+        doc["template"] = json!(
+            "<script setup lang=\"ts\">import { ref } from \"vue\"; const label = ref(\"hi\"); function inc(): void { label.value += \"!\"; }</script><template><button @click=\"inc()\">{{ label }} {{ name }}</button></template>"
+        );
+        check(&doc).unwrap();
+        assert!(document_has_script(&doc));
+        assert!(!document_has_script(&backup()));
     }
 
     #[test]

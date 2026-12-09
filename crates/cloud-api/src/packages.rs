@@ -8,14 +8,15 @@
 
 use crate::{
     api_error::{Authenticated, Kind, RequestId, V3Error},
+    paging::{self, Position},
     remote::{binding_digest, parse_body, parse_uuid, throttle},
     AppState,
 };
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::StatusCode,
-    routing::{get, post},
+    routing::get,
     Extension, Json, Router,
 };
 use cloud_persistence::PackageStoreError;
@@ -30,7 +31,7 @@ const MAX_DOCUMENT_BYTES: usize = 32 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v3/packages", post(create))
+        .route("/api/v3/packages", get(list).post(create))
         .route(
             "/api/v3/packages/{id}",
             get(read).merge(
@@ -161,6 +162,53 @@ pub async fn create(
     ))
 }
 
+/// `GET /api/v3/packages`: the caller's packages, newest first, as bounded
+/// summaries (id, title, revision, item count — no document body).
+pub async fn list(
+    Authenticated(user): Authenticated,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, V3Error> {
+    let owner = &user.user.id;
+    let (limit, cursor) = paging::request(&rid, raw)?;
+    let (after_at, after_id) = match cursor {
+        None => (None, None),
+        Some(raw) => match paging::decode(&rid, &raw, "packages", owner, false)? {
+            Position::Time(at, id) => (Some(at), Some(id)),
+            Position::Number(_) => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
+        },
+    };
+    let rows = state
+        .packages
+        .list(owner, after_at, after_id, limit + 1)
+        .await
+        .map_err(|error| package_error(&rid, error))?;
+    let more = rows.len() as i64 > limit;
+    let page = &rows[..rows.len().min(limit as usize)];
+    let next = match (more, page.last()) {
+        (true, Some(last)) => Some(paging::encode(
+            "packages",
+            owner,
+            &Position::Time(last.created_at, last.id),
+        )),
+        _ => None,
+    };
+    let items: Vec<Value> = page
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "title": row.title,
+                "revision": row.revision,
+                "createdAt": row.created_at.to_rfc3339(),
+                "itemCount": row.item_count,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"items": items, "nextCursor": next})))
+}
+
 pub async fn read(
     Authenticated(user): Authenticated,
     Extension(rid): Extension<RequestId>,
@@ -236,6 +284,17 @@ async fn evaluate(
     Ok(status.as_str())
 }
 
+/// Whether the pinned overlay revision carries a `<script setup>` block.
+async fn overlay_has_script(state: &AppState, owner: &str, item: &Item) -> bool {
+    let (Ok(uuid), Some(revision)) = (Uuid::parse_str(&item.id), item.revision) else {
+        return false;
+    };
+    match state.overlays.revision(owner, uuid, revision).await {
+        Ok(row) => crate::overlays::document_has_script(&row.document),
+        Err(_) => false,
+    }
+}
+
 /// Read-only preflight: what the package needs, what is ready, and what blocks
 /// application. Applying happens in the client and is never implied by this call.
 pub async fn preflight(
@@ -256,12 +315,22 @@ pub async fn preflight(
         .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?;
     let mut report = Vec::new();
     let mut blocking = Vec::new();
+    let mut requires_script_review = false;
     for item in &items {
         let status = evaluate(&state, &rid, owner, item).await?;
         let ready = status == "ready";
         if item.required && !ready {
             blocking.push(json!({"kind": item.kind, "id": item.id, "status": status}));
         }
+        // A scripted overlay is labeled so the applying client can require
+        // an explicit review of its code before restoring it. Read failures
+        // degrade to "not scripted" only when the item is not ready anyway.
+        let has_script = if item.kind == "overlay" && ready {
+            overlay_has_script(&state, owner, item).await
+        } else {
+            false
+        };
+        requires_script_review |= has_script;
         report.push(json!({
             "kind": item.kind,
             "id": item.id,
@@ -269,8 +338,16 @@ pub async fn preflight(
             "revision": item.revision,
             "required": item.required,
             "status": status,
+            "hasScript": has_script,
             // Plugin permissions are shown by the host's consent step; the backend does not store them.
-            "permissions": if item.kind == "plugin" { "reviewRequired" } else { "none" },
+            // A scripted overlay needs the same explicit host review; declarative overlays need none.
+            "permissions": if item.kind == "plugin" {
+                "reviewRequired"
+            } else if has_script {
+                "scriptReviewRequired"
+            } else {
+                "none"
+            },
             "activation": if item.kind == "plugin" { "notApplicable" } else { "disabledUntilExplicit" },
         }));
     }
@@ -279,6 +356,7 @@ pub async fn preflight(
         "items": report,
         "blocking": blocking,
         "canApply": blocking.is_empty(),
+        "requiresScriptReview": requires_script_review,
         "applyMode": "clientJournal",
     })))
 }

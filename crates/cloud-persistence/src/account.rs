@@ -267,6 +267,21 @@ impl AccountRepository for SqlxAccountRepository {
                 .execute(&mut *tx)
                 .await,
         )?;
+        // Assets predate the user FK convention and have no ON DELETE
+        // CASCADE, so sweep them (and signer API keys) explicitly here
+        // instead of orphaning the rows when the auth identity is gone.
+        db(
+            sqlx::query("DELETE FROM cloud_assets WHERE owner_user_id=$1")
+                .bind(user)
+                .execute(&mut *tx)
+                .await,
+        )?;
+        db(
+            sqlx::query("DELETE FROM cloud_user_api_keys WHERE owner_user_id=$1")
+                .bind(user)
+                .execute(&mut *tx)
+                .await,
+        )?;
         db(tx.commit().await)
     }
 

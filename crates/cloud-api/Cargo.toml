@@ -19,6 +19,12 @@ tempfile = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 tiktools-plugin-registry = { workspace = true }
+ttl-sign-core = { workspace = true }
+ttl-sign-headless = { workspace = true }
+ttl-sign-embedded = { workspace = true }
+ttl-live-discovery = { workspace = true }
+rustls = { version = "=0.23.46", features = ["ring", "std"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "gzip"] }
 tiktools-plugin-api = { workspace = true }
 tiktools-widget-template = { workspace = true }
 tiktools-plugin-package = { workspace = true }

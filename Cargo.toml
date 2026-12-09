@@ -10,6 +10,13 @@ tiktools-widget-template = { git = "https://github.com/nglmercer/TikTools-app.gi
 tiktools-plugin-package = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
 tiktools-plugin-registry = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
 tiktools-plugin-installer = { git = "https://github.com/nglmercer/TikTools-app.git", rev = "b24ddbe7c6dbf5c42b875c25f1c7cc5725e9f677" }
+# The in-backend TikTok signer (crates/cloud-api/src/signer.rs) reuses the
+# same pinned tiktok-signer crates the desktop embeds, so signing is
+# byte-identical everywhere. Bump deliberately with the desktop pin.
+ttl-sign-core = { git = "https://github.com/nglmercer/tiktok-signer", rev = "8cabfe98b5c3ae251e7a55fcc20f6ec3dd373cd5" }
+ttl-sign-headless = { git = "https://github.com/nglmercer/tiktok-signer", rev = "8cabfe98b5c3ae251e7a55fcc20f6ec3dd373cd5" }
+ttl-sign-embedded = { git = "https://github.com/nglmercer/tiktok-signer", rev = "8cabfe98b5c3ae251e7a55fcc20f6ec3dd373cd5" }
+ttl-live-discovery = { git = "https://github.com/nglmercer/tiktok-signer", rev = "8cabfe98b5c3ae251e7a55fcc20f6ec3dd373cd5" }
 better-auth = { git = "https://github.com/nglmercer/better-auth-rs.git", rev = "a2bfb5d", default-features = false }
 better-auth-core = { git = "https://github.com/nglmercer/better-auth-rs.git", rev = "a2bfb5d" }
 

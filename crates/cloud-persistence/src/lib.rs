@@ -37,6 +37,7 @@ pub mod remote_hosts;
 pub mod remote_relay;
 pub mod remote_rtc;
 pub mod remote_tunnel;
+pub mod signer_keys;
 pub mod snapshot_publish;
 pub mod snapshots;
 pub mod sqlite_account;
@@ -71,6 +72,7 @@ pub mod sqlite_remote_schema;
 pub mod sqlite_remote_tunnel;
 pub mod sqlite_snapshot_publish;
 pub mod sqlite_snapshot_schema;
+pub mod sqlite_signer_keys;
 pub mod sqlite_snapshots;
 pub mod sqlite_step_up;
 pub mod sqlite_temporary_log_approval;
@@ -118,7 +120,8 @@ pub use overlays::{
     OverlayRevisionRecord, OverlayStoreError, OverlaySummaryRecord, SqlxOverlayRepository,
 };
 pub use packages::{
-    PackageItemStatus, PackageRecord, PackageRepository, PackageStoreError, SqlxPackageRepository,
+    PackageItemStatus, PackageRecord, PackageRepository, PackageStoreError, PackageSummaryRecord,
+    SqlxPackageRepository,
 };
 pub use plans::{PlanRepository, PlanStoreError, PlanUsageRecord, SqlxPlanRepository};
 pub use publisher_keys::{
@@ -254,7 +257,9 @@ pub use sqlite_publication_schema::migrate_publication_pipeline;
 pub use sqlite_publisher_keys::SqlitePublisherKeyRepository;
 pub use sqlite_publishers::{migrate_publishers, SqlitePublisherRepository};
 pub use sqlite_registry::{migrate_registry_mirror, SqliteRegistryRepository};
+pub use signer_keys::{SignerKeyRecord, SignerKeyRepository, SignerKeyStoreError, SqlxSignerKeyRepository};
 pub use sqlite_releases::SqliteReleaseRepository;
+pub use sqlite_signer_keys::{migrate_signer_keys, SqliteSignerKeyRepository};
 pub use sqlite_remote_schema::migrate_remote_control;
 pub use sqlite_snapshot_schema::migrate_snapshot_pipeline;
 pub use sqlite_step_up::{migrate_step_up, SqliteStepUpRepository};

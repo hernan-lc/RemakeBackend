@@ -245,6 +245,9 @@ fn service_state(auth: &AuthContext, pool: &PgPool) -> AppState {
         temporary_log_approval_store: std::sync::Arc::new(
             cloud_persistence::SqlxTemporaryLogApprovalRepository::new(pool.clone()),
         ),
+        signer_keys: std::sync::Arc::new(cloud_persistence::SqlxSignerKeyRepository::new(
+            pool.clone(),
+        )),
     }
 }
 async fn ready(auth: &AuthContext, pool: &PgPool) -> StatusCode {
