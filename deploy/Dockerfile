@@ -15,10 +15,8 @@ COPY migrations/ ./migrations/
 # The workspace release profile uses fat LTO with one codegen unit, which
 # alone overruns hosted builder deadlines on the final crate. Thin LTO with
 # parallel codegen keeps nearly all of the size/speed benefit in a fraction
-# of the time; cache mounts keep dependency builds across redeploys.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+# of the time. (No --mount cache flags: the hosted builder rejects them.)
+RUN CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     cargo build --release --locked -p cloud-api
 
 # Includes PostgreSQL 18 pg_dump/pg_restore for explicit offline backups. The
