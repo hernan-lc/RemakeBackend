@@ -103,7 +103,7 @@ impl PackageRepository for SqlitePackageRepository {
     ) -> Result<(), PackageStoreError> {
         let mut tx = self.begin_immediate().await?;
         for overlay in pinned_overlay_ids {
-            let found: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT id FROM cloud_library_documents WHERE owner_user_id=? AND kind='overlay' AND id=?")
+            let found: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT id FROM cloud_library_documents WHERE kind='overlay' AND (owner_user_id=? OR published_revision IS NOT NULL) AND id=?")
                 .bind(owner)
                 .bind(overlay.to_string())
                 .fetch_optional(&mut *tx)
@@ -271,17 +271,31 @@ impl PackageRepository for SqlitePackageRepository {
         kind: &str,
         revision: Option<i64>,
     ) -> Result<PackageItemStatus, PackageStoreError> {
-        let current: Option<i64> = db(crate::sqlite_driver::query_scalar("SELECT revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind=?")
+        let row = db(crate::sqlite_driver::query("SELECT owner_user_id,revision,published_revision FROM cloud_library_documents WHERE id=? AND kind=?")
             .bind(id.to_string())
-            .bind(owner)
             .bind(kind)
             .fetch_optional(&self.pool)
             .await)?;
-        Ok(match current {
-            None => PackageItemStatus::Missing,
-            Some(current) if Some(current) == revision => PackageItemStatus::Ready,
-            Some(_) => PackageItemStatus::RevisionChanged,
-        })
+        let Some(row) = row else {
+            return Ok(PackageItemStatus::Missing);
+        };
+        if row.get::<String, _>("owner_user_id") == owner {
+            let current: i64 = row.get("revision");
+            return Ok(match Some(current) == revision {
+                true => PackageItemStatus::Ready,
+                false => PackageItemStatus::RevisionChanged,
+            });
+        }
+        // Another user's overlay pins only at its public revision.
+        if kind == "overlay" {
+            let published: Option<i64> = row.get("published_revision");
+            return Ok(match published {
+                None => PackageItemStatus::Missing,
+                Some(current) if Some(current) == revision => PackageItemStatus::Ready,
+                Some(_) => PackageItemStatus::RevisionChanged,
+            });
+        }
+        Ok(PackageItemStatus::Missing)
     }
 }
 

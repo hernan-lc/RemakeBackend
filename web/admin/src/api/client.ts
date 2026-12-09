@@ -16,6 +16,8 @@ import type {
   Me,
   ModerationQueue,
   MyPublisher,
+  OverlayPublicSummary,
+  OverlayReviewItem,
   OverlayRevision,
   OverlayRevisionSummary,
   OverlaySummary,
@@ -382,6 +384,29 @@ export const api = {
   overlayRevision: (id: string, revision: number) =>
     request<OverlayRevision>(`/api/v3/overlays/${encodeURIComponent(id)}/revisions/${revision}`),
   deleteOverlay: (id: string) => request<void>(`/api/v3/overlays/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  submitOverlayReview: (id: string, revision: number) =>
+    request<unknown>(`/api/v3/overlays/${encodeURIComponent(id)}/revisions/${revision}/submit`, { method: 'POST' }),
+  withdrawOverlay: (id: string, revision: number, reason: string) =>
+    request<unknown>(`/api/v3/overlays/${encodeURIComponent(id)}/revisions/${revision}/withdraw`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  overlayReviewQueue: (after?: string) =>
+    request<Paged<OverlayReviewItem>>(`/api/v3/moderation/overlays${after ? `?after=${encodeURIComponent(after)}` : ''}`),
+  decideOverlay: (id: string, revision: number, decision: 'approve' | 'reject', reason: string) =>
+    request<void>(`/api/v3/moderation/overlays/${encodeURIComponent(id)}/versions/${revision}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, reason }),
+    }),
+  moderateWithdrawOverlay: (id: string, revision: number, reason: string) =>
+    request<void>(`/api/v3/moderation/overlays/${encodeURIComponent(id)}/versions/${revision}/withdraw`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  publicOverlays: (after?: string) =>
+    request<Paged<OverlayPublicSummary>>(`/api/v3/catalog/overlays${after ? `?after=${encodeURIComponent(after)}` : ''}`),
+  forkOverlay: (id: string) =>
+    request<unknown>(`/api/v3/catalog/overlays/${encodeURIComponent(id)}/fork`, { method: 'POST' }),
   // ---- Packages (v3; create/read/preflight/delete by id — no list route) ----
   createPackage: (title: string, items: unknown[]) =>
     request<{ id: string; revision: number; status: string }>('/api/v3/packages', {

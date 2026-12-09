@@ -144,7 +144,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             // artifacts; reads and package preflight label them `hasScript` so
             // the applying client requires explicit review. They are never
             // published through the v2 review catalog and never executed here.
-            "scripted":{"backups":true,"packages":true,"publishedCatalog":false,"imports":["vue","animejs"]},
+            "scripted":{"backups":true,"packages":true,"publishedCatalog":true,"reviewRequiredForPublish":true,"imports":["vue","animejs"]},
             "maxOverlays":crate::overlays::MAX_OVERLAYS_PER_OWNER,"maxRevisions":crate::overlays::MAX_REVISIONS_PER_OVERLAY,"maxTotalBytes":crate::overlays::MAX_BYTES_PER_OWNER},
         "packages":{"apiVersion":3,"packageVersion":crate::packages::PACKAGE_VERSION,"path":"/api/v3/packages","preflightSuffix":"/preflight","available":true,
             "operations":["create","list","read","preflight","delete"],"pageLimit":50},

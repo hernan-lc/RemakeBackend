@@ -5,9 +5,17 @@
 //! validation and API cursor envelopes stay outside this crate.
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, SqlxPostgresConnector, Statement, TransactionTrait,
+};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use sea_orm::sea_query::Expr;
+
+use crate::overlay_entities::{document, version};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -53,12 +61,36 @@ pub struct OverlayRevisionPage {
     pub rows: Vec<OverlayRevisionMeta>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayReviewRecord {
+    pub id: Uuid,
+    pub owner_user_id: String,
+    pub title: String,
+    pub revision: i64,
+    pub sha256: String,
+    pub created_at: DateTime<Utc>,
+    pub document: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayPublishedRecord {
+    pub id: Uuid,
+    pub title: String,
+    pub revision: i64,
+    pub status: String,
+    pub sha256: String,
+    pub created_at: DateTime<Utc>,
+    pub document: Value,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OverlayStoreError {
     #[error("overlay or referenced asset was not found")]
     NotFound,
     #[error("overlay state conflicts with this operation")]
     Conflict,
+    #[error("the caller may not review this overlay")]
+    Forbidden,
     #[error("overlay quota is exhausted")]
     QuotaExceeded,
     #[error("database operation failed")]
@@ -169,6 +201,55 @@ pub trait OverlayRepository: Send + Sync {
         revision: i64,
     ) -> Result<OverlayRevisionRecord, OverlayStoreError>;
     async fn delete(&self, owner: &str, id: Uuid) -> Result<(), OverlayStoreError>;
+    /// Owner submits one draft revision for independent review (`pending`).
+    /// Re-submitting a pending revision is idempotent.
+    async fn submit_review(
+        &self,
+        owner: &str,
+        id: Uuid,
+        revision: i64,
+    ) -> Result<(), OverlayStoreError>;
+    /// Oldest pending revision per overlay, excluding the reviewer's own.
+    async fn review_queue(
+        &self,
+        reviewer: &str,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<OverlayReviewRecord>, OverlayStoreError>;
+    /// Independent approve/reject of a pending revision. Approving advances
+    /// the public pointer only when it is newer than the current one.
+    async fn decide_review(
+        &self,
+        reviewer: &str,
+        id: Uuid,
+        revision: i64,
+        approve: bool,
+        reason: &str,
+    ) -> Result<(), OverlayStoreError>;
+    async fn withdraw_review(
+        &self,
+        user: &str,
+        id: Uuid,
+        revision: i64,
+        reason: &str,
+        moderator: bool,
+    ) -> Result<(), OverlayStoreError>;
+    /// The currently public revision (`published_revision`), owner-blind.
+    async fn published_current(
+        &self,
+        id: Uuid,
+    ) -> Result<OverlayPublishedRecord, OverlayStoreError>;
+    /// Any revision whose status is `published`, owner-blind.
+    async fn published_version(
+        &self,
+        id: Uuid,
+        revision: i64,
+    ) -> Result<OverlayPublishedRecord, OverlayStoreError>;
+    async fn public_catalog(
+        &self,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<OverlayPublishedRecord>, OverlayStoreError>;
 }
 
 #[derive(Clone)]
@@ -180,9 +261,14 @@ impl SqlxOverlayRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    fn connection(&self) -> DatabaseConnection {
+        SqlxPostgresConnector::from_sqlx_postgres_pool(self.pool.clone())
+    }
 }
 
 #[async_trait]
+
 impl OverlayRepository for SqlxOverlayRepository {
     async fn create(
         &self,
@@ -407,5 +493,349 @@ impl OverlayRepository for SqlxOverlayRepository {
                 .await,
         )?;
         db(tx.commit().await)
+    }
+
+    async fn submit_review(
+        &self,
+        owner: &str,
+        id: Uuid,
+        revision: i64,
+    ) -> Result<(), OverlayStoreError> {
+        let db = self.connection();
+        let tx = db.begin().await.map_err(orm)?;
+        let doc = document::Entity::find_by_id(id)
+            .one(&tx)
+            .await
+            .map_err(orm)?
+            .filter(|doc| doc.owner_user_id == owner && doc.kind == "overlay")
+            .ok_or(OverlayStoreError::NotFound)?;
+        let _ = doc;
+        let ver = version::Entity::find_by_id((id, revision))
+            .one(&tx)
+            .await
+            .map_err(orm)?
+            .ok_or(OverlayStoreError::NotFound)?;
+        match ver.status.as_str() {
+            "pending" => {
+                tx.commit().await.map_err(orm)?;
+                return Ok(());
+            }
+            "draft" => {}
+            _ => return Err(OverlayStoreError::Conflict),
+        }
+        // Optimistic transition: only a still-draft row can become pending.
+        let updated = version::Entity::update_many()
+            .col_expr(version::Column::Status, Expr::value("pending"))
+            .filter(version::Column::DocumentId.eq(id))
+            .filter(version::Column::Revision.eq(revision))
+            .filter(version::Column::Status.eq("draft"))
+            .exec(&tx)
+            .await
+            .map_err(orm)?;
+        if updated.rows_affected == 0 {
+            return Err(OverlayStoreError::Conflict);
+        }
+        audit_orm(&tx, owner, id, "overlay.submitted").await?;
+        tx.commit().await.map_err(orm)
+    }
+
+    async fn review_queue(
+        &self,
+        reviewer: &str,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<OverlayReviewRecord>, OverlayStoreError> {
+        let db = self.connection();
+        let tx = db.begin().await.map_err(orm)?;
+        require_reviewer(&tx, reviewer).await?;
+        // Portable queue: pending versions joined to overlay documents,
+        // ordered oldest-first per document, deduped in Rust (no
+        // dialect-specific DISTINCT ON). The scan is bounded; a page is
+        // assembled from the first `limit` distinct documents found.
+        let scan_limit = (limit.saturating_mul(8)).clamp(1, 500) as u64;
+        let mut query = version::Entity::find()
+            .find_also_related(document::Entity)
+            .filter(version::Column::Status.eq("pending"))
+            .filter(document::Column::Kind.eq("overlay"))
+            .filter(document::Column::OwnerUserId.ne(reviewer))
+            .order_by_asc(document::Column::Id)
+            .order_by_asc(version::Column::Revision)
+            .limit(scan_limit);
+        if let Some(after) = after {
+            query = query.filter(document::Column::Id.gt(after));
+        }
+        let rows = query.all(&tx).await.map_err(orm)?;
+        tx.commit().await.map_err(orm)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (ver, doc) in rows {
+            let Some(doc) = doc else { continue };
+            if !seen.insert(doc.id) {
+                continue;
+            }
+            out.push(OverlayReviewRecord {
+                id: doc.id,
+                owner_user_id: doc.owner_user_id,
+                title: ver.title,
+                revision: ver.revision,
+                sha256: ver.sha256,
+                created_at: ver.created_at.with_timezone(&Utc),
+                document: ver.document,
+            });
+            if out.len() > limit as usize {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn decide_review(
+        &self,
+        reviewer: &str,
+        id: Uuid,
+        revision: i64,
+        approve: bool,
+        reason: &str,
+    ) -> Result<(), OverlayStoreError> {
+        let db = self.connection();
+        let tx = db.begin().await.map_err(orm)?;
+        require_reviewer(&tx, reviewer).await?;
+        let doc = document::Entity::find_by_id(id)
+            .one(&tx)
+            .await
+            .map_err(orm)?
+            .filter(|doc| doc.kind == "overlay")
+            .ok_or(OverlayStoreError::NotFound)?;
+        if doc.owner_user_id == reviewer {
+            return Err(OverlayStoreError::Forbidden);
+        }
+        let ver = version::Entity::find_by_id((id, revision))
+            .one(&tx)
+            .await
+            .map_err(orm)?
+            .ok_or(OverlayStoreError::NotFound)?;
+        if ver.status != "pending" {
+            return Err(OverlayStoreError::Conflict);
+        }
+        let status = if approve { "published" } else { "rejected" };
+        let updated = version::Entity::update_many()
+            .col_expr(version::Column::Status, Expr::value(status))
+            .col_expr(version::Column::ReviewedBy, Expr::value(reviewer))
+            .col_expr(version::Column::Reason, Expr::value(reason))
+            .filter(version::Column::DocumentId.eq(id))
+            .filter(version::Column::Revision.eq(revision))
+            .filter(version::Column::Status.eq("pending"))
+            .exec(&tx)
+            .await
+            .map_err(orm)?;
+        if updated.rows_affected == 0 {
+            return Err(OverlayStoreError::Conflict);
+        }
+        if approve
+            && doc
+                .published_revision
+                .is_none_or(|current| revision > current)
+        {
+            document::Entity::update_many()
+                .col_expr(document::Column::PublishedRevision, Expr::value(revision))
+                .filter(document::Column::Id.eq(id))
+                .exec(&tx)
+                .await
+                .map_err(orm)?;
+        }
+        audit_orm(
+            &tx,
+            reviewer,
+            id,
+            if approve {
+                "overlay.approved"
+            } else {
+                "overlay.rejected"
+            },
+        )
+        .await?;
+        tx.commit().await.map_err(orm)
+    }
+
+    async fn withdraw_review(
+        &self,
+        user: &str,
+        id: Uuid,
+        revision: i64,
+        reason: &str,
+        moderator: bool,
+    ) -> Result<(), OverlayStoreError> {
+        let db = self.connection();
+        let tx = db.begin().await.map_err(orm)?;
+        if moderator {
+            require_reviewer(&tx, user).await?;
+        }
+        let doc = document::Entity::find_by_id(id)
+            .one(&tx)
+            .await
+            .map_err(orm)?
+            .filter(|doc| doc.kind == "overlay")
+            .ok_or(OverlayStoreError::NotFound)?;
+        if !moderator && doc.owner_user_id != user {
+            return Err(OverlayStoreError::NotFound);
+        }
+        let ver = version::Entity::find_by_id((id, revision))
+            .one(&tx)
+            .await
+            .map_err(orm)?
+            .ok_or(OverlayStoreError::NotFound)?;
+        if ver.status == "withdrawn" {
+            tx.commit().await.map_err(orm)?;
+            return Ok(());
+        }
+        version::Entity::update_many()
+            .col_expr(version::Column::Status, Expr::value("withdrawn"))
+            .col_expr(version::Column::Reason, Expr::value(reason))
+            .filter(version::Column::DocumentId.eq(id))
+            .filter(version::Column::Revision.eq(revision))
+            .filter(version::Column::Status.ne("withdrawn"))
+            .exec(&tx)
+            .await
+            .map_err(orm)?;
+        if doc.published_revision == Some(revision) {
+            document::Entity::update_many()
+                .col_expr(
+                    document::Column::PublishedRevision,
+                    Expr::value(Option::<i64>::None),
+                )
+                .filter(document::Column::Id.eq(id))
+                .exec(&tx)
+                .await
+                .map_err(orm)?;
+        }
+        audit_orm(&tx, user, id, "overlay.withdrawn").await?;
+        tx.commit().await.map_err(orm)
+    }
+
+    async fn published_current(
+        &self,
+        id: Uuid,
+    ) -> Result<OverlayPublishedRecord, OverlayStoreError> {
+        let db = self.connection();
+        let doc = document::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .map_err(orm)?
+            .filter(|doc| doc.kind == "overlay")
+            .ok_or(OverlayStoreError::NotFound)?;
+        let revision = doc.published_revision.ok_or(OverlayStoreError::NotFound)?;
+        self.published_version(id, revision).await
+    }
+
+    async fn published_version(
+        &self,
+        id: Uuid,
+        revision: i64,
+    ) -> Result<OverlayPublishedRecord, OverlayStoreError> {
+        let db = self.connection();
+        let doc = document::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .map_err(orm)?
+            .filter(|doc| doc.kind == "overlay")
+            .ok_or(OverlayStoreError::NotFound)?;
+        let _ = doc;
+        let ver = version::Entity::find_by_id((id, revision))
+            .one(&db)
+            .await
+            .map_err(orm)?
+            .filter(|ver| ver.status == "published")
+            .ok_or(OverlayStoreError::NotFound)?;
+        Ok(published_record(&ver))
+    }
+
+    async fn public_catalog(
+        &self,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<OverlayPublishedRecord>, OverlayStoreError> {
+        let db = self.connection();
+        let mut query = document::Entity::find()
+            .filter(document::Column::Kind.eq("overlay"))
+            .filter(document::Column::PublishedRevision.is_not_null())
+            .order_by_asc(document::Column::Id)
+            .limit(limit.max(0) as u64);
+        if let Some(after) = after {
+            query = query.filter(document::Column::Id.gt(after));
+        }
+        let docs = query.all(&db).await.map_err(orm)?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let Some(revision) = doc.published_revision else {
+                continue;
+            };
+            if let Ok(ver) = version::Entity::find_by_id((doc.id, revision))
+                .one(&db)
+                .await
+                .map_err(orm)?
+                .map(|ver| published_record(&ver))
+                .ok_or(OverlayStoreError::NotFound)
+            {
+                if ver.status == "published" {
+                    out.push(ver);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn orm(error: sea_orm::DbErr) -> OverlayStoreError {
+    OverlayStoreError::Database(sqlx::Error::Io(std::io::Error::other(error.to_string())))
+}
+
+async fn require_reviewer(
+    tx: &sea_orm::DatabaseTransaction,
+    reviewer: &str,
+) -> Result<(), OverlayStoreError> {
+    let role = tx
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT role FROM cloud_account_roles WHERE user_id=$1 AND role IN ('admin','moderator') LIMIT 1",
+            [reviewer.into()],
+        ))
+        .await
+        .map_err(orm)?;
+    if role.is_none() {
+        return Err(OverlayStoreError::Forbidden);
+    }
+    Ok(())
+}
+
+async fn audit_orm(
+    tx: &sea_orm::DatabaseTransaction,
+    actor: &str,
+    id: Uuid,
+    action: &str,
+) -> Result<(), OverlayStoreError> {
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action) VALUES($1,$2,$3,$4)",
+        [
+            Uuid::new_v4().into(),
+            actor.into(),
+            id.into(),
+            action.into(),
+        ],
+    ))
+    .await
+    .map_err(orm)?;
+    Ok(())
+}
+
+fn published_record(ver: &version::Model) -> OverlayPublishedRecord {
+    OverlayPublishedRecord {
+        id: ver.document_id,
+        title: ver.title.clone(),
+        revision: ver.revision,
+        status: ver.status.clone(),
+        sha256: ver.sha256.clone(),
+        created_at: ver.created_at.with_timezone(&Utc),
+        document: ver.document.clone(),
     }
 }

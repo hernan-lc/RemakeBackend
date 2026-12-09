@@ -1,7 +1,10 @@
 <template>
   <div class="flex flex-col gap-4">
     <PageHeader :title="t('moderation.title')" :description="copy.description" />
-    <RouterLink to="/app/moderation/documents" class="self-start rounded-lg px-3 py-2 text-sm font-medium text-indigo-700 underline dark:text-indigo-300">{{ locale === 'es' ? 'Moderar documentos Cloud' : 'Review Cloud documents' }}</RouterLink>
+    <div class="flex flex-wrap gap-4">
+      <RouterLink to="/app/moderation/documents" class="self-start rounded-lg px-3 py-2 text-sm font-medium text-indigo-700 underline dark:text-indigo-300">{{ locale === 'es' ? 'Moderar documentos Cloud' : 'Review Cloud documents' }}</RouterLink>
+      <RouterLink to="/app/moderation/overlays" class="self-start rounded-lg px-3 py-2 text-sm font-medium text-indigo-700 underline dark:text-indigo-300">{{ locale === 'es' ? 'Moderar overlays' : 'Review overlays' }}</RouterLink>
+    </div>
     <AppToolbar v-model="search" :search-label="t('moderation.searchPage')" :refresh-label="t('states.refresh')" @refresh="refetch" />
     <StateBlock :loading="isPending" :error="!!error && !forbidden" :detail="errorDetail" :retry="true" @retry="refetch">
       <template v-if="forbidden">

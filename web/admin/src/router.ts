@@ -17,6 +17,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'publishers', name: 'publishers', component: () => import('./views/Publishers.vue') },
       { path: 'moderation', name: 'moderation', component: () => import('./views/Moderation.vue') },
       { path: 'moderation/documents', name: 'document-moderation', component: () => import('./views/DocumentModeration.vue') },
+      { path: 'moderation/overlays', name: 'overlay-moderation', component: () => import('./views/OverlayModeration.vue') },
       { path: 'audit', name: 'audit', component: () => import('./views/Audit.vue') },
       { path: 'registry', name: 'registry', component: () => import('./views/Registry.vue') },
       { path: 'portal', name: 'portal', component: () => import('./views/Portal.vue') },

@@ -285,13 +285,20 @@ async fn evaluate(
 }
 
 /// Whether the pinned overlay revision carries a `<script setup>` block.
+/// Own revisions read owner-scoped; another user's public pin falls back
+/// to the published revision read.
 async fn overlay_has_script(state: &AppState, owner: &str, item: &Item) -> bool {
     let (Ok(uuid), Some(revision)) = (Uuid::parse_str(&item.id), item.revision) else {
         return false;
     };
     match state.overlays.revision(owner, uuid, revision).await {
         Ok(row) => crate::overlays::document_has_script(&row.document),
-        Err(_) => false,
+        Err(_) => state
+            .overlays
+            .published_version(uuid, revision)
+            .await
+            .map(|row| crate::overlays::document_has_script(&row.document))
+            .unwrap_or(false),
     }
 }
 

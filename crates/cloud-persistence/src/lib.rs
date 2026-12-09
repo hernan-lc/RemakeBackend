@@ -20,6 +20,7 @@ pub mod library;
 pub mod library_digest;
 pub mod local_backup;
 pub mod moderation;
+pub mod overlay_entities;
 pub mod overlays;
 pub mod packages;
 pub mod plan_entities;
@@ -116,8 +117,9 @@ pub use moderation::{
     SqlxModerationRepository,
 };
 pub use overlays::{
-    OverlayRecord, OverlayRepository, OverlayRevisionMeta, OverlayRevisionPage,
-    OverlayRevisionRecord, OverlayStoreError, OverlaySummaryRecord, SqlxOverlayRepository,
+    OverlayPublishedRecord, OverlayRecord, OverlayRepository, OverlayReviewRecord,
+    OverlayRevisionMeta, OverlayRevisionPage, OverlayRevisionRecord, OverlayStoreError,
+    OverlaySummaryRecord, SqlxOverlayRepository,
 };
 pub use packages::{
     PackageItemStatus, PackageRecord, PackageRepository, PackageStoreError, PackageSummaryRecord,

@@ -33,6 +33,11 @@
           <AppNotice v-if="revisionDetail?.hasScript" tone="warn">{{ copy.scriptedWarning }}</AppNotice>
           <pre v-if="revisionDetail" class="scroll-thin mt-3 max-h-96 overflow-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-800 dark:bg-slate-800 dark:text-slate-200">{{ pretty(revisionDetail.document) }}</pre>
           <p class="mt-3 text-xs text-slate-500 dark:text-slate-400">{{ copy.sourceNote }}</p>
+          <div v-if="revisionDetail" class="mt-4 flex flex-wrap gap-2">
+            <AppButton v-if="revisionDetail.status === 'draft' || revisionDetail.status === 'rejected'" size="sm" variant="secondary" :loading="busy" @click="submitForReview">{{ copy.submitReview }}</AppButton>
+            <AppButton v-if="revisionDetail.status === 'pending' || revisionDetail.status === 'published'" size="sm" variant="secondary" :loading="busy" @click="withdrawRevision">{{ copy.withdraw }}</AppButton>
+            <span v-if="revisionDetail.status === 'published'" class="self-center text-xs text-emerald-700 dark:text-emerald-300">{{ copy.publishedNote }}</span>
+          </div>
           <div class="mt-4 flex flex-wrap gap-2">
             <AppButton size="sm" variant="ghost" icon="trash" :loading="busy" @click="confirming = !confirming">{{ copy.delete }}</AppButton>
           </div>
@@ -72,12 +77,16 @@ const copy = computed(() => locale.value === 'es' ? {
   scriptedWarning: 'Este respaldo contiene un <script setup>. La nube lo validó sin ejecutarlo; revísalo antes de restaurarlo en la aplicación.',
   sourceNote: 'El código fuente se muestra como texto; este panel nunca lo ejecuta.',
   delete: 'Eliminar', deleteConfirm: '¿Eliminar este overlay y todas sus revisiones? Un paquete que lo fija bloqueará la eliminación.',
+  submitReview: 'Enviar a revisión pública', withdraw: 'Retirar de revisión/publicación',
+  publishedNote: 'Publicado: visible para otros usuarios.', withdrawReason: 'Retirado por el propietario desde el panel.',
 } : {
   description: 'Private backups of your widgets. “Scripted” means the template carries a <script setup>: it is shown as text and never executed here.',
   scripted: 'scripted', view: 'View', revisions: 'Revisions', current: 'current',
   scriptedWarning: 'This backup contains a <script setup>. The Cloud validated it without executing it; review it before restoring it in the app.',
   sourceNote: 'Source code is shown as text; this panel never executes it.',
   delete: 'Delete', deleteConfirm: 'Delete this overlay and all its revisions? A package pinning it will block deletion.',
+  submitReview: 'Submit for public review', withdraw: 'Withdraw from review/publication',
+  publishedNote: 'Published: visible to other users.', withdrawReason: 'Withdrawn by the owner from the dashboard.',
 })
 
 const cursor = ref<string | undefined>(undefined)
@@ -118,6 +127,36 @@ function open(id: string) {
 async function openRevision(revision: number) {
   if (!selectedId.value) return
   revisionDetail.value = await api.overlayRevision(selectedId.value, revision).catch(() => null)
+}
+
+async function submitForReview() {
+  if (!selectedId.value || !revisionDetail.value) return
+  busy.value = true
+  failed.value = false
+  try {
+    await api.submitOverlayReview(selectedId.value, revisionDetail.value.revision)
+    await queryClient.invalidateQueries({ queryKey: ['overlays'] })
+    await openRevision(revisionDetail.value.revision)
+  } catch {
+    failed.value = true
+  } finally {
+    busy.value = false
+  }
+}
+
+async function withdrawRevision() {
+  if (!selectedId.value || !revisionDetail.value) return
+  busy.value = true
+  failed.value = false
+  try {
+    await api.withdrawOverlay(selectedId.value, revisionDetail.value.revision, copy.value.withdrawReason)
+    await queryClient.invalidateQueries({ queryKey: ['overlays'] })
+    await openRevision(revisionDetail.value.revision)
+  } catch {
+    failed.value = true
+  } finally {
+    busy.value = false
+  }
 }
 
 async function remove() {

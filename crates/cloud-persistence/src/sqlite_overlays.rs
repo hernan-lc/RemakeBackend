@@ -11,8 +11,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::overlays::{
-    OverlayRecord, OverlayRepository, OverlayRevisionMeta, OverlayRevisionPage,
-    OverlayRevisionRecord, OverlayStoreError, OverlaySummaryRecord,
+    OverlayPublishedRecord, OverlayRecord, OverlayRepository, OverlayReviewRecord,
+    OverlayRevisionMeta, OverlayRevisionPage, OverlayRevisionRecord, OverlayStoreError,
+    OverlaySummaryRecord,
 };
 
 fn db<T>(result: Result<T, sqlx::Error>) -> Result<T, OverlayStoreError> {
@@ -424,6 +425,239 @@ impl OverlayRepository for SqliteOverlayRepository {
         )?;
         db(tx.commit().await)
     }
+
+    async fn submit_review(
+        &self,
+        owner: &str,
+        id: Uuid,
+        revision: i64,
+    ) -> Result<(), OverlayStoreError> {
+        let mut tx = self.begin_immediate().await?;
+        let status: Option<String> = db(crate::sqlite_driver::query_scalar("SELECT v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.owner_user_id=? AND d.kind='overlay' AND v.revision=?")
+            .bind(uuid_text(id)).bind(owner).bind(revision)
+            .fetch_optional(&mut *tx).await)?;
+        let status = status.ok_or(OverlayStoreError::NotFound)?;
+        match status.as_str() {
+            "pending" => {
+                db(tx.commit().await)?;
+                return Ok(());
+            }
+            "draft" => {}
+            _ => return Err(OverlayStoreError::Conflict),
+        }
+        let updated = db(crate::sqlite_driver::query("UPDATE cloud_library_versions SET status='pending' WHERE document_id=? AND revision=? AND status='draft'")
+            .bind(uuid_text(id)).bind(revision)
+            .execute(&mut *tx).await)?;
+        if updated.rows_affected() == 0 {
+            return Err(OverlayStoreError::Conflict);
+        }
+        audit(&mut tx, owner, id, "overlay.submitted").await?;
+        db(tx.commit().await)
+    }
+
+    async fn review_queue(
+        &self,
+        reviewer: &str,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<OverlayReviewRecord>, OverlayStoreError> {
+        let mut tx = self.begin_immediate().await?;
+        require_reviewer(&mut tx, reviewer).await?;
+        let after_text = after.map(uuid_text);
+        let rows = db(crate::sqlite_driver::query(
+            "SELECT d.id,d.owner_user_id,v.title,v.revision,v.sha256,v.created_at,v.document              FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id              WHERE d.kind='overlay' AND v.status='pending' AND d.owner_user_id<>?              AND (? IS NULL OR d.id>?)              AND v.revision=(SELECT MIN(revision) FROM cloud_library_versions WHERE document_id=d.id AND status='pending')              ORDER BY d.id LIMIT ?",
+        )
+        .bind(reviewer)
+        .bind(after_text.clone())
+        .bind(after_text)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await)?;
+        db(tx.commit().await)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let created_at: String = row.get("created_at");
+                OverlayReviewRecord {
+                    id: parse_uuid(&row.get::<String, _>("id")),
+                    owner_user_id: row.get("owner_user_id"),
+                    title: row.get("title"),
+                    revision: row.get("revision"),
+                    sha256: row.get("sha256"),
+                    created_at: parse_time(&created_at),
+                    document: row.get("document"),
+                }
+            })
+            .collect())
+    }
+
+    async fn decide_review(
+        &self,
+        reviewer: &str,
+        id: Uuid,
+        revision: i64,
+        approve: bool,
+        reason: &str,
+    ) -> Result<(), OverlayStoreError> {
+        let mut tx = self.begin_immediate().await?;
+        require_reviewer(&mut tx, reviewer).await?;
+        let row = db(crate::sqlite_driver::query("SELECT d.owner_user_id,d.published_revision,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.kind='overlay' AND v.revision=?")
+            .bind(uuid_text(id)).bind(revision)
+            .fetch_optional(&mut *tx).await)?
+        .ok_or(OverlayStoreError::NotFound)?;
+        if row.get::<String, _>("owner_user_id") == reviewer {
+            return Err(OverlayStoreError::Forbidden);
+        }
+        if row.get::<String, _>("status") != "pending" {
+            return Err(OverlayStoreError::Conflict);
+        }
+        let published_revision: Option<i64> = row.get("published_revision");
+        let status = if approve { "published" } else { "rejected" };
+        let updated = db(crate::sqlite_driver::query("UPDATE cloud_library_versions SET status=?,reviewed_by=?,reason=? WHERE document_id=? AND revision=? AND status='pending'")
+            .bind(status).bind(reviewer).bind(reason).bind(uuid_text(id)).bind(revision)
+            .execute(&mut *tx).await)?;
+        if updated.rows_affected() == 0 {
+            return Err(OverlayStoreError::Conflict);
+        }
+        if approve && published_revision.is_none_or(|current| revision > current) {
+            db(crate::sqlite_driver::query(
+                "UPDATE cloud_library_documents SET published_revision=? WHERE id=?",
+            )
+            .bind(revision)
+            .bind(uuid_text(id))
+            .execute(&mut *tx)
+            .await)?;
+        }
+        audit(
+            &mut tx,
+            reviewer,
+            id,
+            if approve {
+                "overlay.approved"
+            } else {
+                "overlay.rejected"
+            },
+        )
+        .await?;
+        db(tx.commit().await)
+    }
+
+    async fn withdraw_review(
+        &self,
+        user: &str,
+        id: Uuid,
+        revision: i64,
+        reason: &str,
+        moderator: bool,
+    ) -> Result<(), OverlayStoreError> {
+        let mut tx = self.begin_immediate().await?;
+        if moderator {
+            require_reviewer(&mut tx, user).await?;
+        }
+        let row = db(crate::sqlite_driver::query("SELECT d.owner_user_id,d.published_revision,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.kind='overlay' AND v.revision=?")
+            .bind(uuid_text(id)).bind(revision)
+            .fetch_optional(&mut *tx).await)?
+        .ok_or(OverlayStoreError::NotFound)?;
+        if !moderator && row.get::<String, _>("owner_user_id") != user {
+            return Err(OverlayStoreError::NotFound);
+        }
+        if row.get::<String, _>("status") == "withdrawn" {
+            db(tx.commit().await)?;
+            return Ok(());
+        }
+        db(crate::sqlite_driver::query("UPDATE cloud_library_versions SET status='withdrawn',reason=? WHERE document_id=? AND revision=? AND status<>'withdrawn'")
+            .bind(reason).bind(uuid_text(id)).bind(revision)
+            .execute(&mut *tx).await)?;
+        let published_revision: Option<i64> = row.get("published_revision");
+        if published_revision == Some(revision) {
+            db(crate::sqlite_driver::query("UPDATE cloud_library_documents SET published_revision=NULL WHERE id=? AND published_revision=?")
+                .bind(uuid_text(id)).bind(revision)
+                .execute(&mut *tx).await)?;
+        }
+        audit(&mut tx, user, id, "overlay.withdrawn").await?;
+        db(tx.commit().await)
+    }
+
+    async fn published_current(
+        &self,
+        id: Uuid,
+    ) -> Result<OverlayPublishedRecord, OverlayStoreError> {
+        let published_revision: Option<i64> = db(crate::sqlite_driver::query_scalar(
+            "SELECT published_revision FROM cloud_library_documents WHERE id=? AND kind='overlay'",
+        )
+        .bind(uuid_text(id))
+        .fetch_optional(&self.pool)
+        .await)?
+        .flatten();
+        let revision = published_revision.ok_or(OverlayStoreError::NotFound)?;
+        self.published_version(id, revision).await
+    }
+
+    async fn published_version(
+        &self,
+        id: Uuid,
+        revision: i64,
+    ) -> Result<OverlayPublishedRecord, OverlayStoreError> {
+        let row = db(crate::sqlite_driver::query("SELECT d.id,v.title,v.revision,v.status,v.sha256,v.created_at,v.document FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.kind='overlay' AND v.revision=? AND v.status='published'")
+            .bind(uuid_text(id)).bind(revision)
+            .fetch_optional(&self.pool).await)?
+        .ok_or(OverlayStoreError::NotFound)?;
+        Ok(published_record(&row))
+    }
+
+    async fn public_catalog(
+        &self,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<OverlayPublishedRecord>, OverlayStoreError> {
+        let after_text = after.map(uuid_text);
+        let rows = db(crate::sqlite_driver::query(
+            "SELECT d.id,v.title,v.revision,v.status,v.sha256,v.created_at,v.document              FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id AND v.revision=d.published_revision              WHERE d.kind='overlay' AND v.status='published' AND (? IS NULL OR d.id>?) ORDER BY d.id LIMIT ?",
+        )
+        .bind(after_text.clone())
+        .bind(after_text)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await)?;
+        Ok(rows.iter().map(published_record).collect())
+    }
+}
+
+async fn require_reviewer(
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
+    user: &str,
+) -> Result<(), OverlayStoreError> {
+    let exists: bool = db(crate::sqlite_driver::query_scalar("SELECT EXISTS(SELECT 1 FROM cloud_account_roles WHERE user_id=? AND role IN ('admin','moderator'))")
+        .bind(user).fetch_one(&mut **tx).await)?;
+    if !exists {
+        return Err(OverlayStoreError::Forbidden);
+    }
+    Ok(())
+}
+
+async fn audit(
+    tx: &mut crate::sqlite_driver::Transaction<'_>,
+    actor: &str,
+    id: Uuid,
+    action: &str,
+) -> Result<(), OverlayStoreError> {
+    db(crate::sqlite_driver::query("INSERT INTO cloud_audit_events(id,actor_user_id,subject_id,action,created_at) VALUES(?,?,?,?,?)")
+        .bind(Uuid::new_v4().to_string()).bind(actor).bind(uuid_text(id)).bind(action).bind(time_text(Utc::now()))
+        .execute(&mut **tx).await)?;
+    Ok(())
+}
+
+fn published_record(row: &crate::sqlite_driver::SqliteRow) -> OverlayPublishedRecord {
+    let created_at: String = row.get("created_at");
+    OverlayPublishedRecord {
+        id: parse_uuid(&row.get::<String, _>("id")),
+        title: row.get("title"),
+        revision: row.get("revision"),
+        status: row.get("status"),
+        sha256: row.get("sha256"),
+        created_at: parse_time(&created_at),
+        document: row.get("document"),
+    }
 }
 
 #[cfg(test)]
@@ -566,5 +800,83 @@ mod tests {
             repo.delete("owner", id).await,
             Err(OverlayStoreError::Conflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn overlay_review_flow_submit_queue_decide_publish_withdraw() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate_assets(&pool).await.unwrap();
+        migrate_library_documents(&pool).await.unwrap();
+        crate::migrate_library_support(&pool).await.unwrap();
+        let repo = SqliteOverlayRepository::new(pool.clone());
+        let id = Uuid::new_v4();
+        let document = json!({
+            "title": "Gift alert",
+            "behavior": {"type": "gift-combo", "visibleMs": 4000, "comboTimeoutMs": 8000, "minDiamonds": 1},
+            "template": "<script setup>const x = 1;</script><template><p>{{ name }}</p></template>"
+        });
+        repo.create(
+            "author",
+            id,
+            "ov-test",
+            "Gift alert",
+            &document,
+            &"a".repeat(64),
+            vec![],
+            10,
+            1_000_000,
+        )
+        .await
+        .unwrap();
+        // Not published yet, and only the owner can submit.
+        assert!(matches!(
+            repo.published_current(id).await,
+            Err(OverlayStoreError::NotFound)
+        ));
+        assert!(matches!(
+            repo.submit_review("intruder", id, 1).await,
+            Err(OverlayStoreError::NotFound)
+        ));
+        repo.submit_review("author", id, 1).await.unwrap();
+        repo.submit_review("author", id, 1).await.unwrap(); // idempotent while pending
+        for (user, role) in [("reviewer", "moderator"), ("author", "moderator")] {
+            crate::sqlite_driver::query(
+                "INSERT INTO cloud_account_roles(user_id,role) VALUES(?,?)",
+            )
+            .bind(user)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // The author cannot review their own overlay even with a reviewer role.
+        assert!(matches!(
+            repo.decide_review("author", id, 1, true, "ok").await,
+            Err(OverlayStoreError::Forbidden)
+        ));
+        let queue = repo.review_queue("reviewer", None, 10).await.unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, id);
+        assert_eq!(queue[0].owner_user_id, "author");
+        repo.decide_review("reviewer", id, 1, true, "looks fine")
+            .await
+            .unwrap();
+        let published = repo.published_current(id).await.unwrap();
+        assert_eq!(published.revision, 1);
+        assert_eq!(published.status, "published");
+        assert_eq!(repo.public_catalog(None, 10).await.unwrap().len(), 1);
+        // Moderator withdrawal unpublishes it.
+        repo.withdraw_review("reviewer", id, 1, "outdated", true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.published_current(id).await,
+            Err(OverlayStoreError::NotFound)
+        ));
+        assert_eq!(repo.public_catalog(None, 10).await.unwrap().len(), 0);
     }
 }

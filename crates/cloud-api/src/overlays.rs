@@ -16,11 +16,12 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{Path, RawQuery, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     routing::get,
     Extension, Json, Router,
 };
+use better_auth::axum_integration::AuthUser;
 use cloud_persistence::OverlayStoreError;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -66,6 +67,46 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v3/overlays/{id}/revisions/{revision}",
             get(revision).layer(no_store()),
+        )
+        .route(
+            "/api/v3/overlays/{id}/revisions/{revision}/submit",
+            axum::routing::post(submit_review),
+        )
+        .route(
+            "/api/v3/overlays/{id}/revisions/{revision}/withdraw",
+            axum::routing::post(withdraw_review),
+        )
+        // Independent review: cookie session + reviewer role, like v2
+        // document moderation. Reviewers see source text only; nothing is
+        // executed on this side, ever.
+        .route(
+            "/api/v3/moderation/overlays",
+            get(review_queue).layer(no_store()),
+        )
+        .route(
+            "/api/v3/moderation/overlays/{id}/versions/{revision}/decision",
+            axum::routing::post(decide_review),
+        )
+        .route(
+            "/api/v3/moderation/overlays/{id}/versions/{revision}/withdraw",
+            axum::routing::post(moderate_withdraw),
+        )
+        // Public catalog: only the published revision of each overlay.
+        .route(
+            "/api/v3/catalog/overlays",
+            get(public_catalog).layer(no_store()),
+        )
+        .route(
+            "/api/v3/catalog/overlays/{id}",
+            get(public_current).layer(no_store()),
+        )
+        .route(
+            "/api/v3/catalog/overlays/{id}/versions/{revision}",
+            get(public_version).layer(no_store()),
+        )
+        .route(
+            "/api/v3/catalog/overlays/{id}/fork",
+            axum::routing::post(fork_published),
         )
 }
 
@@ -235,6 +276,7 @@ fn refusal(rid: &RequestId, _reason: &'static str) -> V3Error {
 fn overlay_error(rid: &RequestId, error: OverlayStoreError) -> V3Error {
     match error {
         OverlayStoreError::NotFound => V3Error::new(rid, Kind::NotFound),
+        OverlayStoreError::Forbidden => V3Error::new(rid, Kind::Forbidden),
         OverlayStoreError::Conflict => V3Error::new(rid, Kind::Conflict),
         OverlayStoreError::QuotaExceeded => V3Error::new(rid, Kind::QuotaExceeded),
         OverlayStoreError::Database(error) => crate::api_error::database(rid, error),
@@ -503,6 +545,357 @@ pub async fn remove(
         .await
         .map_err(|error| overlay_error(&rid, error))?;
     Ok(Json(json!({"id": overlay, "deleted": true})))
+}
+
+// ---------------------------------------------------------------------------
+// Review workflow: private by default (no review needed to use your own
+// scripted backups). Review gates only publication to the public catalog.
+// ---------------------------------------------------------------------------
+
+fn parse_revision_number(rid: &RequestId, raw: &str) -> Result<i64, V3Error> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| V3Error::new(rid, Kind::InvalidRequest))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawOverlay {
+    reason: String,
+}
+
+fn checked_reason(rid: &RequestId, reason: &str) -> Result<String, V3Error> {
+    let reason = reason.trim().to_owned();
+    if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
+        return Err(V3Error::new(rid, Kind::InvalidRequest));
+    }
+    Ok(reason)
+}
+
+/// Owner submits one draft revision for independent review.
+pub async fn submit_review(
+    Authenticated(user): Authenticated,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, String)>,
+) -> Result<Json<Value>, V3Error> {
+    let owner = &user.user.id;
+    throttle(&state, &rid, owner, "overlay-write", 60).await?;
+    let overlay = parse_uuid(&rid, &id)?;
+    let number = parse_revision_number(&rid, &revision)?;
+    state
+        .overlays
+        .submit_review(owner, overlay, number)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(Json(
+        json!({"id": overlay, "revision": number, "status": "pending"}),
+    ))
+}
+
+/// Owner withdraws one of their revisions from review/publication.
+pub async fn withdraw_review(
+    Authenticated(user): Authenticated,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Value>, V3Error> {
+    let owner = &user.user.id;
+    throttle(&state, &rid, owner, "overlay-write", 60).await?;
+    let overlay = parse_uuid(&rid, &id)?;
+    let number = parse_revision_number(&rid, &revision)?;
+    let request: WithdrawOverlay = parse_body(&rid, &body, 1024)?;
+    let reason = checked_reason(&rid, &request.reason)?;
+    state
+        .overlays
+        .withdraw_review(owner, overlay, number, &reason, false)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(Json(
+        json!({"id": overlay, "revision": number, "status": "withdrawn"}),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewQueueQuery {
+    after: Option<Uuid>,
+}
+
+/// Reviewer queue: oldest pending revision per overlay, excluding the
+/// reviewer's own. Items carry the full document as text for inspection.
+pub async fn review_queue(
+    AuthUser(principal): AuthUser,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Query(query): Query<ReviewQueueQuery>,
+) -> Result<Json<Value>, V3Error> {
+    crate::workspace::limit(&state, &principal.user.id, "read", 300)
+        .await
+        .map_err(|status| {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                V3Error::new(&rid, Kind::RateLimited)
+            } else {
+                V3Error::new(&rid, Kind::TemporaryFailure)
+            }
+        })?;
+    let rows = state
+        .overlays
+        .review_queue(&principal.user.id, query.after, 51)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    let more = rows.len() > 50;
+    let items: Vec<Value> = rows
+        .iter()
+        .take(50)
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "owner": row.owner_user_id,
+                "title": row.title,
+                "revision": row.revision,
+                "sha256": row.sha256,
+                "createdAt": row.created_at.to_rfc3339(),
+                "hasScript": document_has_script(&row.document),
+                "document": row.document,
+            })
+        })
+        .collect();
+    let next_cursor = if more {
+        items
+            .last()
+            .and_then(|item| item["id"].clone().as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    Ok(Json(json!({"items": items, "nextCursor": next_cursor})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideOverlay {
+    decision: String,
+    reason: String,
+}
+
+/// Independent approve/reject. Approving publishes the revision; the
+/// reviewer never needs to execute anything to decide.
+pub async fn decide_review(
+    AuthUser(principal): AuthUser,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<StatusCode, V3Error> {
+    let overlay = parse_uuid(&rid, &id)?;
+    let number = parse_revision_number(&rid, &revision)?;
+    let request: DecideOverlay = parse_body(&rid, &body, 1024)?;
+    if !matches!(request.decision.as_str(), "approve" | "reject") {
+        return Err(V3Error::new(&rid, Kind::InvalidRequest));
+    }
+    let reason = checked_reason(&rid, &request.reason)?;
+    crate::workspace::limit(&state, &principal.user.id, "library-review", 60)
+        .await
+        .map_err(|status| {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                V3Error::new(&rid, Kind::RateLimited)
+            } else {
+                V3Error::new(&rid, Kind::TemporaryFailure)
+            }
+        })?;
+    state
+        .overlays
+        .decide_review(
+            &principal.user.id,
+            overlay,
+            number,
+            request.decision == "approve",
+            &reason,
+        )
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Moderator withdrawal of a published/pending revision.
+pub async fn moderate_withdraw(
+    AuthUser(principal): AuthUser,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Value>, V3Error> {
+    let overlay = parse_uuid(&rid, &id)?;
+    let number = parse_revision_number(&rid, &revision)?;
+    let request: WithdrawOverlay = parse_body(&rid, &body, 1024)?;
+    let reason = checked_reason(&rid, &request.reason)?;
+    state
+        .overlays
+        .withdraw_review(&principal.user.id, overlay, number, &reason, true)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(Json(
+        json!({"id": overlay, "revision": number, "status": "withdrawn"}),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicCatalogQuery {
+    after: Option<Uuid>,
+}
+
+/// Anonymous public catalog: published overlays only, summaries without
+/// document bodies.
+pub async fn public_catalog(
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Query(query): Query<PublicCatalogQuery>,
+) -> Result<Json<Value>, V3Error> {
+    let rows = state
+        .overlays
+        .public_catalog(query.after, 51)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    let more = rows.len() > 50;
+    let page = &rows[..rows.len().min(50)];
+    let items: Vec<Value> = page
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "title": row.title,
+                "kind": document_kind(&row.document),
+                "revision": row.revision,
+                "status": row.status,
+                "sha256": row.sha256,
+                "createdAt": row.created_at.to_rfc3339(),
+                "hasScript": document_has_script(&row.document),
+            })
+        })
+        .collect();
+    let next_cursor = if more {
+        page.last().map(|row| row.id.to_string())
+    } else {
+        None
+    };
+    Ok(Json(json!({"items": items, "nextCursor": next_cursor})))
+}
+
+fn public_view(row: &cloud_persistence::OverlayPublishedRecord) -> Value {
+    json!({
+        "id": row.id,
+        "title": row.title,
+        "revision": row.revision,
+        "status": row.status,
+        "schemaVersion": SCHEMA_VERSION,
+        "sha256": row.sha256,
+        "createdAt": row.created_at.to_rfc3339(),
+        "hasScript": document_has_script(&row.document),
+        "document": row.document,
+    })
+}
+
+/// Anonymous current public revision of one overlay.
+pub async fn public_current(
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, V3Error> {
+    let overlay = parse_uuid(&rid, &id)?;
+    let row = state
+        .overlays
+        .published_current(overlay)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(Json(public_view(&row)))
+}
+
+/// Anonymous read of any published revision.
+pub async fn public_version(
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, String)>,
+) -> Result<Json<Value>, V3Error> {
+    let overlay = parse_uuid(&rid, &id)?;
+    let number = parse_revision_number(&rid, &revision)?;
+    let row = state
+        .overlays
+        .published_version(overlay, number)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(Json(public_view(&row)))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ForkOverlay {
+    revision: Option<i64>,
+}
+
+/// Copies a published overlay into the caller's private library as a new
+/// draft revision 1. The copy is re-validated like any new backup.
+pub async fn fork_published(
+    Authenticated(user): Authenticated,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), V3Error> {
+    let owner = &user.user.id;
+    throttle(&state, &rid, owner, "overlay-write", 60).await?;
+    let overlay = parse_uuid(&rid, &id)?;
+    let request: ForkOverlay = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ForkOverlay::default()
+    } else {
+        parse_body(&rid, &body, 1024)?
+    };
+    let source = match request.revision {
+        Some(revision) if revision >= 1 => state
+            .overlays
+            .published_version(overlay, revision)
+            .await
+            .map_err(|error| overlay_error(&rid, error))?,
+        Some(_) => return Err(V3Error::new(&rid, Kind::InvalidRequest)),
+        None => state
+            .overlays
+            .published_current(overlay)
+            .await
+            .map_err(|error| overlay_error(&rid, error))?,
+    };
+    let checked = check(&source.document).map_err(|r| refusal(&rid, r))?;
+    let new_id = Uuid::new_v4();
+    let slug = format!("ov-{}", new_id.simple());
+    let title = document_title(&source.document);
+    let digest = binding_digest(&source.document);
+    let limits = crate::plans::limits_for_repo(state.plans.as_ref(), owner).await;
+    state
+        .overlays
+        .create(
+            owner,
+            new_id,
+            &slug,
+            &title,
+            &source.document,
+            &digest,
+            checked.assets.iter().copied().collect(),
+            limits.max_overlays,
+            limits.max_overlay_bytes,
+        )
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": new_id,
+            "revision": 1,
+            "status": "draft",
+            "schemaVersion": SCHEMA_VERSION,
+            "forkOf": {"documentId": overlay, "revision": source.revision},
+        })),
+    ))
 }
 
 #[cfg(test)]

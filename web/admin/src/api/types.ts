@@ -219,6 +219,28 @@ export interface OverlayRevision extends OverlayRevisionSummary {
   document: unknown
 }
 
+export interface OverlayPublicSummary {
+  id: string
+  title: string
+  kind: string
+  revision: number
+  status: string
+  sha256: string
+  createdAt: string
+  hasScript: boolean
+}
+
+export interface OverlayReviewItem {
+  id: string
+  owner: string
+  title: string
+  revision: number
+  sha256: string
+  createdAt: string
+  hasScript: boolean
+  document: unknown
+}
+
 export interface PackagePreflightItem {
   kind: string
   id: string

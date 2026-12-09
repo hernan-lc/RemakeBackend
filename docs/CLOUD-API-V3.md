@@ -323,9 +323,10 @@ nullable `label` (existing rows stay `NULL`) and the index for the listing order
   every package preflight labels them (`hasScript`, and
   `permissions: "scriptReviewRequired"` / top-level `requiresScriptReview`
   in preflight) so the applying client requires explicit code review.
-  They are never published through the v2 review catalog (schema v2
-  templates/profiles only) and this backend never renders them. (Schema
-  version 1 canvas documents are no longer written; retained rows stay readable.)
+  Publication is a separate, reviewed step (below): a scripted backup is
+  never published without independent review, and this backend never
+  renders or executes it. (Schema version 1 canvas documents are no
+  longer written; retained rows stay readable.)
 - `GET /api/v3/overlays?limit&cursor` returns `{items, nextCursor}` with the same
   paging rules as assets, ordered by creation (newest first). A summary item is
   `id`, `kind` (the overlay kind), `name` (the document `title`; the schema has no
@@ -369,6 +370,39 @@ Previously an account that held an overlay or package received `503` from the v2
 library list and export, because those documents are not portable templates, and v2
 `DELETE` could remove an overlay without the pin check. No template or profile
 behaviour changed.
+
+### Review and publication of overlays
+
+Private backups need no review — ever. Review gates only publication, so
+other users can use (fork or pin) an overlay:
+
+- `POST /api/v3/overlays/{id}/revisions/{revision}/submit` (owner) moves a
+  `draft` revision to `pending`; re-submitting a pending revision is
+  idempotent. `POST .../withdraw` `{reason}` (owner) withdraws it.
+- `GET /api/v3/moderation/overlays?after=` (cookie session + `admin` or
+  `moderator` role) lists the oldest pending revision per overlay from
+  other authors, with the full document as text.
+- `POST /api/v3/moderation/overlays/{id}/versions/{revision}/decision`
+  `{decision:"approve"|"reject", reason}` records an independent decision
+  (the author can never decide, even with a reviewer role). Approving
+  marks the revision `published` and advances `published_revision` only
+  when newer; approving an older revision never rolls the pointer back.
+- `POST /api/v3/moderation/overlays/{id}/versions/{revision}/withdraw`
+  `{reason}` unpublishes a revision (moderator).
+- Public read side (anonymous): `GET /api/v3/catalog/overlays`,
+  `GET /api/v3/catalog/overlays/{id}` (current published revision), and
+  `GET /api/v3/catalog/overlays/{id}/versions/{revision}` (any revision
+  still `published`). Summaries and reads carry `hasScript`.
+- `POST /api/v3/catalog/overlays/{id}/fork` (session) copies the current
+  published revision (or `{revision}` when that revision is published)
+  into the caller's private library as revision 1 (re-validated, quotas
+  enforced under the owner lock).
+
+Packages may pin another user's overlay **only at its published revision**;
+preflight reports `missing`/`revisionChanged` otherwise, and scripted pins
+(published or own) carry `hasScript` + `scriptReviewRequired` so the
+applying client requires explicit consent. Reviewers see source text and
+the compile result only — nothing is executed server-side at any stage.
 
 ### Packages
 
