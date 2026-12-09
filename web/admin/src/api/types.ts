@@ -241,6 +241,16 @@ export interface OverlayReviewItem {
   document: unknown
 }
 
+export interface AppNotification {
+  id: string
+  kind: string
+  title: string
+  body: string
+  subjectId: string | null
+  isRead: boolean
+  createdAt: string
+}
+
 export interface PackagePreflightItem {
   kind: string
   id: string

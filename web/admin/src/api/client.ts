@@ -2,6 +2,7 @@
 // included on every request and no token is ever persisted anywhere
 // (no localStorage, no sessionStorage).
 import type {
+  AppNotification,
   AuditPage,
   CatalogItem,
   CloudAsset,
@@ -444,6 +445,30 @@ export const api = {
   // ---- Registry (admin) + in-backend signer ----
   registryGenerations: () =>
     request<{ contractVersion: number; currentGeneration: number | null; items: RegistryGeneration[] }>('/api/v1/admin/registry/generations'),
+  notifications: (limit = 50) => request<{ items: AppNotification[]; unread: number }>(`/api/v1/me/notifications?limit=${limit}`),
+  markNotificationRead: (id: string) =>
+    request<void>(`/api/v1/me/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }),
+  markAllNotificationsRead: () => request<{ updated: number }>('/api/v1/me/notifications/read-all', { method: 'POST' }),
+  pruneOverlay: (id: string, keepRevisions: number) =>
+    request<{ id: string; deletedRevisions: number }>(`/api/v3/overlays/${encodeURIComponent(id)}/prune`, {
+      method: 'POST',
+      body: JSON.stringify({ keepRevisions }),
+    }),
+  createLibraryDocument: (kind: 'template' | 'profile', document: unknown) =>
+    request<LibraryDocument>('/api/v2/library/documents', { method: 'POST', body: JSON.stringify({ kind, document }) }),
+  updateLibraryDocument: (id: string, revision: number, document: unknown) =>
+    request<LibraryDocument>(`/api/v2/library/documents/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'If-Match': `"${revision}"` },
+      body: JSON.stringify({ document }),
+    }),
+  createRemoteHost: (name: string) =>
+    request<RemoteHost>('/api/v3/remote/hosts', { method: 'POST', body: JSON.stringify({ name, protocolVersion: 1 }) }),
+  createRemoteInvitation: (hostId: string, requestedRole: string) =>
+    request<{ id: string; token: string }>(`/api/v3/remote/hosts/${encodeURIComponent(hostId)}/invitations`, {
+      method: 'POST',
+      body: JSON.stringify({ requestedRole }),
+    }),
   signerApiKeys: () => request<{ items: SignerApiKey[] }>('/api/v3/signer/api-keys'),
   createSignerApiKey: (label: string) =>
     request<CreatedSignerApiKey>('/api/v3/signer/api-keys', { method: 'POST', body: JSON.stringify({ label }) }),

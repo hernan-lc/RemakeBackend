@@ -248,6 +248,9 @@ fn service_state(auth: &AuthContext, pool: &PgPool) -> AppState {
         signer_keys: std::sync::Arc::new(cloud_persistence::SqlxSignerKeyRepository::new(
             pool.clone(),
         )),
+        notifications: std::sync::Arc::new(cloud_persistence::SqlxNotificationRepository::new(
+            pool.clone(),
+        )),
     }
 }
 async fn ready(auth: &AuthContext, pool: &PgPool) -> StatusCode {

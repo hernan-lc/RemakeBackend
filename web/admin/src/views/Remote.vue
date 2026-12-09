@@ -2,6 +2,10 @@
   <div class="flex flex-col gap-4">
     <PageHeader :title="t('app.remote')" :description="copy.description" />
     <StateBlock :loading="hostsPending" :error="!!hostsError" :retry="true" @retry="refetchHosts">
+      <form class="mb-5 flex flex-wrap items-end gap-2" @submit.prevent="createHost">
+        <AppInput v-model="newHostName" :label="copy.hostName" />
+        <AppButton type="submit" size="sm" variant="primary" icon="plus" :loading="creatingHost">{{ copy.createHost }}</AppButton>
+      </form>
       <div class="grid items-start gap-5 xl:grid-cols-2">
         <AppCard v-if="hosts.length" :padded="false" label="remote-hosts">
           <ul class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -48,6 +52,18 @@
           </AppCard>
           <AppCard label="remote-invitations">
             <h2 class="text-sm font-semibold text-slate-900 dark:text-white">{{ copy.invitations }}</h2>
+            <form class="mt-3 flex flex-wrap items-end gap-2" @submit.prevent="createInvitation">
+              <AppSelect v-model="inviteRole" :label="copy.role" class="[&>span:first-child]:sr-only">
+                <option value="observer">observer</option>
+                <option value="moderator">moderator</option>
+                <option value="automationEditor">automationEditor</option>
+              </AppSelect>
+              <AppButton type="submit" size="sm" variant="primary" icon="plus" :loading="creatingInvite">{{ copy.createInvite }}</AppButton>
+            </form>
+            <div v-if="createdInvite" class="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-900 dark:bg-amber-950" role="alert">
+              <p class="text-sm font-semibold text-amber-900 dark:text-amber-100">{{ copy.inviteOnce }}</p>
+              <p class="mt-1 break-all font-mono text-xs text-amber-900 select-text dark:text-amber-100">{{ createdInvite.token }}</p>
+            </div>
             <StateBlock :loading="invitationsPending" :error="!!invitationsError" :retry="true" @retry="refetchInvitations">
               <ul v-if="invitations.length" class="mt-2 divide-y divide-slate-100 dark:divide-slate-800">
                 <li v-for="(inv, i) in invitations" :key="pick(inv, 'id') || i" class="flex flex-wrap items-center gap-2 py-2 text-sm">
@@ -92,6 +108,8 @@ import StateBlock from '../components/StateBlock.vue'
 import AppBadge from '../components/ui/AppBadge.vue'
 import AppButton from '../components/ui/AppButton.vue'
 import AppCard from '../components/ui/AppCard.vue'
+import AppInput from '../components/ui/AppInput.vue'
+import AppSelect from '../components/ui/AppSelect.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
 import PageHeader from '../components/ui/PageHeader.vue'
 
@@ -100,10 +118,14 @@ const copy = computed(() => locale.value === 'es' ? {
   description: 'Tus equipos, dispositivos, invitaciones, permisos y sesiones de control remoto. El anfitrión vuelve a evaluar cada permiso al ejecutar.',
   online: 'en línea', offline: 'sin conexión', manage: 'Gestionar', grants: 'Permisos', sessions: 'Sesiones',
   invitations: 'Invitaciones', devices: 'Dispositivos', device: 'Dispositivo', revoke: 'Revocar',
+  hostName: 'Nombre del equipo', createHost: 'Crear equipo', role: 'Rol', createInvite: 'Crear invitación',
+  inviteOnce: 'Guarda este token ahora: se muestra una sola vez. La invitación no aprueba nada; el propietario decide.',
 } : {
   description: 'Your teams, devices, invitations, grants and remote-control sessions. The host re-evaluates every permission at execution.',
   online: 'online', offline: 'offline', manage: 'Manage', grants: 'Grants', sessions: 'Sessions',
   invitations: 'Invitations', devices: 'Devices', device: 'Device', revoke: 'Revoke',
+  hostName: 'Team name', createHost: 'Create team', role: 'Role', createInvite: 'Create invitation',
+  inviteOnce: 'Save this token now: it is shown once. Inviting grants nothing; the owner decides.',
 })
 
 const selectedHostId = ref<string | null>(null)
@@ -152,6 +174,43 @@ const invitations = computed(() => invitationsQuery.data.value?.items ?? [])
 const invitationsPending = computed(() => invitationsQuery.isPending.value)
 const invitationsError = computed(() => invitationsQuery.error.value)
 const refetchInvitations = () => invitationsQuery.refetch()
+
+
+const newHostName = ref('')
+const creatingHost = ref(false)
+const inviteRole = ref('observer')
+const creatingInvite = ref(false)
+const createdInvite = ref<{ token: string } | null>(null)
+
+async function createHost() {
+  creatingHost.value = true
+  actionFailed.value = false
+  try {
+    const host = await api.createRemoteHost(newHostName.value.trim())
+    newHostName.value = ''
+    await queryClient.invalidateQueries({ queryKey: ['remote'] })
+    if (host?.id) selectedHostId.value = host.id
+  } catch {
+    actionFailed.value = true
+  } finally {
+    creatingHost.value = false
+  }
+}
+
+async function createInvitation() {
+  if (!selectedHostId.value) return
+  creatingInvite.value = true
+  actionFailed.value = false
+  createdInvite.value = null
+  try {
+    createdInvite.value = await api.createRemoteInvitation(selectedHostId.value, inviteRole.value)
+    await queryClient.invalidateQueries({ queryKey: ['remote'] })
+  } catch {
+    actionFailed.value = true
+  } finally {
+    creatingInvite.value = false
+  }
+}
 
 function pick(row: Record<string, unknown>, key: string): string {
   const value = row[key]

@@ -69,6 +69,10 @@ pub fn routes() -> Router<AppState> {
             get(revision).layer(no_store()),
         )
         .route(
+            "/api/v3/overlays/{id}/prune",
+            axum::routing::post(prune_revisions),
+        )
+        .route(
             "/api/v3/overlays/{id}/revisions/{revision}/submit",
             axum::routing::post(submit_review),
         )
@@ -573,6 +577,37 @@ fn checked_reason(rid: &RequestId, reason: &str) -> Result<String, V3Error> {
     Ok(reason)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneOverlay {
+    #[serde(rename = "keepRevisions")]
+    keep_revisions: i64,
+}
+
+/// Deletes old draft/rejected/withdrawn revisions beyond the newest
+/// `keepRevisions`, never the current, pending, or published revision.
+pub async fn prune_revisions(
+    Authenticated(user): Authenticated,
+    Extension(rid): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, V3Error> {
+    let owner = &user.user.id;
+    throttle(&state, &rid, owner, "overlay-write", 60).await?;
+    let overlay = parse_uuid(&rid, &id)?;
+    let request: PruneOverlay = parse_body(&rid, &body, 1024)?;
+    if !(1..=100).contains(&request.keep_revisions) {
+        return Err(V3Error::new(&rid, Kind::InvalidRequest));
+    }
+    let deleted = state
+        .overlays
+        .prune_revisions(owner, overlay, request.keep_revisions)
+        .await
+        .map_err(|error| overlay_error(&rid, error))?;
+    Ok(Json(json!({"id": overlay, "deletedRevisions": deleted})))
+}
+
 /// Owner submits one draft revision for independent review.
 pub async fn submit_review(
     Authenticated(user): Authenticated,
@@ -589,6 +624,15 @@ pub async fn submit_review(
         .submit_review(owner, overlay, number)
         .await
         .map_err(|error| overlay_error(&rid, error))?;
+    crate::notifications::notify_reviewers(
+        &state,
+        owner,
+        "overlay.submitted",
+        "Overlay submitted for review",
+        &format!("Overlay {overlay} revision {number} is pending review."),
+        Some(overlay),
+    )
+    .await;
     Ok(Json(
         json!({"id": overlay, "revision": number, "status": "pending"}),
     ))
@@ -705,7 +749,7 @@ pub async fn decide_review(
                 V3Error::new(&rid, Kind::TemporaryFailure)
             }
         })?;
-    state
+    let owner = state
         .overlays
         .decide_review(
             &principal.user.id,
@@ -716,6 +760,12 @@ pub async fn decide_review(
         )
         .await
         .map_err(|error| overlay_error(&rid, error))?;
+    let (kind, title) = if request.decision == "approve" {
+        ("overlay.approved", "Overlay approved and published")
+    } else {
+        ("overlay.rejected", "Overlay rejected")
+    };
+    crate::notifications::notify(&state, &owner, kind, title, &reason, Some(overlay)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -731,11 +781,20 @@ pub async fn moderate_withdraw(
     let number = parse_revision_number(&rid, &revision)?;
     let request: WithdrawOverlay = parse_body(&rid, &body, 1024)?;
     let reason = checked_reason(&rid, &request.reason)?;
-    state
+    let owner = state
         .overlays
         .withdraw_review(&principal.user.id, overlay, number, &reason, true)
         .await
         .map_err(|error| overlay_error(&rid, error))?;
+    crate::notifications::notify(
+        &state,
+        &owner,
+        "overlay.withdrawn",
+        "Overlay revision withdrawn by a moderator",
+        &reason,
+        Some(overlay),
+    )
+    .await;
     Ok(Json(
         json!({"id": overlay, "revision": number, "status": "withdrawn"}),
     ))

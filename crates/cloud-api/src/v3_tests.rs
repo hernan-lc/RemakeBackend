@@ -2793,6 +2793,10 @@ async fn overlay_review_flow_publishes_scripted_overlay_over_http() {
 
     // Queue is reviewer-gated; the author queue read works (has the role)
     // but deciding their own overlay is refused even then.
+    // Reviewers were notified about the submission (fan-out excludes author).
+    let (status, _, notes) = call(&f, Some(reviewer), "GET", "/api/v1/me/notifications", None).await;
+    assert_eq!(status, StatusCode::OK, "{notes}");
+    assert_eq!(notes["items"][0]["kind"], "overlay.submitted");
     let (status, _, queue) = call(&f, Some(reviewer), "GET", "/api/v3/moderation/overlays", None).await;
     assert_eq!(status, StatusCode::OK, "{queue}");
     let items = queue["items"].as_array().unwrap();
@@ -2817,6 +2821,11 @@ async fn overlay_review_flow_publishes_scripted_overlay_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The author was notified about the approval.
+    let (status, _, notes) = call(&f, Some(author), "GET", "/api/v1/me/notifications", None).await;
+    assert_eq!(status, StatusCode::OK, "{notes}");
+    assert!(notes["items"].as_array().unwrap().iter().any(|n| n["kind"] == "overlay.approved"));
 
     // Now public, anonymously.
     let (status, _, current) = call(&f, None, "GET", &format!("/api/v3/catalog/overlays/{id}"), None).await;

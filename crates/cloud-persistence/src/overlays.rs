@@ -225,7 +225,7 @@ pub trait OverlayRepository: Send + Sync {
         revision: i64,
         approve: bool,
         reason: &str,
-    ) -> Result<(), OverlayStoreError>;
+    ) -> Result<String, OverlayStoreError>;
     async fn withdraw_review(
         &self,
         user: &str,
@@ -233,7 +233,7 @@ pub trait OverlayRepository: Send + Sync {
         revision: i64,
         reason: &str,
         moderator: bool,
-    ) -> Result<(), OverlayStoreError>;
+    ) -> Result<String, OverlayStoreError>;
     /// The currently public revision (`published_revision`), owner-blind.
     async fn published_current(
         &self,
@@ -250,6 +250,15 @@ pub trait OverlayRepository: Send + Sync {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<OverlayPublishedRecord>, OverlayStoreError>;
+    /// Deletes old non-pending, non-published revisions beyond the newest
+    /// `keep` revisions. Never touches the current revision, the pending
+    /// revision awaiting review, or the published pointer target.
+    async fn prune_revisions(
+        &self,
+        owner: &str,
+        id: Uuid,
+        keep: i64,
+    ) -> Result<i64, OverlayStoreError>;
 }
 
 #[derive(Clone)]
@@ -596,7 +605,7 @@ impl OverlayRepository for SqlxOverlayRepository {
         revision: i64,
         approve: bool,
         reason: &str,
-    ) -> Result<(), OverlayStoreError> {
+    ) -> Result<String, OverlayStoreError> {
         let db = self.connection();
         let tx = db.begin().await.map_err(orm)?;
         require_reviewer(&tx, reviewer).await?;
@@ -606,7 +615,8 @@ impl OverlayRepository for SqlxOverlayRepository {
             .map_err(orm)?
             .filter(|doc| doc.kind == "overlay")
             .ok_or(OverlayStoreError::NotFound)?;
-        if doc.owner_user_id == reviewer {
+        let owner = doc.owner_user_id.clone();
+        if owner == reviewer {
             return Err(OverlayStoreError::Forbidden);
         }
         let ver = version::Entity::find_by_id((id, revision))
@@ -654,7 +664,8 @@ impl OverlayRepository for SqlxOverlayRepository {
             },
         )
         .await?;
-        tx.commit().await.map_err(orm)
+        tx.commit().await.map_err(orm)?;
+        Ok(owner)
     }
 
     async fn withdraw_review(
@@ -664,7 +675,7 @@ impl OverlayRepository for SqlxOverlayRepository {
         revision: i64,
         reason: &str,
         moderator: bool,
-    ) -> Result<(), OverlayStoreError> {
+    ) -> Result<String, OverlayStoreError> {
         let db = self.connection();
         let tx = db.begin().await.map_err(orm)?;
         if moderator {
@@ -684,9 +695,10 @@ impl OverlayRepository for SqlxOverlayRepository {
             .await
             .map_err(orm)?
             .ok_or(OverlayStoreError::NotFound)?;
+        let owner = doc.owner_user_id.clone();
         if ver.status == "withdrawn" {
             tx.commit().await.map_err(orm)?;
-            return Ok(());
+            return Ok(owner);
         }
         version::Entity::update_many()
             .col_expr(version::Column::Status, Expr::value("withdrawn"))
@@ -709,7 +721,8 @@ impl OverlayRepository for SqlxOverlayRepository {
                 .map_err(orm)?;
         }
         audit_orm(&tx, user, id, "overlay.withdrawn").await?;
-        tx.commit().await.map_err(orm)
+        tx.commit().await.map_err(orm)?;
+        Ok(owner)
     }
 
     async fn published_current(
@@ -782,6 +795,42 @@ impl OverlayRepository for SqlxOverlayRepository {
             }
         }
         Ok(out)
+    }
+    async fn prune_revisions(
+        &self,
+        owner: &str,
+        id: Uuid,
+        keep: i64,
+    ) -> Result<i64, OverlayStoreError> {
+        let mut tx = db(self.pool.begin().await)?;
+        crate::assets::lock_owner(&mut tx, owner)
+            .await
+            .map_err(OverlayStoreError::Database)?;
+        let row = db(
+            sqlx::query(
+                "SELECT revision,published_revision FROM cloud_library_documents WHERE id=$1 AND owner_user_id=$2 AND kind='overlay' FOR UPDATE",
+            )
+            .bind(id)
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await,
+        )?
+        .ok_or(OverlayStoreError::NotFound)?;
+        let current: i64 = row.get("revision");
+        let published: Option<i64> = row.get("published_revision");
+        let deleted = db(
+            sqlx::query(
+                "DELETE FROM cloud_library_versions WHERE document_id=$1                  AND status IN ('draft','rejected','withdrawn')                  AND revision NOT IN (SELECT revision FROM cloud_library_versions WHERE document_id=$1 ORDER BY revision DESC LIMIT $2)                  AND revision<>$3 AND ($4::bigint IS NULL OR revision<>$4)",
+            )
+            .bind(id)
+            .bind(keep)
+            .bind(current)
+            .bind(published)
+            .execute(&mut *tx)
+            .await,
+        )?;
+        db(tx.commit().await)?;
+        Ok(deleted.rows_affected() as i64)
     }
 }
 

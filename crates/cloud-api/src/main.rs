@@ -18,6 +18,7 @@ mod local_objects;
 mod login_code;
 mod media;
 mod moderation;
+mod notifications;
 mod overlays;
 mod packages;
 mod paging;
@@ -131,6 +132,7 @@ struct AppState {
     registry: Arc<dyn RegistryRepository>,
     temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
     signer_keys: Arc<dyn cloud_persistence::SignerKeyRepository>,
+    notifications: Arc<dyn cloud_persistence::NotificationRepository>,
 }
 
 struct BackendRepositories {
@@ -157,6 +159,7 @@ struct BackendRepositories {
     registry: Arc<dyn RegistryRepository>,
     temporary_log_approval_store: Arc<dyn TemporaryLogApprovalRepository>,
     signer_keys: Arc<dyn cloud_persistence::SignerKeyRepository>,
+    notifications: Arc<dyn cloud_persistence::NotificationRepository>,
 }
 
 fn postgres_repositories(pool: &PgPool) -> BackendRepositories {
@@ -186,6 +189,7 @@ fn postgres_repositories(pool: &PgPool) -> BackendRepositories {
             pool.clone(),
         )),
         signer_keys: Arc::new(cloud_persistence::SqlxSignerKeyRepository::new(pool.clone())),
+        notifications: Arc::new(cloud_persistence::SqlxNotificationRepository::new(pool.clone())),
     }
 }
 
@@ -220,6 +224,7 @@ fn sqlite_repositories(
         registry: Arc::new(store.registry()),
         temporary_log_approval_store: Arc::new(store.temporary_log_approvals()),
         signer_keys: Arc::new(store.signer_keys()),
+        notifications: Arc::new(store.notifications()),
     }
 }
 
@@ -1510,6 +1515,7 @@ fn app_inner_with_backend(
         registry: repositories.registry,
         temporary_log_approval_store: repositories.temporary_log_approval_store,
         signer_keys: repositories.signer_keys,
+        notifications: repositories.notifications,
     };
     let router = Router::new()
         .route(
@@ -1871,6 +1877,7 @@ fn app_inner_with_backend(
             "/api/v1/step-up/oauth/callback",
             axum::routing::get(step_up::oauth_callback),
         )
+        .merge(notifications::routes())
         .merge(cloud_v2::routes())
         .merge(v3_routes())
         .with_state(app_state.clone())

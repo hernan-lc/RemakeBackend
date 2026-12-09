@@ -249,6 +249,15 @@ pub async fn offer_transfer(
         .offer_transfer(&principal.user.id, id, &input.recipient_user_id)
         .await
         .map_err(store_status)?;
+    crate::notifications::notify(
+        &state,
+        &transfer.recipient_user_id,
+        "publisher.transfer_offered",
+        "Publisher ownership offered to you",
+        "Accept or ignore the offer from your publisher portal.",
+        Some(id),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(Transfer::from(transfer))))
 }
 
@@ -283,11 +292,28 @@ pub async fn accept_transfer(
     State(state): State<AppState>,
     Path((id, transfer_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, StatusCode> {
+    let offered_by = state
+        .publishers
+        .current_transfer(&principal.user.id, id)
+        .await
+        .ok()
+        .map(|record| record.offered_by);
     state
         .publishers
         .accept_transfer(&principal.user.id, id, transfer_id)
         .await
         .map_err(store_status)?;
+    if let Some(offered_by) = offered_by {
+        crate::notifications::notify(
+            &state,
+            &offered_by,
+            "publisher.transfer_accepted",
+            "Publisher ownership transfer accepted",
+            "The recipient accepted your ownership offer.",
+            Some(id),
+        )
+        .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

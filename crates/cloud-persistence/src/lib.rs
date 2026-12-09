@@ -20,6 +20,7 @@ pub mod library;
 pub mod library_digest;
 pub mod local_backup;
 pub mod moderation;
+pub mod notifications;
 pub mod overlay_entities;
 pub mod overlays;
 pub mod packages;
@@ -55,6 +56,7 @@ pub mod sqlite_legacy_sync;
 pub mod sqlite_library;
 pub mod sqlite_local;
 pub mod sqlite_moderation;
+pub mod sqlite_notifications;
 pub mod sqlite_overlays;
 pub mod sqlite_packages;
 pub mod sqlite_plans;
@@ -71,9 +73,9 @@ pub mod sqlite_remote_relay;
 pub mod sqlite_remote_rtc;
 pub mod sqlite_remote_schema;
 pub mod sqlite_remote_tunnel;
+pub mod sqlite_signer_keys;
 pub mod sqlite_snapshot_publish;
 pub mod sqlite_snapshot_schema;
-pub mod sqlite_signer_keys;
 pub mod sqlite_snapshots;
 pub mod sqlite_step_up;
 pub mod sqlite_temporary_log_approval;
@@ -239,6 +241,12 @@ pub use account::{
     AccountRepository, AccountStoreError, SqlxAccountRepository,
 };
 
+pub use notifications::{
+    NotificationRecord, NotificationRepository, NotificationStoreError, SqlxNotificationRepository,
+};
+pub use signer_keys::{
+    SignerKeyRecord, SignerKeyRepository, SignerKeyStoreError, SqlxSignerKeyRepository,
+};
 pub use sqlite_account::{migrate_account_support, SqliteAccountRepository};
 pub use sqlite_admin::SqliteAdminRepository;
 pub use sqlite_assets::{migrate_assets, SqliteAssetRepository};
@@ -252,6 +260,7 @@ pub use sqlite_legacy_sync::{migrate_legacy_sync, SqliteLegacySyncRepository};
 pub use sqlite_library::{migrate_library_support, SqliteLibraryRepository};
 pub use sqlite_local::{connect_local, connect_local_with_auth, migrate_local, SqliteLocalStore};
 pub use sqlite_moderation::SqliteModerationRepository;
+pub use sqlite_notifications::{migrate_notifications, SqliteNotificationRepository};
 pub use sqlite_overlays::{migrate_library_documents, SqliteOverlayRepository};
 pub use sqlite_packages::{migrate_package_support, SqlitePackageRepository};
 pub use sqlite_plans::{migrate_plans, SqlitePlanRepository};
@@ -259,10 +268,9 @@ pub use sqlite_publication_schema::migrate_publication_pipeline;
 pub use sqlite_publisher_keys::SqlitePublisherKeyRepository;
 pub use sqlite_publishers::{migrate_publishers, SqlitePublisherRepository};
 pub use sqlite_registry::{migrate_registry_mirror, SqliteRegistryRepository};
-pub use signer_keys::{SignerKeyRecord, SignerKeyRepository, SignerKeyStoreError, SqlxSignerKeyRepository};
 pub use sqlite_releases::SqliteReleaseRepository;
-pub use sqlite_signer_keys::{migrate_signer_keys, SqliteSignerKeyRepository};
 pub use sqlite_remote_schema::migrate_remote_control;
+pub use sqlite_signer_keys::{migrate_signer_keys, SqliteSignerKeyRepository};
 pub use sqlite_snapshot_schema::migrate_snapshot_pipeline;
 pub use sqlite_step_up::{migrate_step_up, SqliteStepUpRepository};
 pub use sqlite_temporary_log_approval::{

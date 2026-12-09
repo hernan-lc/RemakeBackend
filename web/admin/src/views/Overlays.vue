@@ -39,7 +39,13 @@
             <span v-if="revisionDetail.status === 'published'" class="self-center text-xs text-emerald-700 dark:text-emerald-300">{{ copy.publishedNote }}</span>
           </div>
           <div class="mt-4 flex flex-wrap gap-2">
+            <AppButton size="sm" variant="secondary" :loading="busy" @click="pruneConfirming = !pruneConfirming">{{ copy.prune }}</AppButton>
             <AppButton size="sm" variant="ghost" icon="trash" :loading="busy" @click="confirming = !confirming">{{ copy.delete }}</AppButton>
+          </div>
+          <div v-if="pruneConfirming" class="mt-2 flex flex-wrap items-center gap-2" role="alert">
+            <span class="text-sm text-slate-700 dark:text-slate-300">{{ copy.pruneConfirm }}</span>
+            <AppButton size="sm" variant="primary" :loading="busy" @click="pruneRevisions">{{ t('states.confirm') }}</AppButton>
+            <AppButton size="sm" variant="ghost" @click="pruneConfirming = false">{{ t('states.cancel') }}</AppButton>
           </div>
           <div v-if="confirming" class="mt-2 flex flex-wrap items-center gap-2" role="alert">
             <span class="text-sm text-slate-700 dark:text-slate-300">{{ copy.deleteConfirm }}</span>
@@ -78,6 +84,7 @@ const copy = computed(() => locale.value === 'es' ? {
   sourceNote: 'El código fuente se muestra como texto; este panel nunca lo ejecuta.',
   delete: 'Eliminar', deleteConfirm: '¿Eliminar este overlay y todas sus revisiones? Un paquete que lo fija bloqueará la eliminación.',
   submitReview: 'Enviar a revisión pública', withdraw: 'Retirar de revisión/publicación',
+  prune: 'Podar revisiones viejas (conservar 10)', pruneConfirm: '¿Eliminar las revisiones borrador/rechazadas más allá de las 10 más nuevas? Nunca toca la actual, la pendiente ni la publicada.', pruneDone: 'Podado aplicado.',
   publishedNote: 'Publicado: visible para otros usuarios.', withdrawReason: 'Retirado por el propietario desde el panel.',
 } : {
   description: 'Private backups of your widgets. “Scripted” means the template carries a <script setup>: it is shown as text and never executed here.',
@@ -86,6 +93,7 @@ const copy = computed(() => locale.value === 'es' ? {
   sourceNote: 'Source code is shown as text; this panel never executes it.',
   delete: 'Delete', deleteConfirm: 'Delete this overlay and all its revisions? A package pinning it will block deletion.',
   submitReview: 'Submit for public review', withdraw: 'Withdraw from review/publication',
+  prune: 'Prune old revisions (keep 10)', pruneConfirm: 'Delete draft/rejected/withdrawn revisions beyond the newest 10? The current, pending, and published revisions are never touched.', pruneDone: 'Pruned.',
   publishedNote: 'Published: visible to other users.', withdrawReason: 'Withdrawn by the owner from the dashboard.',
 })
 
@@ -93,6 +101,7 @@ const cursor = ref<string | undefined>(undefined)
 const selectedId = ref<string | null>(null)
 const revisionDetail = ref<OverlayRevision | null>(null)
 const confirming = ref(false)
+const pruneConfirming = ref(false)
 const busy = ref(false)
 const failed = ref(false)
 const queryClient = useQueryClient()
@@ -152,6 +161,22 @@ async function withdrawRevision() {
     await api.withdrawOverlay(selectedId.value, revisionDetail.value.revision, copy.value.withdrawReason)
     await queryClient.invalidateQueries({ queryKey: ['overlays'] })
     await openRevision(revisionDetail.value.revision)
+  } catch {
+    failed.value = true
+  } finally {
+    busy.value = false
+  }
+}
+
+async function pruneRevisions() {
+  if (!selectedId.value) return
+  busy.value = true
+  failed.value = false
+  try {
+    await api.pruneOverlay(selectedId.value, 10)
+    pruneConfirming.value = false
+    await queryClient.invalidateQueries({ queryKey: ['overlays'] })
+    await refetchRevisions()
   } catch {
     failed.value = true
   } finally {

@@ -11,17 +11,17 @@ use std::str::FromStr;
 use crate::{
     migrate_account_support, migrate_assets, migrate_auth_users, migrate_backups,
     migrate_integrations, migrate_legacy_sync, migrate_library_documents, migrate_library_support,
-    migrate_package_support, migrate_plans, migrate_publication_pipeline, migrate_publishers,
-    migrate_remote_control, migrate_signer_keys, migrate_snapshot_pipeline,
+    migrate_notifications, migrate_package_support, migrate_plans, migrate_publication_pipeline,
+    migrate_publishers, migrate_remote_control, migrate_signer_keys, migrate_snapshot_pipeline,
     migrate_temporary_log_approvals, migrate_workspace, SqliteAccountRepository,
     SqliteAdminRepository, SqliteAssetRepository, SqliteBackupRepository,
     SqliteCatalogPageRepository, SqliteCatalogRepository, SqliteCatalogV3Repository,
     SqliteIntegrationRepository, SqliteLegacySyncRepository, SqliteLibraryRepository,
-    SqliteModerationRepository, SqliteOverlayRepository, SqlitePackageRepository,
-    SqlitePlanRepository, SqlitePublisherKeyRepository, SqlitePublisherRepository,
-    SqliteRegistryRepository, SqliteReleaseRepository, SqliteSignerKeyRepository,
-    SqliteStepUpRepository, SqliteTemporaryLogApprovalRepository, SqliteUploadRepository,
-    SqliteWorkerRepository, SqliteWorkspaceRepository,
+    SqliteModerationRepository, SqliteNotificationRepository, SqliteOverlayRepository,
+    SqlitePackageRepository, SqlitePlanRepository, SqlitePublisherKeyRepository,
+    SqlitePublisherRepository, SqliteRegistryRepository, SqliteReleaseRepository,
+    SqliteSignerKeyRepository, SqliteStepUpRepository, SqliteTemporaryLogApprovalRepository,
+    SqliteUploadRepository, SqliteWorkerRepository, SqliteWorkspaceRepository,
 };
 
 #[derive(Clone)]
@@ -51,6 +51,7 @@ pub struct SqliteLocalStore {
     moderation: SqliteModerationRepository,
     workers: SqliteWorkerRepository,
     signer_keys: SqliteSignerKeyRepository,
+    notifications: SqliteNotificationRepository,
 }
 
 impl SqliteLocalStore {
@@ -80,6 +81,7 @@ impl SqliteLocalStore {
             moderation: SqliteModerationRepository::new(pool.clone()),
             workers: SqliteWorkerRepository::new(pool.clone()),
             signer_keys: SqliteSignerKeyRepository::new(pool.clone()),
+            notifications: SqliteNotificationRepository::new(pool.clone()),
             pool,
         }
     }
@@ -182,6 +184,10 @@ impl SqliteLocalStore {
 
     pub fn signer_keys(&self) -> SqliteSignerKeyRepository {
         self.signer_keys.clone()
+    }
+
+    pub fn notifications(&self) -> SqliteNotificationRepository {
+        self.notifications.clone()
     }
 }
 
@@ -317,6 +323,10 @@ pub async fn migrate_local(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     if !applied(pool, "0021_user_api_keys").await? {
         migrate_signer_keys(pool).await?;
         mark_applied(pool, "0021_user_api_keys").await?;
+    }
+    if !applied(pool, "0022_notifications").await? {
+        migrate_notifications(pool).await?;
+        mark_applied(pool, "0022_notifications").await?;
     }
     Ok(())
 }

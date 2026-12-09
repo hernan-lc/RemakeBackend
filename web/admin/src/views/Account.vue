@@ -111,6 +111,26 @@
         <p v-if="backupFailed" role="alert" class="mt-2 text-sm text-red-700 dark:text-red-300">{{ t('errors.actionFailed') }}</p>
       </AppCard>
 
+      <AppCard label="notifications" :title="copy.notifications">
+        <div class="flex flex-wrap items-center gap-2">
+          <AppButton size="sm" variant="secondary" :loading="notesBusy" @click="markAllNotesRead">{{ copy.markAllRead }}</AppButton>
+          <span v-if="unreadCount" class="text-xs text-slate-500 dark:text-slate-400">{{ unreadCount }} {{ copy.unread }}</span>
+        </div>
+        <StateBlock :loading="notesPending" :error="notesFailed" :retry="true" @retry="refetchNotes">
+          <ul v-if="notes.length" class="mt-3 divide-y divide-slate-100 dark:divide-slate-800">
+            <li v-for="note in notes" :key="note.id" class="flex flex-wrap items-center gap-3 py-3">
+              <div class="min-w-0 flex-1">
+                <p class="break-all text-sm font-semibold" :class="note.isRead ? 'text-slate-500 dark:text-slate-400' : 'text-slate-900 dark:text-white'">{{ note.title }}</p>
+                <p v-if="note.body" class="mt-0.5 break-words text-sm text-slate-600 dark:text-slate-300">{{ note.body }}</p>
+                <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{{ note.kind }} · {{ formatDateTime(note.createdAt, locale) }}</p>
+              </div>
+              <AppButton v-if="!note.isRead" size="sm" variant="ghost" :loading="notesBusyId === note.id" @click="markNoteRead(note.id)">{{ copy.markRead }}</AppButton>
+            </li>
+          </ul>
+          <p v-else class="mt-3 text-sm text-slate-500 dark:text-slate-400">{{ copy.noNotes }}</p>
+        </StateBlock>
+      </AppCard>
+
       <AppCard label="danger-zone" :title="copy.danger">
         <p class="text-sm text-slate-600 dark:text-slate-300">{{ copy.dangerHint }}</p>
         <div class="mt-3 flex flex-wrap items-end gap-2">
@@ -139,7 +159,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client'
-import { isCloudAdmin, type LinkedProvider, type CreatedSignerApiKey, type PlanView, type SignerApiKey, type StoredBackup } from '../api/types'
+import { isCloudAdmin, type LinkedProvider, type AppNotification, type CreatedSignerApiKey, type PlanView, type SignerApiKey, type StoredBackup } from '../api/types'
 import { useSession } from '../queries/session'
 import { formatDateTime } from '../utils/format'
 import StateBlock from '../components/StateBlock.vue'
@@ -159,6 +179,7 @@ const copy = computed(() => locale.value === 'es' ? {
   keyLabel: 'Etiqueta de la clave', createKey: 'Crear clave', keyOnce: 'Guarda esta clave ahora: se muestra una sola vez.', lastUsed: 'último uso:', revokeKey: 'Revocar', noKeys: 'Aún no hay claves.',
   backups: 'Datos y respaldos', export: 'Exportar mis datos (JSON)', backupName: 'Nombre del respaldo', createBackup: 'Crear respaldo',
   restore: 'Restaurar', noBackups: 'Aún no hay respaldos guardados.', items: 'elementos',
+  notifications: 'Notificaciones', markAllRead: 'Marcar todas como leídas', markRead: 'Marcar leída', unread: 'sin leer', noNotes: 'Sin notificaciones.',
   danger: 'Zona de peligro', dangerHint: 'Elimina tu cuenta Cloud tras despejar bloqueos (roles y membresías). Las cuentas solo sociales necesitan una contraseña primero.',
   deleteAccount: 'Eliminar cuenta', deleteFailed: 'No se pudo eliminar la cuenta. Revisa bloqueos y contraseña.',
 } : {
@@ -169,6 +190,7 @@ const copy = computed(() => locale.value === 'es' ? {
   keyLabel: 'Key label', createKey: 'Create key', keyOnce: 'Save this key now: it is shown only once.', lastUsed: 'last used:', revokeKey: 'Revoke', noKeys: 'No keys yet.',
   backups: 'Data & backups', export: 'Export my data (JSON)', backupName: 'Backup name', createBackup: 'Create backup',
   restore: 'Restore', noBackups: 'No stored backups yet.', items: 'items',
+  notifications: 'Notifications', markAllRead: 'Mark all read', markRead: 'Mark read', unread: 'unread', noNotes: 'No notifications.',
   danger: 'Danger zone', dangerHint: 'Deletes your Cloud account once blockers (roles and memberships) clear. Social-only accounts need a password first.',
   deleteAccount: 'Delete account', deleteFailed: 'Could not delete the account. Check blockers and password.',
 })
@@ -391,6 +413,50 @@ async function removeBackup(id: string) {
   }
 }
 
+
+const notes = ref<AppNotification[]>([])
+const notesPending = ref(false)
+const notesFailed = ref(false)
+const notesBusy = ref(false)
+const notesBusyId = ref<string | null>(null)
+const unreadCount = computed(() => notes.value.filter((n) => !n.isRead).length)
+
+async function refetchNotes() {
+  notesPending.value = true
+  notesFailed.value = false
+  try {
+    notes.value = (await api.notifications()).items
+  } catch {
+    notesFailed.value = true
+  } finally {
+    notesPending.value = false
+  }
+}
+
+async function markNoteRead(id: string) {
+  notesBusyId.value = id
+  try {
+    await api.markNotificationRead(id)
+    await refetchNotes()
+  } catch {
+    notesFailed.value = true
+  } finally {
+    notesBusyId.value = null
+  }
+}
+
+async function markAllNotesRead() {
+  notesBusy.value = true
+  try {
+    await api.markAllNotificationsRead()
+    await refetchNotes()
+  } catch {
+    notesFailed.value = true
+  } finally {
+    notesBusy.value = false
+  }
+}
+
 const deletePassword = ref('')
 const deleting = ref(false)
 const deleteFailed = ref(false)
@@ -413,5 +479,6 @@ onMounted(() => {
   void refetchPlan()
   void refetchBackups()
   void refetchKeys()
+  void refetchNotes()
 })
 </script>

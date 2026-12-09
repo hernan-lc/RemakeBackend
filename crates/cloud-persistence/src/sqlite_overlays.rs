@@ -498,14 +498,15 @@ impl OverlayRepository for SqliteOverlayRepository {
         revision: i64,
         approve: bool,
         reason: &str,
-    ) -> Result<(), OverlayStoreError> {
+    ) -> Result<String, OverlayStoreError> {
         let mut tx = self.begin_immediate().await?;
         require_reviewer(&mut tx, reviewer).await?;
         let row = db(crate::sqlite_driver::query("SELECT d.owner_user_id,d.published_revision,v.status FROM cloud_library_documents d JOIN cloud_library_versions v ON v.document_id=d.id WHERE d.id=? AND d.kind='overlay' AND v.revision=?")
             .bind(uuid_text(id)).bind(revision)
             .fetch_optional(&mut *tx).await)?
         .ok_or(OverlayStoreError::NotFound)?;
-        if row.get::<String, _>("owner_user_id") == reviewer {
+        let owner = row.get::<String, _>("owner_user_id");
+        if owner == reviewer {
             return Err(OverlayStoreError::Forbidden);
         }
         if row.get::<String, _>("status") != "pending" {
@@ -539,7 +540,8 @@ impl OverlayRepository for SqliteOverlayRepository {
             },
         )
         .await?;
-        db(tx.commit().await)
+        db(tx.commit().await)?;
+        Ok(owner)
     }
 
     async fn withdraw_review(
@@ -549,7 +551,7 @@ impl OverlayRepository for SqliteOverlayRepository {
         revision: i64,
         reason: &str,
         moderator: bool,
-    ) -> Result<(), OverlayStoreError> {
+    ) -> Result<String, OverlayStoreError> {
         let mut tx = self.begin_immediate().await?;
         if moderator {
             require_reviewer(&mut tx, user).await?;
@@ -561,9 +563,10 @@ impl OverlayRepository for SqliteOverlayRepository {
         if !moderator && row.get::<String, _>("owner_user_id") != user {
             return Err(OverlayStoreError::NotFound);
         }
+        let owner = row.get::<String, _>("owner_user_id");
         if row.get::<String, _>("status") == "withdrawn" {
             db(tx.commit().await)?;
-            return Ok(());
+            return Ok(owner);
         }
         db(crate::sqlite_driver::query("UPDATE cloud_library_versions SET status='withdrawn',reason=? WHERE document_id=? AND revision=? AND status<>'withdrawn'")
             .bind(reason).bind(uuid_text(id)).bind(revision)
@@ -575,7 +578,8 @@ impl OverlayRepository for SqliteOverlayRepository {
                 .execute(&mut *tx).await)?;
         }
         audit(&mut tx, user, id, "overlay.withdrawn").await?;
-        db(tx.commit().await)
+        db(tx.commit().await)?;
+        Ok(owner)
     }
 
     async fn published_current(
@@ -620,6 +624,25 @@ impl OverlayRepository for SqliteOverlayRepository {
         .fetch_all(&self.pool)
         .await)?;
         Ok(rows.iter().map(published_record).collect())
+    }
+    async fn prune_revisions(
+        &self,
+        owner: &str,
+        id: Uuid,
+        keep: i64,
+    ) -> Result<i64, OverlayStoreError> {
+        let mut tx = self.begin_immediate().await?;
+        let row = db(crate::sqlite_driver::query("SELECT revision,published_revision FROM cloud_library_documents WHERE id=? AND owner_user_id=? AND kind='overlay'")
+            .bind(uuid_text(id)).bind(owner)
+            .fetch_optional(&mut *tx).await)?
+        .ok_or(OverlayStoreError::NotFound)?;
+        let current: i64 = row.get("revision");
+        let published: Option<i64> = row.get("published_revision");
+        let deleted = db(crate::sqlite_driver::query("DELETE FROM cloud_library_versions WHERE document_id=? AND status IN ('draft','rejected','withdrawn') AND revision NOT IN (SELECT revision FROM cloud_library_versions WHERE document_id=? ORDER BY revision DESC LIMIT ?) AND revision<>? AND (? IS NULL OR revision<>?)")
+            .bind(uuid_text(id)).bind(uuid_text(id)).bind(keep).bind(current).bind(published).bind(published)
+            .execute(&mut *tx).await)?;
+        db(tx.commit().await)?;
+        Ok(deleted.rows_affected() as i64)
     }
 }
 
@@ -878,5 +901,54 @@ mod tests {
             Err(OverlayStoreError::NotFound)
         ));
         assert_eq!(repo.public_catalog(None, 10).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_overlays_prune_keeps_newest_and_protects_current() {
+        let pool = pool().await;
+        let repo = SqliteOverlayRepository::new(pool);
+        let id = Uuid::new_v4();
+        let doc = |title: &str| {
+            json!({
+                "title": title,
+                "behavior": {"type": "chat-list", "limit": 6},
+                "template": "<template><p>x</p></template>"
+            })
+        };
+        repo.create(
+            "owner",
+            id,
+            "ov-prune",
+            "V1",
+            &doc("V1"),
+            &"a".repeat(64),
+            vec![],
+            10,
+            1_000_000,
+        )
+        .await
+        .unwrap();
+        for (expected, title) in [(1, "V2"), (2, "V3"), (3, "V4")] {
+            repo.revise(
+                "owner",
+                id,
+                expected,
+                title,
+                &doc(title),
+                &"b".repeat(64),
+                vec![],
+                100,
+                1_000_000,
+            )
+            .await
+            .unwrap();
+        }
+        // Four draft revisions; keep newest 2 -> oldest 2 pruned, current kept.
+        let deleted = repo.prune_revisions("owner", id, 2).await.unwrap();
+        assert_eq!(deleted, 2);
+        let page = repo.revisions("owner", id, None, 10).await.unwrap();
+        let revs: Vec<i64> = page.rows.iter().map(|r| r.revision).collect();
+        assert_eq!(revs, vec![4, 3]);
+        assert_eq!(page.current, 4);
     }
 }

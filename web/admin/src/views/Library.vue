@@ -10,6 +10,25 @@
         </AppSelect>
       </template>
     </AppToolbar>
+    <AppCard label="library-create">
+      <h2 class="text-sm font-semibold text-slate-900 dark:text-white">{{ copy.create }}</h2>
+      <form class="mt-3 flex flex-col gap-3" @submit.prevent="createDocument">
+        <div class="flex flex-wrap items-end gap-2">
+          <AppSelect v-model="createKind" :label="copy.kind" class="[&>span:first-child]:sr-only">
+            <option value="template">template</option>
+            <option value="profile">profile</option>
+          </AppSelect>
+          <AppButton type="submit" size="sm" variant="primary" icon="plus" :loading="creating">{{ copy.create }}</AppButton>
+        </div>
+        <textarea
+          v-model="createText"
+          rows="6"
+          class="scroll-thin rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          :placeholder="copy.createHint"
+        />
+      </form>
+      <p v-if="createFailed" role="alert" class="mt-2 text-sm text-red-700 dark:text-red-300">{{ t('errors.actionFailed') }}</p>
+    </AppCard>
     <StateBlock :loading="isPending" :error="!!error" :retry="true" @retry="refetch">
       <div class="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <AppCard v-if="filtered.length" :padded="false" label="library-documents">
@@ -43,6 +62,17 @@
             <AppButton size="sm" variant="ghost" @click="confirmingDelete = false">{{ t('states.cancel') }}</AppButton>
           </div>
           <p v-if="actionFailed" role="alert" class="mt-3 text-sm text-red-700 dark:text-red-300">{{ t('errors.actionFailed') }}</p>
+
+          <div class="mt-4 flex flex-col gap-2">
+            <label class="text-sm font-semibold text-slate-900 dark:text-white">{{ copy.edit }}</label>
+            <textarea
+              v-model="editText"
+              rows="8"
+              class="scroll-thin rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <div><AppButton size="sm" variant="primary" :loading="busy === 'save'" @click="saveEdit">{{ copy.saveRevision }}</AppButton></div>
+            <p v-if="editFailed" role="alert" class="text-sm text-red-700 dark:text-red-300">{{ t('errors.actionFailed') }}</p>
+          </div>
 
           <h3 class="mt-5 text-sm font-semibold text-slate-900 dark:text-white">{{ copy.revisions }}</h3>
           <ul v-if="versions.length" class="mt-2 divide-y divide-slate-100 dark:divide-slate-800">
@@ -82,13 +112,21 @@ const copy = computed(() => locale.value === 'es' ? {
   searchPage: 'Buscar en esta página', kind: 'Tipo', allKinds: 'Todos', view: 'Ver', submit: 'Enviar a revisión',
   withdraw: 'Retirar', revisions: 'Revisiones', deleteConfirm: '¿Eliminar este documento y todas sus revisiones?',
   forkedFrom: 'Copiado de', sourceNote: 'El contenido se muestra como texto; nunca se ejecuta en este panel.',
+  create: 'Crear documento', createHint: 'Documento JSON (.tiktemplate/.tikprofile)…', edit: 'Editar (JSON)', saveRevision: 'Guardar nueva revisión',
 } : {
   description: 'Your private templates and profiles. Editing happens in the app; here you inspect, submit for review, or withdraw.',
   searchPage: 'Search this page', kind: 'Kind', allKinds: 'All kinds', view: 'View', submit: 'Submit for review',
   withdraw: 'Withdraw', revisions: 'Revisions', deleteConfirm: 'Delete this document and all its revisions?',
   forkedFrom: 'Forked from', sourceNote: 'Content is shown as text; it is never executed in this panel.',
+  create: 'Create document', createHint: 'JSON document (.tiktemplate/.tikprofile)…', edit: 'Edit (JSON)', saveRevision: 'Save new revision',
 })
 
+const createKind = ref<'template' | 'profile'>('template')
+const createText = ref('')
+const creating = ref(false)
+const createFailed = ref(false)
+const editText = ref('')
+const editFailed = ref(false)
 const search = ref('')
 const kindFilter = ref('')
 const selectedId = ref<string | null>(null)
@@ -125,11 +163,46 @@ async function open(doc: LibraryDocumentSummary) {
   confirmingDelete.value = false
   actionFailed.value = false
   detail.value = await api.libraryDocument(doc.id).catch(() => null)
+  editText.value = detail.value ? JSON.stringify(detail.value.document, null, 2) : ''
 }
 
 async function openVersion(revision: number) {
   if (!selectedId.value) return
   detail.value = await api.libraryVersion(selectedId.value, revision).catch(() => null)
+  editText.value = detail.value ? JSON.stringify(detail.value.document, null, 2) : ''
+}
+
+async function createDocument() {
+  creating.value = true
+  createFailed.value = false
+  try {
+    const parsed: unknown = JSON.parse(createText.value)
+    const created = await api.createLibraryDocument(createKind.value, parsed)
+    createText.value = ''
+    await queryClient.invalidateQueries({ queryKey: ['library'] })
+    await open(created)
+  } catch {
+    createFailed.value = true
+  } finally {
+    creating.value = false
+  }
+}
+
+async function saveEdit() {
+  const doc = selected.value
+  if (!doc) return
+  busy.value = 'save'
+  editFailed.value = false
+  try {
+    const parsed: unknown = JSON.parse(editText.value)
+    await api.updateLibraryDocument(doc.id, doc.revision, parsed)
+    await queryClient.invalidateQueries({ queryKey: ['library'] })
+    await open(doc)
+  } catch {
+    editFailed.value = true
+  } finally {
+    busy.value = null
+  }
 }
 
 async function act(action: 'submit' | 'withdraw' | 'delete') {
