@@ -6,7 +6,7 @@ RUN npm ci --ignore-scripts
 COPY web/admin/ ./
 RUN npm run build
 
-FROM rust:1.96-bookworm AS backend
+FROM rust:1.100-bookworm AS backend
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./

@@ -13,10 +13,10 @@ indexed in [docs/README.md](docs/README.md).
 
 ## Requirements
 
-- Rust 1.95 or newer (pinned TikTools package crates require it). Minimums
-  are verified with `cargo +1.95.0 check --workspace --locked` and
-  `cargo +1.89.0 check -p cloud-client --all-features --locked`; CI repeats
-  both checks.
+- Rust 1.100 or newer (the pinned TikTools widget-template/vize crates
+  require it; the Docker image and CI use 1.100). Minimums are verified
+  with `cargo +1.100.0 check --workspace --locked`; CI repeats the
+  workspace and `cloud-client` checks on that toolchain.
 - A PostgreSQL-compatible database. Local development uses pgrust; a fresh
   PostgreSQL 18 database also passes the migration and upload-authorization
   smoke tests. The complete suite has not yet been validated on every provider.
