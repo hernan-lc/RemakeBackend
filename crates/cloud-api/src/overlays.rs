@@ -157,9 +157,11 @@ pub fn check(document: &Value) -> Result<Checked, &'static str> {
         return Err("invalidTitle");
     }
     let template = document["template"].as_str().ok_or("invalidTemplate")?;
+    // Scripted documents are local-only: executable code cannot be
+    // verified here, so backups never accept a <script setup> block.
     if template.len() > MAX_TEMPLATE_BYTES
         || !template.contains("<template")
-        || template.to_ascii_lowercase().contains("<script")
+        || tiktools_widget_template::template_has_script(template)
     {
         return Err("invalidTemplate");
     }
@@ -530,6 +532,11 @@ mod tests {
         assert_eq!(check(&doc), Err("invalidBehavior"));
         let mut doc = backup();
         doc["template"] = json!("<template><p>x</p></template><script>alert(1)</script>");
+        assert_eq!(check(&doc), Err("invalidTemplate"));
+        // Opt-in scripted documents are local-only and never backed up.
+        let mut doc = backup();
+        doc["template"] =
+            json!("<script setup lang=\"ts\">const x: number = 1;</script><template><p>{{ name }}</p></template>");
         assert_eq!(check(&doc), Err("invalidTemplate"));
         let mut doc = backup();
         doc["template"] = json!("not a template");

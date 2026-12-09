@@ -8420,7 +8420,7 @@ dependencies = [
 [[package]]
 name = "tiktools-utilitycss"
 version = "4.6.0"
-source = "git+https://github.com/nglmercer/TikTools-app.git?rev=2189bca11849323a2c2f924c370a31a74e765d41#2189bca11849323a2c2f924c370a31a74e765d41"
+source = "git+https://github.com/nglmercer/TikTools-app.git?rev=aa141d4cf1b533e74d8b6e7ccba540acdf61c935#aa141d4cf1b533e74d8b6e7ccba540acdf61c935"
 dependencies = [
  "utilitycss-compiler",
  "utilitycss-diagnostics",
@@ -8431,7 +8431,7 @@ dependencies = [
 [[package]]
 name = "tiktools-widget-template"
 version = "4.6.0"
-source = "git+https://github.com/nglmercer/TikTools-app.git?rev=2189bca11849323a2c2f924c370a31a74e765d41#2189bca11849323a2c2f924c370a31a74e765d41"
+source = "git+https://github.com/nglmercer/TikTools-app.git?rev=aa141d4cf1b533e74d8b6e7ccba540acdf61c935#aa141d4cf1b533e74d8b6e7ccba540acdf61c935"
 dependencies = [
  "schemars 1.2.3",
  "serde",
