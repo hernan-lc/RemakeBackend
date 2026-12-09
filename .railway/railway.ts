@@ -18,6 +18,14 @@ export default defineRailway((ctx) => {
       APP_ORIGIN: preserve(),
       PORT: preserve(),
       TEMPORARY_LOG_APPROVALS: preserve(),
+      // Names only — values stay in Railway. Without these the features
+      // behind them answer `misconfigured` (webhooks, signer tickets) or
+      // stay unconfigured (Google, proxies, sync signing key file).
+      GOOGLE_CLIENT_ID: preserve(),
+      GOOGLE_CLIENT_SECRET: preserve(),
+      TRUSTED_PROXY_CIDRS: preserve(),
+      INTEGRATION_SECRET_KEY: preserve(),
+      REMAKE_SYNC_SIGNING_KEY_FILE: preserve(),
     },
     // Server start. PostgreSQL migrations remain owned by the pre-deploy command.
     start: "bash /usr/local/bin/start-cloud",

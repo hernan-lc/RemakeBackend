@@ -16,7 +16,7 @@
         <nav class="scroll-thin flex-1 overflow-y-auto px-2.5 py-4" :aria-label="t('app.navigation')">
           <ul class="space-y-0.5">
             <li v-for="(link, index) in links" :key="link.to">
-              <p v-if="sidebarOpen && (index === 0 || index === 4)" class="px-3 pb-2 pt-4 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">{{ index === 0 ? copy.operations : copy.workspace }}</p>
+              <p v-if="sidebarOpen && (index === 0 || link.group !== links[index - 1]?.group)" class="px-3 pb-2 pt-4 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">{{ groupLabel(link.group) }}</p>
               <RouterLink :to="link.to" :title="link.label" :aria-label="link.label"
                 class="group flex min-h-11 items-center gap-3 rounded-lg px-3 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
                 exact-active-class="!bg-indigo-50 !text-indigo-700 dark:!bg-indigo-500/15 dark:!text-indigo-300">
@@ -130,24 +130,41 @@ function toggleLang() {
   locale.value = ui.locale
 }
 
-const links = computed<{ to: string; label: string; icon: IconName }[]>(() => [
-  { to: '/app', label: t('app.dashboard'), icon: 'dashboard' },
-  { to: '/app/publishers', label: t('app.publishers'), icon: 'publishers' },
-  { to: '/app/moderation', label: t('app.moderation'), icon: 'moderation' },
-  { to: '/app/audit', label: t('app.audit'), icon: 'audit' },
-  { to: '/app/portal', label: t('app.portal'), icon: 'portal' },
-  { to: '/app/account', label: t('app.account'), icon: 'account' },
+type NavGroup = 'operations' | 'workspace' | 'accountGroup'
+const links = computed<{ to: string; label: string; icon: IconName; group: NavGroup }[]>(() => [
+  { to: '/app', label: t('app.dashboard'), icon: 'dashboard', group: 'operations' },
+  { to: '/app/publishers', label: t('app.publishers'), icon: 'publishers', group: 'operations' },
+  { to: '/app/moderation', label: t('app.moderation'), icon: 'moderation', group: 'operations' },
+  { to: '/app/audit', label: t('app.audit'), icon: 'audit', group: 'operations' },
+  { to: '/app/registry', label: t('app.registry'), icon: 'database', group: 'operations' },
+  { to: '/app/portal', label: t('app.portal'), icon: 'portal', group: 'workspace' },
+  { to: '/app/catalog', label: t('app.catalog'), icon: 'catalog', group: 'workspace' },
+  { to: '/app/library', label: t('app.library'), icon: 'folder', group: 'workspace' },
+  { to: '/app/assets', label: t('app.assets'), icon: 'image', group: 'workspace' },
+  { to: '/app/overlays', label: t('app.overlays'), icon: 'layers', group: 'workspace' },
+  { to: '/app/packages', label: t('app.packages'), icon: 'package', group: 'workspace' },
+  { to: '/app/remote', label: t('app.remote'), icon: 'radio', group: 'workspace' },
+  { to: '/app/integrations', label: t('app.integrations'), icon: 'plug', group: 'workspace' },
+  { to: '/app/account', label: t('app.account'), icon: 'account', group: 'accountGroup' },
 ])
 
-const copy = computed(() => locale.value === 'es' ? { operations: 'Operaciones', workspace: 'Publicación', home: 'Inicio', review: 'Revisión', publishers: 'Publicadores', more: 'Más' } : { operations: 'Operations', workspace: 'Publishing', home: 'Home', review: 'Review', publishers: 'Publishers', more: 'More' })
+const copy = computed(() => locale.value === 'es' ? { operations: 'Operaciones', workspace: 'Mi espacio', accountGroup: 'Cuenta', home: 'Inicio', review: 'Revisión', publishers: 'Publicadores', more: 'Más' } : { operations: 'Operations', workspace: 'My workspace', accountGroup: 'Account', home: 'Home', review: 'Review', publishers: 'Publishers', more: 'More' })
+function groupLabel(group: NavGroup): string {
+  return group === 'operations' ? copy.value.operations : group === 'workspace' ? copy.value.workspace : copy.value.accountGroup
+}
 const moreOpen = ref(false)
 const moreButton = ref<HTMLButtonElement | null>(null)
+function linkByPath(path: string) {
+  return links.value.find((link) => link.to === path) ?? links.value[0]!
+}
 const mobileLinks = computed(() => [
-  { ...links.value[0]!, shortLabel: copy.value.home },
-  { ...links.value[2]!, shortLabel: copy.value.review },
-  { ...links.value[4]!, shortLabel: copy.value.publishers },
+  { ...linkByPath('/app'), shortLabel: copy.value.home },
+  { ...linkByPath('/app/moderation'), shortLabel: copy.value.review },
+  { ...linkByPath('/app/portal'), shortLabel: copy.value.publishers },
 ])
-const moreLinks = computed(() => [links.value[1]!, links.value[3]!, links.value[5]!])
+const moreLinks = computed(() =>
+  links.value.filter((link) => !mobileLinks.value.some((mobile) => mobile.to === link.to)),
+)
 const moreActive = computed(() => moreLinks.value.some(link => route.path === link.to))
 function closeMore() { moreOpen.value = false; moreButton.value?.focus() }
 watch(() => route.path, () => { moreOpen.value = false })

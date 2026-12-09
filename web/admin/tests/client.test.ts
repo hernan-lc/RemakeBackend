@@ -62,6 +62,49 @@ describe('typed API client', () => {
     expect(String(fetch.mock.calls[0]![1]?.body)).toContain('"providerId":"google"')
   })
 
+  it('maps v3 error envelopes by their code field', async () => {
+    mockFetchOnce({ code: 'misconfigured', requestId: 'r1', messageKey: 'api.misconfigured', retryable: false }, 503)
+    await expect(api.assets({})).rejects.toMatchObject({ status: 503, code: 'misconfigured' })
+  })
+
+  it('routes the v2/v3 workspace sections to their endpoints', async () => {
+    let fetch = mockFetchOnce({ plan: 'free', limits: {}, usage: {} })
+    await api.myPlan()
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v1/me/plan')
+
+    fetch = mockFetchOnce({ items: [], nextCursor: null })
+    await api.catalogItems({ q: 'gift', kind: 'template', limit: 50 })
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/catalog/items?q=gift&kind=template&limit=50')
+
+    fetch = mockFetchOnce({ items: [], nextCursor: null })
+    await api.assets({ limit: 50 })
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/assets?limit=50')
+
+    fetch = mockFetchOnce({ id: 'a1' })
+    await api.uploadAsset(new Uint8Array([137, 80, 78, 71]), 'image/png')
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/assets')
+    expect(fetch.mock.calls[0]![1]).toMatchObject({ method: 'POST', credentials: 'include' })
+
+    fetch = mockFetchOnce({ items: [] })
+    await api.remoteHosts()
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/remote/hosts')
+
+    fetch = mockFetchOnce({ items: [] })
+    await api.signerApiKeys()
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/signer/api-keys')
+    fetch = mockFetchOnce({ id: 'k1', label: 'laptop', prefix: 'ttk_abcd', key: 'ttk_secret', createdAt: '2026-01-01T00:00:00Z', lastUsedAt: null })
+    await api.createSignerApiKey('laptop')
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/signer/api-keys')
+    expect(fetch.mock.calls[0]![1]).toMatchObject({ method: 'POST' })
+    fetch = mockFetchOnce({ items: [], nextCursor: null })
+    await api.packagesList({ limit: 50 })
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v3/packages?limit=50')
+
+    fetch = mockFetchOnce({ contractVersion: 1, currentGeneration: null, items: [] })
+    await api.registryGenerations()
+    expect(fetch.mock.calls[0]![0]).toBe('/api/v1/admin/registry/generations')
+  })
+
   it('never persists anything to web storage', async () => {
     // jsdom provides storage; the assertion is that the client never uses
     // it. Any token-in-storage regression trips these spies.

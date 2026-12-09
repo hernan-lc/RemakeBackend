@@ -232,8 +232,9 @@ The first provider is a **signed inbound webhook**.
 - `GET /api/v3/integrations/connections`, `GET …/connections/{id}/events` and
   `DELETE …/connections/{id}` (owner only). Deleting removes the sealed secret and refuses
   later deliveries; stored events stay readable.
-- The server key is `INTEGRATION_SECRET_KEY`: 32 random bytes, base64. Without it the provider
-  is not published and connecting answers `misconfigured`.
+- The server key is `INTEGRATION_SECRET_KEY` (32 random bytes, base64) when set,
+  otherwise derived from the required `AUTH_SECRET` (HMAC-SHA256,
+  domain-separated), so a default deployment needs no extra environment.
 - Operations (`…/operations/{id}`) answer `unsupported`; no provider defines any yet.
 
 Other providers (OAuth-based services, host-side connectors such as OBS or RCON) need their
@@ -310,18 +311,28 @@ nullable `label` (existing rows stay `NULL`) and the index for the listing order
   responses. Schema version 2 is a **widget backup**: `{title, behavior, template}`
   where `behavior` is the closed local config (`alert`, `gift-combo`, `chat-list`,
   `leaderboard`, `ranking`, `reveal`; known keys only, bounded numbers) and
-  `template` is the restricted Vue template source (at most 32 KiB, must contain a
-  `<template>` block and no `<script>`). Unknown keys are refused. The backend
+  `template` is the restricted Vue SFC source (at most 32 KiB, must contain a
+  `<template>` block). Unknown keys are refused. The backend
   validates the template with the shared desktop compiler crate (vize +
   utilitycss, artifacts discarded) and stores the source as an immutable
   revision; it never executes it, and the desktop compiles again on restore.
-  Backups stay private and are never published through the v2 review. (Schema
+  A `<script setup>` block over the allowlisted imports (`vue`, `animejs`)
+  is accepted: plain `<script>`, external references, dynamic imports and
+  other specifiers stay refused by the compiler. Scripted backups are
+  private to their owner and may be pinned by packages — every read and
+  every package preflight labels them (`hasScript`, and
+  `permissions: "scriptReviewRequired"` / top-level `requiresScriptReview`
+  in preflight) so the applying client requires explicit code review.
+  They are never published through the v2 review catalog (schema v2
+  templates/profiles only) and this backend never renders them. (Schema
   version 1 canvas documents are no longer written; retained rows stay readable.)
 - `GET /api/v3/overlays?limit&cursor` returns `{items, nextCursor}` with the same
   paging rules as assets, ordered by creation (newest first). A summary item is
   `id`, `kind` (the overlay kind), `name` (the document `title`; the schema has no
   separate name), `revision` (current), `status`, `createdAt`, `updatedAt` (when the
-  current revision was written) and `elementCount`. It never contains the document.
+  current revision was written), `hasScript` (the current revision carries
+  a `<script setup>` block) and `elementCount`. It never contains the document.
+  Single-revision and current-revision reads carry the same `hasScript` label.
 - `GET /api/v3/overlays/{id}/revisions?limit&cursor` returns
   `{id, currentRevision, items, nextCursor}`; each item is `revision`, `status`,
   `name`, `sha256`, `createdAt`, `current`. Newest first, `limit` 1–50. A revision
@@ -369,7 +380,10 @@ each item's current status (`ready`, `missing`, `notInstallable`,
 `revisionChanged`, `noActiveGeneration`), what blocks application, and
 `applyMode: clientJournal`. Plugin permissions are shown by the host's consent
 step because the backend does not store them (`reviewRequired`). Imported
-automations stay disabled (`disabledUntilExplicit`).
+automations stay disabled (`disabledUntilExplicit`). Overlay items also carry
+`hasScript`; a scripted overlay reports `permissions: "scriptReviewRequired"`
+and flips the top-level `requiresScriptReview` flag so the applying client
+reviews its code before restoring it.
 
 `DELETE /api/v3/packages/{id}` (owner only, `notFound` for others and for a repeated
 delete, 30 a minute with package creation) returns `{"id","deleted":true}`. A package is
@@ -387,8 +401,10 @@ import flows. The backend never applies a package.
 | Key | Contents |
 | --- | --- |
 | `media.operations` | `["upload","list","read","rename","delete"]`, plus `pageLimit`, `labelMaxChars`, `maxAssets`, `maxTotalBytes` |
-| `packages.operations` | `["create","read","preflight","delete"]` |
+| `packages.operations` | `["create","list","read","preflight","delete"]`, plus `pageLimit` |
 | `overlays.operations` | `["create","list","read","revise","revisions","revision","delete"]`, plus `pageLimit`, `maxOverlays`, `maxRevisions`, `maxTotalBytes` |
+| `overlays.scripted` | `{backups:true, packages:true, publishedCatalog:false, imports:["vue","animejs"]}` — scripted backups are compile-validated, labeled `hasScript`, never published or executed server-side |
+| `signer` | `{connectPath, snapshotPath, discoveryPath, livePath, apiKeysPath, available:true, identity:"cloud-account-or-api-key", tiktokSession:"guest", scopes:["signer.use"]}` — the signer runs inside this backend; no signer secrets or public URL exist to provision |
 | `variables` | the credential-free variables collection; see [CLOUD-API-V2.md](CLOUD-API-V2.md#variables-collection) |
 | `library.fork` | `{path:"/api/v2/catalog/documents/{id}/fork", method:"POST", provenance:"metadata", available:true}` |
 | `sync.optionalCollections` | `["variables"]` |
@@ -396,15 +412,50 @@ import flows. The backend never applies a package.
 An older backend lacks these keys; a client must treat a missing key as "not
 available".
 
+## Signer inside RemakeBackend (account token or API key, no signer secrets)
+
+The TikTok LIVE signer runs **inside this backend** — there is no separate
+signer deployment and no signer environment to provision (no ticket secret,
+no signer public URL, no shared signer credential):
+
+- `POST /api/v3/signer/connect` `{uniqueId}` → `{version:1, uniqueId, roomId?, status:"live"|"offline", connection?}` where `connection` is the signed direct-socket descriptor `{url, cookies, userAgent}` (guest cookies). Response shapes mirror the former Workers signer so clients keep one contract.
+- `POST /api/v3/signer/snapshot` `{uniqueId}` → room info + gift table for a live room, or `status:"offline"`.
+- `GET /api/v3/signer/discovery/channels?keyword&cursor` → live rooms page; `cursor` is the opaque `<offset>:<searchId>` continuation.
+- `GET /api/v3/signer/live?uniqueId=…` → WebSocket relay to TikTok (signed URL and guest cookies stay server-side; frames are piped binary, one socket lives at most 5 minutes).
+
+Authentication is any of, in order: a per-user API key (`ttk_…`, presented as
+`Authorization: Bearer …` or `x-api-key`; only its SHA-256 is stored), a
+scoped `signer.use` credential from the existing sync-credential issuer, or
+the caller's ordinary session/native bearer token. An invalid presented key
+never falls back to an ambient cookie. API-key management
+(`POST|GET /api/v3/signer/api-keys`, `DELETE /api/v3/signer/api-keys/{id}`)
+always requires a first-party session — a key cannot mint keys. Keys are
+throttled per account like every other signer route (connect/snapshot
+20/min, discovery 60/min, live 10/min).
+
+Identity model: the **Cloud account** is the authorized principal. The signer
+bootstraps a TikTok **guest** identity (`ttwid`) server-side and caches it
+(refreshing once on refusal); no TikTok `sessionid` is stored, accepted, or
+returned, and no operator TikTok account carries client traffic. Signing
+reuses the pinned `tiktok-signer` crates (`ttl-sign-embedded` QuickJS +
+`ttl-sign-headless` + `ttl-live-discovery`) — the same signer the desktop
+embeds — with the `webmssdk` bundle fetched from TikTok's CDN on first use
+and accepted only at its pinned SHA-256. The desktop does not need this
+service (embedded signing, guest or the user's own session); these endpoints
+serve cloud widgets, the web demo, and programmatic clients. The standalone
+Workers signer remains a demo-only deployment and is no longer the product
+path; its `ct1` ticket mode from an earlier iteration is unused by this
+backend.
+
 ## Not implemented (explicit)
 
 - **Official registry root-key ceremony, signed generation publication and promotion,
   and the CDN** remain external operator work ([REGISTRY-OPERATIONS.md](REGISTRY-OPERATIONS.md),
   [ROADMAP.md](ROADMAP.md) M2). Nothing in this release changes them.
 - **Overlay revision pruning** does not exist.
-- **Orphaned assets after account deletion**: `cloud_assets.owner_user_id` has no
-  foreign key to the user table (since the first media migration), so deleting an
-  account does not remove its assets. Found while reviewing; not changed here.
+- **Assets have no user foreign key** (`cloud_assets.owner_user_id`, since the first
+  media migration), so account deletion sweeps asset rows explicitly in
+  `finalize_account_deletion` (both backends) instead of relying on CASCADE.
 
 - **Integration providers beyond the signed webhook**: they require their own credentials and
   contracts.

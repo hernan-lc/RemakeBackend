@@ -38,19 +38,23 @@ value below lives on the server.
 | `PGCONNECT_TIMEOUT` | no | Seconds to wait for a database connection. |
 | `APP_ORIGIN` | yes | Public origin of the API, for example `https://cloud.example`. Used to bind the relay to trusted origins. |
 | `BIND_ADDR`, `PORT` | no | Listen address and port, as in v2. |
-| `INTEGRATION_SECRET_KEY` | for webhooks | 32 random bytes, base64 encoded. Seals webhook secrets with AES-256-GCM. Without it the webhook provider is not published and connecting answers `misconfigured`. |
+| `INTEGRATION_SECRET_KEY` | no (optional override) | 32 random bytes, base64 encoded. Seals webhook secrets with AES-256-GCM. When unset, the sealing key is derived from `AUTH_SECRET` (HMAC-SHA256, domain-separated), so no extra environment is needed; rotating `AUTH_SECRET` reseals and existing connections must be recreated. |
+| — signer | no env | The in-backend signer (`/api/v3/signer/*`) authenticates with the caller's session/native token, a `signer.use` scoped credential, or a per-user API key. No ticket secret, signer URL, or shared signer credential exists to provision. |
 | `RELAY_NODE_ID` | recommended with several replicas | A stable name for this process, such as `relay-a`. If unset, a random id is used. That is correct, but leases taken by a previous process expire only after their lease time. |
 
-Generate the integration key once and store it in your secret manager:
+By default the sealing key is derived from `AUTH_SECRET` (HMAC-SHA256,
+domain-separated), so a default deployment needs no extra environment. Set
+`INTEGRATION_SECRET_KEY` (32 random bytes, base64) only to pin webhook
+sealing independent of `AUTH_SECRET` rotation:
 
 ```sh
 openssl rand -base64 32
 ```
 
-This release has no tool to re-seal webhook secrets under a new key. Do not
-change `INTEGRATION_SECRET_KEY` on a deployment with existing webhook connections:
-their sealed secrets can no longer be opened, so their deliveries cannot be
-verified. Store the key in a secret manager with its own backup, and treat a
+There is no tool to re-seal webhook secrets under a new key. Do not rotate
+the effective key (`INTEGRATION_SECRET_KEY`, or `AUTH_SECRET` when deriving)
+on a deployment with existing webhook connections: their sealed secrets can
+no longer be opened, so their deliveries cannot be verified. Treat a
 rotation as a planned change that requires creating new connections.
 
 ## Migrations
@@ -106,8 +110,8 @@ Operational rules:
 Run these checks against the deployed origin. None of them changes state except
 where noted.
 
-1. `GET /api/v3/integrations/providers` lists `webhook` only when
-   `INTEGRATION_SECRET_KEY` is set.
+1. `GET /api/v3/integrations/providers` lists `webhook` (the sealing key is
+   derived from `AUTH_SECRET` when `INTEGRATION_SECRET_KEY` is unset).
 2. `GET /api/v3/catalog/items?limit=1` answers `200` with `dataState` set to
    `ready` or `noActiveGeneration`. `noActiveGeneration` is an empty registry, not
    an outage.
@@ -125,7 +129,8 @@ CLOUD_TEST_DATABASE_URL=postgres://user:pass@host:5432/cloud_v3_disposable \
 ## Recovery
 
 - **Webhook deliveries are refused after a key change**: restore the previous
-  `INTEGRATION_SECRET_KEY`. Connections sealed under a lost key must be deleted and
+  effective key (`INTEGRATION_SECRET_KEY`, or the previous `AUTH_SECRET` when
+  deriving). Connections sealed under a lost key must be deleted and
   created again; there is no re-sealing tool in this release.
 - **A host shows `unknown` commands**: the relay did not learn their outcome. Read
   the command receipt (`GET /api/v3/remote/hosts/{hostId}/commands/{commandId}`)
