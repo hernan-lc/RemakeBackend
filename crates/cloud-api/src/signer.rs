@@ -491,7 +491,10 @@ async fn sign_room(rid: &RequestId, guest: &Guest, room_id: &str) -> Result<Desc
             let _ = reason;
             Err(V3Error::new(rid, Kind::TemporaryFailure))
         }
-        SignOutcome::Transport(_) => Err(V3Error::new(rid, Kind::TemporaryFailure)),
+        SignOutcome::Transport(_) => {
+            tracing::warn!(request_id = %rid.0, kind = "transport", "signer transport failed");
+            Err(V3Error::new(rid, Kind::TemporaryFailure))
+        }
     }
 }
 
@@ -704,16 +707,41 @@ async fn live(
         }
     };
     let uri = ttl_sign_core::sanitize_uri(&descriptor.signed_url);
-    let tiktok_request = axum::http::Request::builder()
-        .uri(&uri)
-        .header("Cookie", &descriptor.cookies)
-        .header("User-Agent", &descriptor.user_agent)
-        .header("Origin", "https://www.tiktok.com")
-        .body(())
+    // Desktop-identical construction: parse the sanitized URI as the
+    // client request, then insert identity headers (the builder path
+    // produced protocol-level handshake rejections from TikTok).
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let mut tiktok_request = uri
+        .as_str()
+        .into_client_request()
         .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?;
-    let (tiktok_socket, _) = tokio_tungstenite::connect_async(tiktok_request)
-        .await
-        .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?;
+    {
+        let headers = tiktok_request.headers_mut();
+        headers.insert(
+            "Cookie",
+            axum::http::HeaderValue::from_str(&descriptor.cookies)
+                .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?,
+        );
+        headers.insert(
+            "User-Agent",
+            axum::http::HeaderValue::from_str(&descriptor.user_agent)
+                .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?,
+        );
+        headers.insert(
+            "Origin",
+            axum::http::HeaderValue::from_static("https://www.tiktok.com"),
+        );
+    }
+    let dial_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES));
+    let (tiktok_socket, _) =
+        tokio_tungstenite::connect_async_with_config(tiktok_request, Some(dial_config), false)
+            .await
+            .map_err(|error| {
+                tracing::warn!(request_id = %rid.0, kind = "tiktok_dial", detail = %dial_error_kind(&error), "signer live dial failed");
+                V3Error::new(&rid, Kind::TemporaryFailure)
+            })?;
 
     use tokio_tungstenite::tungstenite::handshake::server::{
         create_response, Request as HandshakeRequest,
@@ -757,6 +785,24 @@ async fn live(
         .map_err(|_| V3Error::new(&rid, Kind::TemporaryFailure))?;
     *response.headers_mut() = handshake_response.headers().clone();
     Ok(response)
+}
+
+fn dial_error_kind(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::Error;
+    match error {
+        Error::ConnectionClosed => "connectionClosed",
+        Error::AlreadyClosed => "alreadyClosed",
+        Error::Io(_) => "io",
+        Error::Tls(_) => "tls",
+        Error::Capacity(_) => "capacity",
+        Error::Protocol(_) => "protocol",
+        Error::WriteBufferFull(_) => "writeBufferFull",
+        Error::Utf8(_) => "utf8",
+        Error::AttackAttempt => "attackAttempt",
+        Error::Url(_) => "url",
+        Error::Http(_) => "http",
+        Error::HttpFormat(_) => "httpFormat",
+    }
 }
 
 async fn pump<B, T>(mut browser: B, mut tiktok: T)
@@ -835,3 +881,5 @@ mod tests {
         assert_eq!(parse_cursor("nope"), None);
     }
 }
+
+
